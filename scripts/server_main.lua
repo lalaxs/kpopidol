@@ -1,0 +1,13 @@
+local CompanyServer = require("IdolCompany.CompanyServer")
+
+function Start()
+    if not IsServerMode() then
+        print("[COMPANY SERVER] server_main.lua 只能在服务端模式运行。")
+        return
+    end
+    CompanyServer.Start()
+end
+
+function Stop()
+    CompanyServer.Stop()
+end
