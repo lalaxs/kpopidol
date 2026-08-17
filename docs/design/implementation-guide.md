@@ -1,7 +1,22 @@
 # 偶像经纪公司经营游戏 · 可执行实施指南
 
-> 文档性质：面向 AI 开发者的落地执行规范  
-> 基于代码：`/workspace/scripts/IdolCompany/`  
+> ## ⚠️ 本文已过时（2026-08-15）
+>
+> **请勿按本文实现或修改代码。**  
+> - 玩法权威：`docs/玩法规则.md`  
+> - 编码规格权威：`docs/design/system-spec.md`  
+> - 架构拆分清单：`docs/design/refactor-plan.md`  
+>
+> 本文描述的是已作废的旧模型：`Simulation.lua` 企划/部门升级/一键发行、底栏「大厅」、`DAY_SECONDS` 旧时钟等。  
+> 现行主路径是 `IdolCompany.Domain.SimulationFacade` + 命令网关 + `UI/M2Pages`。  
+> 下文仅作历史参考，数字与 API **全部不可信**。
+
+---
+
+# （历史存档）偶像经纪公司经营游戏 · 可执行实施指南
+
+> 文档性质：~~面向 AI 开发者的落地执行规范~~ **历史存档**  
+> 基于代码：~~`/workspace/scripts/IdolCompany/`~~ 旧 `Simulation.lua`  
 > 参考风格：开罗游戏《游戏发展国》——决策驱动、等待推进、无即时操作  
 > 屏幕方向：竖屏手机（portrait）
 

@@ -572,12 +572,13 @@ function CharacterEditor:NewCharacter()
     self.categoryId = "skin"
 end
 
-function CharacterEditor.CreateRandomAppearance(name, gender)
+function CharacterEditor.CreateRandomAppearance(name, gender, randomIndex)
     local appearance = DefaultCharacter(name or "随机练习生")
+    local pick = randomIndex or math.random
     if gender == "female" or gender == "male" then
         appearance.gender = gender
     else
-        appearance.gender = FindCategory("gender").options[math.random(2)].id
+        appearance.gender = FindCategory("gender").options[pick(2)].id
     end
     for _, category in ipairs(CATEGORIES) do
         if category.id ~= "gender" then
@@ -587,13 +588,13 @@ function CharacterEditor.CreateRandomAppearance(name, gender)
                     table.insert(available, option)
                 end
             end
-            local option = available[math.random(#available)]
+            local option = available[pick(#available)]
             if option then appearance[category.id] = option.id end
         end
     end
     NormalizeGenderOptions(appearance)
     for _, colorField in ipairs(RANDOM_COLOR_FIELDS) do
-        local paletteItem = PALETTE[math.random(#PALETTE)]
+        local paletteItem = PALETTE[pick(#PALETTE)]
         if paletteItem then appearance[colorField] = CopyColor(paletteItem.color) end
     end
     return appearance

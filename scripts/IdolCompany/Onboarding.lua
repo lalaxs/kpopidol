@@ -1,4 +1,4 @@
-local PlayerProfile = require("IdolCompany.PlayerProfile")
+local PlayerProfile = require("IdolCompany.Persistence.PlayerProfile")
 local CharacterEditor = require("IdolCompany.CharacterEditor")
 
 local Onboarding = {}

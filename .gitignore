@@ -1,6 +1,5 @@
 # Build artifacts & runtime state
 .build/
-.project/.build/
 dist/
 .cli/
 logs/
@@ -11,6 +10,7 @@ logs/.nfs*
 
 # Temp & swap files
 .tmp/
+_uploads/
 *.crswap
 .DS_Store
 

@@ -1,4 +1,4 @@
-local CompanyServer = require("IdolCompany.CompanyServer")
+local CompanyServer = require("IdolCompany.Net.CompanyServer")
 
 function Start()
     if not IsServerMode() then

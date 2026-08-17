@@ -1,0 +1,24 @@
+--[[
+  原型对标 UI 聚合入口（兼容 require "IdolCompany.UI.M2Pages"）
+  页面实现已拆到 UI/*Page.lua / RoomsPanel.lua
+]]
+
+local Shared = require("IdolCompany.UI.Shared")
+
+local M2Pages = {}
+
+-- 状态 API
+M2Pages.GetUI = Shared.GetUI
+M2Pages.ResetCreateWizard = Shared.ResetCreateWizard
+M2Pages.ResetReleaseWizard = Shared.ResetReleaseWizard
+
+-- 注册各页
+require("IdolCompany.UI.GroupsPage")(M2Pages)
+require("IdolCompany.UI.GroupWizards")(M2Pages)
+require("IdolCompany.UI.ProducePage")(M2Pages)
+require("IdolCompany.UI.RecruitPage")(M2Pages)
+require("IdolCompany.UI.RankPage")(M2Pages)
+require("IdolCompany.UI.ReportPage")(M2Pages)
+require("IdolCompany.UI.RoomsPanel")(M2Pages)
+
+return M2Pages

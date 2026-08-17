@@ -1,0 +1,75 @@
+local Time = {}
+
+Time.HOUR = 3600
+Time.DAY = 86400
+Time.OFFLINE_CAP = 8 * Time.HOUR
+
+--- Lua 5.4 的 os.date 要求整数秒；服务端 Tick 会带入 float dt
+function Time.AsUnix(unix)
+    local n = tonumber(unix)
+    if not n then return Time.Now() end
+    -- floor 到整秒；负数也按时间戳语义收束
+    if n >= 0 then
+        return math.floor(n)
+    end
+    return -math.floor(-n)
+end
+
+function Time.Now()
+    return os.time()
+end
+
+--- Asia/Shanghai day key approximation: UTC+8 without DST.
+function Time.DayKey(unix)
+    local shifted = Time.AsUnix(unix) + 8 * Time.HOUR
+    return os.date("!%Y-%m-%d", shifted)
+end
+
+--- ISO 风格周键：YYYY-Www（基于 UTC+8 自然周，周一为一周开始）
+function Time.WeekKey(unix)
+    local shifted = Time.AsUnix(unix) + 8 * Time.HOUR
+    local dayStart = shifted - (shifted % Time.DAY)
+    local wday = tonumber(os.date("!%w", dayStart)) -- 0=Sun
+    -- 转到周一：Sun=0 → 回退 6 天；Mon=1 → 0；Tue=2 → 1 ...
+    local mondayOffset = (wday == 0) and 6 or (wday - 1)
+    local monday = dayStart - mondayOffset * Time.DAY
+    return os.date("!%Y-W%W", monday)
+end
+
+function Time.Weekday(unix)
+    local shifted = Time.AsUnix(unix) + 8 * Time.HOUR
+    return tonumber(os.date("!%w", shifted)) -- 0=Sunday
+end
+
+function Time.DayStart(unix)
+    local shifted = Time.AsUnix(unix) + 8 * Time.HOUR
+    local dayStartUtc = shifted - (shifted % Time.DAY)
+    return dayStartUtc - 8 * Time.HOUR
+end
+
+function Time.FormatClock(unix)
+    local shifted = Time.AsUnix(unix) + 8 * Time.HOUR
+    return os.date("!%m-%d %H:%M", shifted)
+end
+
+--- 顶栏时钟：只显示时分，不带日期
+function Time.FormatHm(unix)
+    local shifted = Time.AsUnix(unix) + 8 * Time.HOUR
+    return os.date("!%H:%M", shifted)
+end
+
+function Time.FormatDuration(seconds)
+    seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+    local h = math.floor(seconds / 3600)
+    local m = math.floor((seconds % 3600) / 60)
+    if h > 0 then
+        return string.format("%d小时%d分", h, m)
+    end
+    return string.format("%d分", m)
+end
+
+function Time.ClampOfflineDelta(rawDelta)
+    return math.max(0, math.min(Time.OFFLINE_CAP, tonumber(rawDelta) or 0))
+end
+
+return Time

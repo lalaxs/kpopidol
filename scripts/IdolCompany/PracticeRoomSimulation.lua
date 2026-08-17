@@ -45,17 +45,20 @@ function PracticeRoomSimulation:Init(createAppearance, actorCount)
     print("[PRACTICE] 练习室行为模拟已启动，随机角色数量 " .. #self.actors)
 end
 
-function PracticeRoomSimulation:CreateActor(id, name, appearance)
+function PracticeRoomSimulation:CreateActor(id, name, appearance, slotIndex)
+    -- id 可能是数字（占位 NPC）或字符串（新规则 idolId），布局只用数字 slotIndex
+    local slot = tonumber(slotIndex) or tonumber(id) or 1
+    if slot < 1 then slot = 1 end
     return {
         id = id,
         name = name,
         appearance = appearance,
-        x = 0.08 + (((id - 1) % 10) / 9) * 0.84,
-        y = 0.12 + (math.floor((id - 1) / 10) % 3) * 0.36,
+        x = 0.08 + (((slot - 1) % 10) / 9) * 0.84,
+        y = 0.12 + (math.floor((slot - 1) / 10) % 3) * 0.36,
         targetX = 0.5,
         targetY = 0.5,
         moveSpeed = RandomRange(0.10, 0.16),
-        stateIndex = ((id - 1) % #STATE_SEQUENCE) + 1,
+        stateIndex = ((slot - 1) % #STATE_SEQUENCE) + 1,
         state = "wander",
         stateLabel = STATE_LABELS.wander,
         action = "walk",
@@ -69,18 +72,32 @@ function PracticeRoomSimulation:CreateActor(id, name, appearance)
     }
 end
 
+local function MemberFatigue(member)
+    if not member then return 0 end
+    if member.fatigue ~= nil then return member.fatigue end
+    -- 新规则 idol：用体力反推疲劳感
+    local stamina = member.condition and member.condition.stamina
+    if stamina ~= nil then return Clamp(100 - stamina, 0, 100) end
+    return 0
+end
+
+local function MemberIsTraining(member)
+    if not member then return false end
+    return member.status == "training" or member.status == "practice"
+end
+
 function PracticeRoomSimulation:SyncMembers(members, project)
     local membersById = {}
     local signatureParts = {}
-    for _, member in ipairs(members) do
+    for _, member in ipairs(members or {}) do
         membersById[member.id] = member
-        table.insert(signatureParts, tostring(member.id) .. ":" .. member.name)
+        table.insert(signatureParts, tostring(member.id) .. ":" .. tostring(member.name))
     end
     local signature = table.concat(signatureParts, "|")
     if signature ~= self.memberSignature then
         self.actors = {}
-        for index, member in ipairs(members) do
-            local actor = self:CreateActor(member.id, member.name, self.createAppearance(member.name))
+        for index, member in ipairs(members or {}) do
+            local actor = self:CreateActor(member.id, member.name, self.createAppearance(member.name), index)
             actor.memberId = member.id
             self.actors[index] = actor
         end
@@ -88,21 +105,30 @@ function PracticeRoomSimulation:SyncMembers(members, project)
         print("[PRACTICE] 已同步签约成员到练习室，当前人数 " .. #self.actors)
     end
 
-    local isProducing = project and project.status == "制作中"
+    -- 新规则 idol.status；project 参数可选（兼容旧调用）
+    local isProducing = false
     local isChoreographyActive = false
-    if isProducing then
-        for _, task in ipairs(project.tasks) do
-            if task.id == "choreography" and task.status == "制作中" then
-                isChoreographyActive = true
-                break
+    if type(project) == "table" then
+        isProducing = project.status == "制作中" or project.state == "producing"
+        if type(project.tasks) == "table" then
+            for _, task in ipairs(project.tasks) do
+                if task.id == "choreography" and task.status == "制作中" then
+                    isChoreographyActive = true
+                    break
+                end
             end
         end
     end
+
     for _, actor in ipairs(self.actors) do
         local member = membersById[actor.memberId]
-        local isTired = member and (member.fatigue or 0) >= 75
-        local targetState = isTired and "tired" or (isProducing and "practice" or "rest")
-        local targetLabel = isTired and "高疲劳休息" or (isChoreographyActive and "编舞排练" or (isProducing and "回归练习" or "休息恢复"))
+        local isTired = MemberFatigue(member) >= 75
+        local training = MemberIsTraining(member) or isProducing
+        local targetState = isTired and "tired" or (training and "practice" or "rest")
+        local targetLabel = isTired and "高疲劳休息"
+            or (isChoreographyActive and "编舞排练")
+            or (training and "练习中")
+            or "休息恢复"
         if actor.forcedState ~= targetState or actor.forcedLabel ~= targetLabel then
             actor.forcedState = targetState
             actor.forcedLabel = targetLabel

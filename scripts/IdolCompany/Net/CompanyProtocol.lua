@@ -1,0 +1,590 @@
+local CompanyProtocol = {}
+
+CompanyProtocol.VERSION = 2
+CompanyProtocol.SEASON_ID = "preseason_1"
+CompanyProtocol.COMPETITION_POOL_COUNT = 16
+CompanyProtocol.EVENTS = {
+    CLIENT_READY = "IdolCompanyClientReady",
+    COMMAND_REQUEST = "IdolCompanyCommandRequest",
+    COMMAND_RESPONSE = "IdolCompanyCommandResponse",
+    STATE_SNAPSHOT = "IdolCompanyStateSnapshot",
+    LEADERBOARD_REQUEST = "IdolCompanyLeaderboardRequest",
+    LEADERBOARD_RESPONSE = "IdolCompanyLeaderboardResponse",
+}
+
+CompanyProtocol.SERVER_EVENTS = {
+    CompanyProtocol.EVENTS.CLIENT_READY,
+    CompanyProtocol.EVENTS.COMMAND_REQUEST,
+    CompanyProtocol.EVENTS.LEADERBOARD_REQUEST,
+}
+
+CompanyProtocol.CLIENT_EVENTS = {
+    CompanyProtocol.EVENTS.COMMAND_RESPONSE,
+    CompanyProtocol.EVENTS.STATE_SNAPSHOT,
+    CompanyProtocol.EVENTS.LEADERBOARD_RESPONSE,
+}
+
+local MAX_ID_LENGTH = 80
+local MAX_ARRAY_ITEMS = 8
+local MAX_GROUP_MEMBERS = 5
+local MAX_NAME_LENGTH = 40
+
+local function BoundedString(value, maximum)
+    if type(value) ~= "string" then return nil end
+    local length = utf8.len(value)
+    if not length or length > maximum then return nil end
+    return value
+end
+
+local function TrimmedString(value, maximum)
+    local text = BoundedString(value, maximum)
+    if not text then return nil end
+    return text:gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function Id(value, label, required)
+    if value == nil and not required then return true, nil end
+    if type(value) == "number" then value = tostring(value) end
+    if type(value) == "table" then
+        value = value.id or value.staffId or value.idolId
+        if type(value) == "number" then value = tostring(value) end
+    end
+    local text = BoundedString(value, MAX_ID_LENGTH)
+    if not text or text == "" then return false, "缺少" .. (label or "ID") end
+    return true, text
+end
+
+local function Number(value, label, minimum, maximum, required)
+    if value == nil and not required then return true, nil end
+    local number = tonumber(value)
+    if not number or number < minimum or number > maximum then
+        return false, (label or "数值") .. "无效"
+    end
+    return true, number
+end
+
+local function StringArray(value, label, minimum, maximum)
+    if type(value) ~= "table" then return false, (label or "列表") .. "无效" end
+    if #value < minimum or #value > maximum then return false, (label or "列表") .. "数量无效" end
+    local out, seen = {}, {}
+    for _, item in ipairs(value) do
+        local ok, id = Id(item, label, true)
+        if not ok then return false, id end
+        if seen[id] then return false, (label or "列表") .. "不能重复" end
+        seen[id] = true
+        table.insert(out, id)
+    end
+    return true, out
+end
+
+local function Roles(value)
+    if value == nil then return true, {} end
+    if type(value) ~= "table" then return false, "担当配置无效" end
+    local out, count = {}, 0
+    for idolId, roleList in pairs(value) do
+        count = count + 1
+        if count > MAX_GROUP_MEMBERS then return false, "担当成员数量无效" end
+        local ok, normalizedId = Id(idolId, "成员", true)
+        if not ok then return false, normalizedId end
+        if type(roleList) == "string" then roleList = { roleList } end
+        if type(roleList) ~= "table" or #roleList > 8 then return false, "担当列表无效" end
+        local normalizedRoles = {}
+        for _, role in ipairs(roleList) do
+            local name = BoundedString(role, 32)
+            if not name then return false, "担当名称无效" end
+            table.insert(normalizedRoles, name)
+        end
+        out[normalizedId] = normalizedRoles
+    end
+    return true, out
+end
+
+local function NormalizeEmpty(params)
+    if params == nil or type(params) ~= "table" then return false, "参数格式错误" end
+    return true, {}
+end
+
+local function NormalizeBootstrap(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    if params.debugSeed ~= nil and type(params.debugSeed) ~= "boolean" then return false, "开局模式无效" end
+    return true, { debugSeed = params.debugSeed }
+end
+
+local function NormalizeDebugGroup(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local out = {}
+    if params.name ~= nil then
+        local name = TrimmedString(params.name, 24)
+        if not name or name == "" then return false, "团名无效" end
+        out.name = name
+    end
+    if params.count ~= nil then
+        local ok, count = Number(params.count, "成员数量", 1, MAX_GROUP_MEMBERS, true)
+        if not ok then return false, count end
+        out.count = math.floor(count)
+    end
+    if params.groupStyle ~= nil then
+        local style = BoundedString(params.groupStyle, 16)
+        if not style or style == "" then return false, "组合风格无效" end
+        out.groupStyle = style
+    end
+    if params.force ~= nil then out.force = params.force == true end
+    return true, out
+end
+
+local function NormalizeIdPayload(field, label)
+    return function(params)
+        if type(params) ~= "table" then return false, "参数格式错误" end
+        local ok, value = Id(params[field], label, true)
+        if not ok then return false, value end
+        return true, { [field] = value }
+    end
+end
+
+local function NormalizeCreateGroup(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local name = TrimmedString(params.name, 24)
+    if not name or name == "" then return false, "请填写团名" end
+    local ok, memberIds = StringArray(params.memberIds, "成员", 1, MAX_GROUP_MEMBERS)
+    if not ok then return false, memberIds end
+    local rolesOk, roles = Roles(params.roles)
+    if not rolesOk then return false, roles end
+    local style = BoundedString(params.groupStyle or "", 16)
+    if not style or style == "" then return false, "请选择组合风格" end
+    return true, { name = name, memberIds = memberIds, groupStyle = style, roles = roles }
+end
+
+local function NormalizeRenameGroup(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local ok, groupId = Id(params.groupId, "组合", true)
+    if not ok then return false, groupId end
+    local name = TrimmedString(params.name, 24)
+    if not name or name == "" then return false, "请填写团名" end
+    return true, { groupId = groupId, name = name }
+end
+
+local function NormalizeSetGroupRoles(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local ok, groupId = Id(params.groupId, "组合", true)
+    if not ok then return false, groupId end
+    local rolesOk, roles = Roles(params.roles)
+    if not rolesOk then return false, roles end
+    return true, { groupId = groupId, roles = roles }
+end
+
+local function NormalizeMemberChange(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local ok, groupId = Id(params.groupId, "组合", true)
+    if not ok then return false, groupId end
+    local memberOk, idolId = Id(params.idolId, "成员", true)
+    if not memberOk then return false, idolId end
+    return true, { groupId = groupId, idolId = idolId }
+end
+
+local function NormalizeCard(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local ok, cardIndex = Number(params.cardIndex or params.index, "卡位", 1, 9, true)
+    if not ok then return false, cardIndex end
+    return true, { cardIndex = math.floor(cardIndex) }
+end
+
+local function NormalizeAudition(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local tier = params.tier
+    if tier ~= "normal" and tier ~= "high" then return false, "试镜档位无效" end
+    return true, { tier = tier }
+end
+
+local function NormalizeReleasePlan(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local groupOk, groupId = Id(params.groupId, "组合", true)
+    if not groupOk then return false, groupId end
+    local titleOk, titleSongId = Id(params.titleSongId, "主打", true)
+    if not titleOk then return false, titleSongId end
+    local typeName = BoundedString(params.type or "", 16)
+    if typeName ~= "single" and typeName ~= "mini" and typeName ~= "full" then return false, "发行类型无效" end
+    local title = TrimmedString(params.title or "", MAX_NAME_LENGTH)
+    if params.title ~= nil and (not title or title == "") then return false, "发行名称无效" end
+    local daysOk, windowDays = Number(params.windowDays, "宣发窗口", 1, 7, true)
+    if not daysOk or (windowDays ~= 1 and windowDays ~= 3 and windowDays ~= 5 and windowDays ~= 7) then
+        return false, "宣发窗口天数须为 1/3/5/7"
+    end
+    local bsideOk, bsideSongIds = StringArray(params.bsideSongIds or {}, "B-side", 0, MAX_ARRAY_ITEMS)
+    if not bsideOk then return false, bsideSongIds end
+    if #bsideSongIds > 0 then
+        for _, songId in ipairs(bsideSongIds) do
+            if songId == titleSongId then return false, "主打不能同时作为 B-side" end
+        end
+    end
+    local parts = nil
+    if params.parts ~= nil then
+        if type(params.parts) ~= "table" or next(params.parts) == nil then return false, "Part 配置无效" end
+        parts = {}
+        local count, total = 0, 0
+        for idolId, percent in pairs(params.parts) do
+            count = count + 1
+            if count > MAX_GROUP_MEMBERS then return false, "Part 成员数量无效" end
+            local idolOk, normalizedId = Id(idolId, "成员", true)
+            if not idolOk then return false, normalizedId end
+            local percentOk, normalizedPercent = Number(percent, "Part", 0, 100, true)
+            if not percentOk then return false, normalizedPercent end
+            parts[normalizedId] = normalizedPercent
+            total = total + normalizedPercent
+        end
+        if math.abs(total - 100) > 0.001 then return false, "Part 合计必须为 100%" end
+    end
+    return true, {
+        groupId = groupId, type = typeName, title = title,
+        windowDays = windowDays, titleSongId = titleSongId,
+        bsideSongIds = bsideSongIds, parts = parts,
+    }
+end
+
+local function NormalizeBookShow(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local releaseOk, releaseId = Id(params.releaseId, "发行计划", true)
+    if not releaseOk then return false, releaseId end
+    local showOk, showId = Id(params.showId, "节目", true)
+    if not showOk then return false, showId end
+    return true, { releaseId = releaseId, showId = showId }
+end
+
+local function NormalizePractice(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local target = BoundedString(params.target or "", 16)
+    local intensity = BoundedString(params.intensity or "", 16)
+    local roomOk, roomId = Id(params.roomId or "practice_1", "房间", true)
+    if not roomOk then return false, roomId end
+    local hoursOk, hours = Number(params.hours, "时长", 1, 4, true)
+    if not hoursOk or (hours ~= 1 and hours ~= 2 and hours ~= 4) then return false, "练习时长须为 1/2/4 小时" end
+    if not target or target == "" or not intensity or intensity == "" then return false, "练习参数不完整" end
+    local out = { target = target, intensity = intensity, roomId = roomId, hours = hours }
+    if params.groupId ~= nil then
+        local groupOk, groupId = Id(params.groupId, "组合", true)
+        if not groupOk then return false, groupId end
+        out.groupId = groupId
+    else
+        local idolsOk, idolIds = StringArray(params.idolIds, "成员", 1, MAX_GROUP_MEMBERS)
+        if not idolsOk then return false, idolIds end
+        out.idolIds = idolIds
+    end
+    return true, out
+end
+
+local function NormalizeRest(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local out = {}
+    if params.idolIds ~= nil then
+        local idolsOk, idolIds = StringArray(params.idolIds, "成员", 1, MAX_GROUP_MEMBERS)
+        if not idolsOk then return false, idolIds end
+        out.idolIds = idolIds
+    elseif params.groupId ~= nil then
+        local groupOk, groupId = Id(params.groupId, "组合", true)
+        if not groupOk then return false, groupId end
+        out.groupId = groupId
+    end
+    local roomOk, roomId = Id(params.roomId or "lounge", "房间", true)
+    if not roomOk then return false, roomId end
+    local hoursOk, hours = Number(params.hours, "时长", 1, 4, true)
+    if not hoursOk or (hours ~= 1 and hours ~= 2 and hours ~= 4) then return false, "休息时长须为 1/2/4 小时" end
+    out.roomId = roomId
+    out.hours = hours
+    return true, out
+end
+
+local function NormalizeTeacherAssignment(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local teacherOk, teacherId = Id(params.teacherId, "老师", true)
+    if not teacherOk then return false, teacherId end
+    local roomOk, practiceRoomId = Id(params.practiceRoomId, "练习室", true)
+    if not roomOk then return false, practiceRoomId end
+    return true, { teacherId = teacherId, practiceRoomId = practiceRoomId }
+end
+
+local function NormalizeStaffAssignment(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local staffOk, staffId = Id(params.staffId, "员工", true)
+    if not staffOk then return false, staffId end
+    return true, { staffId = staffId }
+end
+
+local function NormalizeStaffTrain(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local staffOk, staffId = Id(params.staffId, "员工", true)
+    if not staffOk then return false, staffId end
+    local kind = BoundedString(params.kind or params.attr or "", 16)
+    if kind == "muse" then kind = "melody"
+    elseif kind == "craft" then kind = "arrange"
+    elseif kind == "mastery" then kind = "lyric" end
+    if kind ~= "melody" and kind ~= "lyric" and kind ~= "arrange" and kind ~= "restyle" and kind ~= "exp" then
+        return false, "培训项目无效"
+    end
+    return true, { staffId = staffId, kind = kind, attr = kind }
+end
+
+local function NormalizeHire(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local channel = BoundedString(params.channel or "normal", 16)
+    if channel == "internal" then channel = "normal"
+    elseif channel == "magazine" or channel == "headhunt" then channel = "advanced" end
+    if channel ~= "normal" and channel ~= "advanced" then return false, "招聘渠道无效" end
+    local out = { channel = channel }
+    if params.job ~= nil then
+        local job = BoundedString(params.job, 16)
+        if job ~= "producer" and job ~= "composer" and job ~= "lyricist" then
+            return false, "员工职位无效"
+        end
+        out.job = job
+    end
+    return true, out
+end
+
+local function NormalizeHireTeacher(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local subject = BoundedString(params.subject or "", 16)
+    if subject ~= "vocal" and subject ~= "dance" and subject ~= "stage" and subject ~= "rap" then return false, "老师科目无效" end
+    return true, { subject = subject }
+end
+
+local function NormalizeSongProduction(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local tierOk, tier = Number(params.tier, "投入档", 1, 6, true)
+    if not tierOk then return false, tier end
+    local fields = { "genreId", "themeId", "textureId", "moodId", "producerId" }
+    local out = { tier = math.floor(tier) }
+    for _, field in ipairs(fields) do
+        local ok, value = Id(params[field], field, true)
+        if not ok then return false, value end
+        out[field] = value
+    end
+    local composerSource = params.composerId
+    if composerSource == nil and type(params.composerRef) == "table" then
+        composerSource = params.composerRef.id
+    elseif composerSource == nil then
+        composerSource = params.composerRef
+    end
+    local lyricistSource = params.lyricistId
+    if lyricistSource == nil and type(params.lyricistRef) == "table" then
+        lyricistSource = params.lyricistRef.id
+    elseif lyricistSource == nil then
+        lyricistSource = params.lyricistRef
+    end
+    local composerOk, composerId = Id(composerSource, "作曲席", true)
+    if not composerOk then return false, composerId end
+    local lyricistOk, lyricistId = Id(lyricistSource, "作词席", true)
+    if not lyricistOk then return false, lyricistId end
+    out.composerId = composerId
+    out.lyricistId = lyricistId
+    if params.composerKind == "idol" or params.composerKind == "staff" then
+        out.composerKind = params.composerKind
+        out.composerRef = { type = params.composerKind, id = composerId }
+    end
+    if params.lyricistKind == "idol" or params.lyricistKind == "staff" then
+        out.lyricistKind = params.lyricistKind
+        out.lyricistRef = { type = params.lyricistKind, id = lyricistId }
+    end
+    if params.title ~= nil then
+        local title = TrimmedString(params.title, MAX_NAME_LENGTH)
+        if not title then return false, "曲名过长" end
+        out.title = title
+    end
+    if params.preset ~= nil then
+        local preset = BoundedString(params.preset, 16)
+        if preset ~= "genre" and preset ~= "vocal" and preset ~= "dance" and preset ~= "rap" and preset ~= "balanced" then
+            return false, "表演倾向无效"
+        end
+        out.preset = preset
+    end
+    return true, out
+end
+
+local function NormalizeDailyTag(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local ok, staffId = Id(params.staffId, "员工", true)
+    if not ok then return false, staffId end
+    local out = { staffId = staffId }
+    if params.axis ~= nil then
+        local axis = BoundedString(params.axis, 16)
+        if axis ~= "genre" and axis ~= "theme" and axis ~= "texture" and axis ~= "mood" then return false, "词条类型无效" end
+        out.axis = axis
+    end
+    return true, out
+end
+
+local function NormalizeDebugSpeed(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local ok, mul = Number(params.mul, "调试速度", 0.1, 120, true)
+    if not ok then return false, mul end
+    return true, { mul = mul }
+end
+
+local function NormalizeDebugPrep(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local ok, amount = Number(params.amount, "筹备增量", 1, 100, true)
+    if not ok then return false, amount end
+    return true, { amount = amount }
+end
+
+local COMMANDS = {
+    BootstrapNewGame = { method = "BootstrapNewGame", localAllowed = true, remoteAllowed = false, normalize = NormalizeBootstrap },
+    SwitchStartMode = { method = "SwitchStartMode", localAllowed = true, remoteAllowed = false, normalize = function(params)
+        if type(params) ~= "table" or type(params.debugSeed) ~= "boolean" then return false, "开局模式无效" end
+        return true, { debugSeed = params.debugSeed }
+    end },
+    SetDebugSpeed = { method = "SetDebugSpeed", localAllowed = true, remoteAllowed = false, normalize = NormalizeDebugSpeed },
+    DebugEnsureGroup = { method = "DebugEnsureGroup", localAllowed = true, remoteAllowed = false, normalize = NormalizeDebugGroup },
+    DebugAddPrep = { method = "DebugAddPrep", localAllowed = true, remoteAllowed = false, normalize = NormalizeDebugPrep },
+
+    StartAudition = { method = "StartAudition", localAllowed = true, remoteAllowed = true, normalize = NormalizeAudition },
+    SignTrainee = { method = "SignTrainee", localAllowed = true, remoteAllowed = true, normalize = NormalizeCard },
+    EndAudition = { method = "EndAudition", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    UpdateIdolAppearance = { method = "UpdateIdolAppearance", localAllowed = true, remoteAllowed = true, normalize = function(params)
+        if type(params) ~= "table" then return false, "参数格式错误" end
+        local ok, idolId = Id(params.idolId, "成员", true)
+        if not ok then return false, idolId end
+        if type(params.appearance) ~= "table" then return false, "外形数据无效" end
+        return true, { idolId = idolId, appearance = params.appearance }
+    end },
+    FireTrainee = { method = "FireTrainee", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("idolId", "成员") },
+
+    CreateGroup = { method = "CreateGroup", localAllowed = true, remoteAllowed = true, normalize = NormalizeCreateGroup },
+    RenameGroup = { method = "RenameGroup", localAllowed = true, remoteAllowed = true, normalize = NormalizeRenameGroup },
+    SetGroupRoles = { method = "SetGroupRoles", localAllowed = true, remoteAllowed = true, normalize = NormalizeSetGroupRoles },
+    AddGroupMember = { method = "AddGroupMember", localAllowed = true, remoteAllowed = true, normalize = NormalizeMemberChange },
+    RemoveGroupMember = { method = "RemoveGroupMember", localAllowed = true, remoteAllowed = true, normalize = NormalizeMemberChange },
+    DisbandGroup = { method = "DisbandGroup", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("groupId", "组合") },
+
+    CreateReleasePlan = { method = "CreateReleasePlan", localAllowed = true, remoteAllowed = true, normalize = NormalizeReleasePlan },
+    CancelReleasePlan = { method = "CancelReleasePlan", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
+    PublishRelease = { method = "PublishRelease", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
+    BookShow = { method = "BookShow", localAllowed = true, remoteAllowed = true, normalize = NormalizeBookShow },
+    CancelBooking = { method = "CancelBooking", localAllowed = true, remoteAllowed = true, normalize = function(params)
+        if type(params) ~= "table" then return false, "参数格式错误" end
+        local releaseOk, releaseId = Id(params.releaseId, "发行计划", true)
+        if not releaseOk then return false, releaseId end
+        local bookingOk, bookingId = Id(params.bookingId or params.showId, "报名", true)
+        if not bookingOk then return false, bookingId end
+        return true, { releaseId = releaseId, bookingId = bookingId }
+    end },
+    EndPromoWindow = { method = "EndPromoWindow", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
+
+    StartPractice = { method = "StartPractice", localAllowed = true, remoteAllowed = true, normalize = NormalizePractice },
+    StartRest = { method = "StartRest", localAllowed = true, remoteAllowed = true, normalize = NormalizeRest },
+    CancelSchedule = { method = "CancelSchedule", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("scheduleId", "日程") },
+    ExpandPracticeRoom = { method = "ExpandPracticeRoom", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    HireTeacher = { method = "HireTeacher", localAllowed = true, remoteAllowed = true, normalize = NormalizeHireTeacher },
+    AssignTeacher = { method = "AssignTeacher", localAllowed = true, remoteAllowed = true, normalize = NormalizeTeacherAssignment },
+
+    HireStaff = { method = "HireStaff", localAllowed = true, remoteAllowed = true, normalize = NormalizeHire },
+    FireStaff = { method = "FireStaff", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("staffId", "员工") },
+    UpgradeStudio = { method = "UpgradeStudio", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    SetStaffAssignment = { method = "SetStaffAssignment", localAllowed = true, remoteAllowed = true, normalize = NormalizeStaffAssignment },
+    TrainStaff = { method = "TrainStaff", localAllowed = true, remoteAllowed = true, normalize = NormalizeStaffTrain },
+    TrainStaffAttr = { method = "TrainStaffAttr", localAllowed = true, remoteAllowed = true, normalize = NormalizeStaffTrain },
+    ProduceDailyTag = { method = "ProduceDailyTag", localAllowed = true, remoteAllowed = true, normalize = NormalizeDailyTag },
+    StartSongProduction = { method = "StartSongProduction", localAllowed = true, remoteAllowed = true, normalize = NormalizeSongProduction },
+    StartRecording = { method = "StartRecording", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
+}
+
+function CompanyProtocol.RegisterServerEvents()
+    for _, eventName in ipairs(CompanyProtocol.SERVER_EVENTS) do
+        network:RegisterRemoteEvent(eventName)
+    end
+end
+
+function CompanyProtocol.RegisterClientEvents()
+    for _, eventName in ipairs(CompanyProtocol.CLIENT_EVENTS) do
+        network:RegisterRemoteEvent(eventName)
+    end
+end
+
+function CompanyProtocol.GetCommandDefinition(command)
+    return COMMANDS[command]
+end
+
+function CompanyProtocol.IsLocalCommandAllowed(command)
+    local definition = COMMANDS[command]
+    return definition ~= nil and definition.localAllowed == true
+end
+
+function CompanyProtocol.IsRemoteCommandAllowed(command)
+    local definition = COMMANDS[command]
+    return definition ~= nil and definition.remoteAllowed == true
+end
+
+-- 保留旧名称，语义明确为远程可提交命令。
+function CompanyProtocol.IsCommandAllowed(command)
+    return CompanyProtocol.IsRemoteCommandAllowed(command)
+end
+
+function CompanyProtocol.GetCommands(scope)
+    local list = {}
+    for command, definition in pairs(COMMANDS) do
+        if scope == "local" and definition.localAllowed
+            or scope == "remote" and definition.remoteAllowed
+            or scope == nil then
+            table.insert(list, command)
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+function CompanyProtocol.NormalizeLocalCommand(command, params)
+    local definition = COMMANDS[command]
+    if not definition or not definition.localAllowed then return false, "未注册的本地经营命令。" end
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    return definition.normalize(params)
+end
+
+function CompanyProtocol.PackCommand(command, params)
+    if not CompanyProtocol.IsRemoteCommandAllowed(command) then
+        return nil, "该经营命令不可在线提交。"
+    end
+    local ok, normalizedOrMessage = CompanyProtocol.NormalizeLocalCommand(command, params or {})
+    if not ok then return nil, normalizedOrMessage end
+    return {
+        version = CompanyProtocol.VERSION,
+        command = command,
+        params = normalizedOrMessage,
+    }
+end
+
+function CompanyProtocol.ValidateCommand(payload)
+    if type(payload) ~= "table" or payload.version ~= CompanyProtocol.VERSION then
+        return false, "命令协议版本不兼容。"
+    end
+    local command = payload.command
+    local definition = COMMANDS[command]
+    if not definition then return false, "未注册的经营命令。" end
+    if not definition.remoteAllowed then return false, "该经营命令不可在线提交。" end
+    if type(payload.params) ~= "table" then return false, "参数格式错误" end
+    local ok, normalizedOrMessage = definition.normalize(payload.params)
+    if not ok then return false, normalizedOrMessage end
+    return true, command, { normalizedOrMessage }
+end
+
+function CompanyProtocol.SanitizeProfile(profile)
+    local manager = type(profile) == "table" and profile.manager or nil
+    local company = type(profile) == "table" and profile.company or nil
+    local managerName = BoundedString(manager and manager.name, 12) or "经纪人"
+    local companyName = BoundedString(company and company.name, 16) or "新星娱乐"
+    local appearance = {}
+    local allowedAppearance = {
+        "gender", "skin", "bangs", "backHair", "eyes", "top", "bottom", "outfit", "hat", "accessory",
+        "hairColor", "eyeColor", "topColor", "bottomColor", "outfitColor", "hatColor", "accessoryColor",
+    }
+    local sourceAppearance = manager and type(manager.appearance) == "table" and manager.appearance or {}
+    for _, key in ipairs(allowedAppearance) do
+        local value = BoundedString(sourceAppearance[key], 64)
+        if value then appearance[key] = value end
+    end
+    appearance.name = managerName
+    return {
+        manager = { name = managerName, appearance = appearance },
+        company = { name = companyName },
+        onboardingCompleted = true,
+    }
+end
+
+return CompanyProtocol
