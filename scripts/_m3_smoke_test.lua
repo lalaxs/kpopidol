@@ -43,11 +43,16 @@ function Start()
         assert(#freeIds >= 1, "free idols")
         local take = {}
         for i = 1, math.min(3, #freeIds) do table.insert(take, freeIds[i]) end
+        local roles = {}
+        local fallbackRoles = { "leader", "main_vocal", "main_dance" }
+        for i, idolId in ipairs(take) do
+            roles[idolId] = fallbackRoles[i] or "visual"
+        end
         exec("CreateGroup", {
             name = "M3 Test Group",
             memberIds = take,
             groupStyle = "cool",
-            roles = {},
+            roles = roles,
         })
         local groups = sim:GetGroups()
         local found
@@ -71,11 +76,15 @@ function Start()
         local release = sim:GetActiveRelease(found.id)
         assert(release and release.state == "preparing", "preparing")
 
-        exec("StartPractice", {
+        exec("PlaceMembersInRoom", {
             groupId = found.id,
-            target = "vocal",
+            roomId = "practice_1",
+        })
+        exec("StartPractice", {
+            target = "prep_vocal",
             intensity = "hard",
             hours = 4,
+            roomId = "practice_1",
         })
         -- 推进时间 4 小时
         sim.state.debugSpeed = 1
@@ -84,10 +93,10 @@ function Start()
         assert((release.prep.vocal or 0) > 0, "vocal prep advanced: " .. tostring(release.prep.vocal))
 
         exec("StartPractice", {
-            groupId = found.id,
-            target = "dance",
+            target = "prep_dance",
             intensity = "hard",
             hours = 4,
+            roomId = "practice_1",
         })
         sim:Tick(4 * 3600)
         release = sim.state.releases[release.id]

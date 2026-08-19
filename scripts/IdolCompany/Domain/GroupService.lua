@@ -4,6 +4,7 @@
 
 local Id = require("IdolCompany.Core.Id")
 local Schema = require("IdolCompany.Data.Schema")
+local Catalogs = require("IdolCompany.Data.Catalogs")
 local MathUtil = require("IdolCompany.Core.MathUtil")
 local Shared = require("IdolCompany.Domain.Shared")
 
@@ -33,19 +34,111 @@ local function CollectGenders(state, memberIds)
     return genders
 end
 
+local function FindIdolByName(state, name, used)
+    if not name or name == "" then return nil end
+    for _, idol in pairs(state.idols or {}) do
+        if idol and idol.name == name and not used[idol.id] then
+            return idol
+        end
+    end
+    return nil
+end
+
+function GroupService.BuildRestorePayloads(sim, sourceState)
+    local payloads = {}
+    if type(sourceState) ~= "table" or type(sim.state) ~= "table" then
+        return payloads
+    end
+    for _, group in pairs(sourceState.groups or {}) do
+        if type(group) == "table" and group.name then
+            local exists = false
+            for _, current in pairs(sim.state.groups or {}) do
+                if current and current.name == group.name then
+                    exists = true
+                    break
+                end
+            end
+            if not exists then
+                local used, memberIds, roles = {}, {}, {}
+                for _, oldIdolId in ipairs(group.memberIds or {}) do
+                    local oldIdol = sourceState.idols and sourceState.idols[oldIdolId]
+                    local name = oldIdol and oldIdol.name or nil
+                    local idol = FindIdolByName(sim.state, name, used)
+                    if not idol and type(sim.state.idols) == "table" then
+                        idol = sim.state.idols[oldIdolId]
+                        if idol and used[idol.id] then idol = nil end
+                    end
+                    if idol then
+                        used[idol.id] = true
+                        table.insert(memberIds, idol.id)
+                        local roleId = group.roles and (group.roles[oldIdolId] or group.roles[tostring(oldIdolId)])
+                        if type(roleId) == "string" and roleId ~= "" then
+                            roles[idol.id] = roleId
+                        end
+                    end
+                end
+                if #memberIds > 0 then
+                    local fallbackRoles = { "leader", "main_vocal", "main_dance", "center", "visual" }
+                    for index, idolId in ipairs(memberIds) do
+                        if type(roles[idolId]) ~= "string" or roles[idolId] == "" then
+                            roles[idolId] = fallbackRoles[index] or "sub_vocal"
+                        end
+                    end
+                    table.insert(payloads, {
+                        name = group.name,
+                        memberIds = memberIds,
+                        groupStyle = group.groupStyle or "pure",
+                        roles = roles,
+                    })
+                end
+            end
+        end
+    end
+    return payloads
+end
+
+function GroupService.RestoreMissingGroups(sim, sourceState)
+    local restored = 0
+    for _, payload in ipairs(GroupService.BuildRestorePayloads(sim, sourceState)) do
+        local ok, message = GroupService.CreateGroup(sim, payload)
+        if ok then
+            restored = restored + 1
+        else
+            print("[GROUP] 恢复组合失败 " .. tostring(payload.name) .. "：" .. tostring(message))
+        end
+    end
+    return restored
+end
+
 function GroupService.CreateGroup(sim, payload)
     payload = payload or {}
     local name = tostring(payload.name or ""):gsub("^%s+", ""):gsub("%s+$", "")
     if name == "" then return Shared.Fail("请填写团名") end
+    for _, existing in pairs(sim.state.groups or {}) do
+        if existing and existing.name == name then
+            return Shared.Fail("已有同名组合：" .. name)
+        end
+    end
     local memberIds = payload.memberIds or {}
     if #memberIds < 1 then return Shared.Fail("至少选择 1 名成员") end
     if #memberIds > 5 then return Shared.Fail("人数上限 5") end
 
+    local rawRoles = payload.roles or {}
+    local roles = Schema.NormalizeGroupRoles and Schema.NormalizeGroupRoles(rawRoles) or rawRoles
     local genders = {}
     for _, idolId in ipairs(memberIds) do
         local idol = sim.state.idols[idolId]
         if not idol then return Shared.Fail("成员不存在：" .. tostring(idolId)) end
         if idol.groupId then return Shared.Fail(idol.name .. " 已在其他组合") end
+        local roleId = roles[idolId] or roles[tostring(idolId)]
+        if type(roleId) ~= "string" or roleId == "" then
+            return Shared.Fail((idol.name or "成员") .. " 必须选择担当")
+        end
+        if Catalogs.RoleDef and not Catalogs.RoleDef(roleId) then
+            return Shared.Fail((idol.name or "成员") .. " 的担当无效")
+        end
+        roles[idolId] = roleId
+        roles[tostring(idolId)] = roleId
         table.insert(genders, idol.gender)
     end
 
@@ -55,8 +148,10 @@ function GroupService.CreateGroup(sim, payload)
         memberIds = MathUtil.DeepCopy(memberIds),
         form = Schema.DetectForm(genders),
         groupStyle = payload.groupStyle or "pure",
-        roles = payload.roles or {},
+        roles = roles,
         groupFans = 0,
+        fanHeat = 0,
+        activityCooldown = {},
         debuted = false,
         currentReleaseId = nil,
         chemistry = 0,
@@ -69,6 +164,8 @@ function GroupService.CreateGroup(sim, payload)
     RecomputeChemistry(sim.state, group)
 
     sim.state.groups[group.id] = group
+    print(string.format("[GROUP] 组合已创建 id=%s name=%s members=%d",
+        tostring(group.id), tostring(group.name), #group.memberIds))
     Shared.PushNotice(sim.state, "组合成立：" .. group.name .. "（" .. group.form .. "）")
     sim:_SyncLegacyViews()
     return Shared.Ok("组合已创建", group)
@@ -90,7 +187,7 @@ function GroupService.SetGroupRoles(sim, payload)
     payload = payload or {}
     local group = sim.state.groups[payload.groupId]
     if not group then return Shared.Fail("组合不存在") end
-    group.roles = payload.roles or {}
+    group.roles = Schema.NormalizeGroupRoles and Schema.NormalizeGroupRoles(payload.roles) or (payload.roles or {})
     Shared.PushNotice(sim.state, "担当已更新：" .. group.name)
     sim:_SyncLegacyViews()
     return Shared.Ok("担当已更新", group)
@@ -184,6 +281,11 @@ function GroupService.DisbandGroup(sim, payload)
             return Shared.Fail("有进行中的发行计划，禁止解散")
         end
     end
+    for _, album in pairs(sim.state.albums or {}) do
+        if album.groupId == group.id and album.state == "releasing" then
+            return Shared.Fail("有进行中的专辑发行，禁止解散")
+        end
+    end
     local fee = 0
     if group.debuted then
         fee = 35000
@@ -199,6 +301,12 @@ function GroupService.DisbandGroup(sim, payload)
         end
     end
     local name = group.name
+    for _, album in pairs(sim.state.albums or {}) do
+        if album.groupId == group.id and album.state == "library" then
+            local AlbumService = require("IdolCompany.Domain.AlbumService")
+            AlbumService.ScrapAlbum(sim, { albumId = album.id })
+        end
+    end
     sim.state.groups[group.id] = nil
     Shared.PushNotice(sim.state, "已解散组合：" .. name .. (fee > 0 and (" · 费用 " .. fee) or ""))
     sim:_SyncLegacyViews()

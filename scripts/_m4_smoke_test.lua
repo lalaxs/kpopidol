@@ -78,10 +78,52 @@ function Start()
         assert(#Catalogs.EMERGENCE_RECIPES == 59, "emergence recipe count")
         local desk = Catalogs.MatchEmergence("pop", "first_love", "sweet", "piano")
         assert(desk and desk.name == "课桌情书" and desk.bonus == 14, "desk letter recipe")
+        assert(desk.dims and desk.dims.lyric > desk.dims.arrange, "desk letter leans lyric")
+        local campus = Catalogs.MatchEmergence("pop", "campus", "heal", "piano")
+        assert(campus and campus.name == "课桌情书", "wider desk letter net")
         local cheer = Catalogs.MatchEmergence("pop", "first_love", "sweet", "vocal_stack")
         assert(cheer and cheer.name == "应援色恋曲" and cheer.bonus == 15, "cheer recipe wins on texture")
         local finale = Catalogs.MatchEmergence("anthem", "world_tour", "epic", "orchestra")
         assert(finale and finale.name == "终章烟火" and finale.bonus == 19, "finale fireworks")
+        local loveBias = Catalogs.TagDimBias(Catalogs.FindTagDef("theme", "first_love"))
+        local breakupBias = Catalogs.TagDimBias(Catalogs.FindTagDef("theme", "breakup"))
+        assert(loveBias.lyric == breakupBias.lyric, "themes differ by shape not power")
+        assert(loveBias.hook > breakupBias.hook and breakupBias.arrange > loveBias.arrange, "first love vs breakup split")
+        local folkBias = Catalogs.TagDimBias(Catalogs.FindTagDef("genre", "folk"))
+        assert(folkBias.melody == 4 and folkBias.lyric == 3, "rare only nudges existing dims")
+        local scored = Catalogs.ScoreSongDims({
+            genreId = "pop",
+            themeId = "first_love",
+            moodId = "sweet",
+            textureId = "piano",
+            tier = 2,
+            staff = { melody = 60, lyric = 60, arrange = 60, hook = 60 },
+            random = function() return 0 end,
+        })
+        assert(scored.dims.lyric > scored.dims.arrange, "tags plus emergence sculpt lyric over arrange")
+        assert(scored.parts and scored.parts.staff.lyric > scored.parts.tier.lyric, "staff outweighs tier")
+        local staffOnly = Catalogs.ScoreSongDims({
+            genreId = "pop",
+            themeId = "first_love",
+            moodId = "sweet",
+            textureId = "piano",
+            tier = 2,
+            staff = { melody = 90, lyric = 90, arrange = 90, hook = 90 },
+            random = function() return 0 end,
+        })
+        local staffDelta = staffOnly.dims.lyric - scored.dims.lyric
+        assert(staffDelta >= 10 and staffDelta <= 14, "staff is the competence floor")
+        local noRecipe = Catalogs.ScoreSongDims({
+            genreId = "folk",
+            themeId = "club",
+            moodId = "sweet",
+            textureId = "glitch",
+            tier = 2,
+            staff = { melody = 60, lyric = 60, arrange = 60, hook = 60 },
+            random = function() return 0 end,
+        })
+        assert(not noRecipe.emergence, "mismatched axes skip emergence")
+        assert(scored.dims.lyric > noRecipe.dims.lyric, "emergence is extra not required")
         assert(Schema.ClassifySong({ melody = 80, lyric = 80, arrange = 80, hook = 80 }) == "balanced", "balanced class")
         assert(Schema.ClassifySong({ melody = 40, lyric = 40, arrange = 40, hook = 40 }) == "filler", "filler class")
         assert(Schema.ClassifySong({ melody = 50, lyric = 78, arrange = 50, hook = 50 }) == "lyricLead", "lyric lead class")

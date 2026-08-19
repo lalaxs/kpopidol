@@ -17,7 +17,7 @@ function Start()
             name = "  星火团  ",
             memberIds = { "idol_1", "idol_2" },
             groupStyle = "cool",
-            roles = { idol_1 = "leader" },
+            roles = { idol_1 = "leader", idol_2 = "main_vocal" },
         })
         assert(packed.version == Protocol.VERSION, "pack version")
         assert(packed.command == "CreateGroup", "pack command")
@@ -58,7 +58,7 @@ function Start()
             name = "协议联调团",
             memberIds = { free[1], free[2] },
             groupStyle = "pure",
-            roles = {},
+            roles = { [free[1]] = "leader", [free[2]] = "main_vocal" },
         })
         assert(okCmd, "create via gateway: " .. tostring(msg))
         local groups = sim:GetGroups()
@@ -80,6 +80,7 @@ function Start()
                 name = "第二团",
                 memberIds = { free2[1] },
                 groupStyle = "cute",
+                roles = { [free2[1]] = "center" },
             })
             assert(ok2, "second group " .. tostring(msg2))
         end

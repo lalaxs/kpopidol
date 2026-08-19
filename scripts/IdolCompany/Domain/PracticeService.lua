@@ -10,6 +10,299 @@ local Shared = require("IdolCompany.Domain.Shared")
 
 local PracticeService = {}
 
+local CLASSROOM_TARGETS = {
+    looks = true,
+    eq = true,
+    iq = true,
+    creative = true,
+}
+
+local PRACTICE_SKILL_TARGETS = {
+    vocal = true,
+    dance = true,
+    stage = true,
+    rap = true,
+    prep_vocal = true,
+    prep_dance = true,
+}
+
+local function CollectPreparingReleases(state, idolIds)
+    local seen, list = {}, {}
+    local function considerGroup(group)
+        if not group then return end
+        local rid = group.currentReleaseId
+        local release = rid and state.releases[rid] or nil
+        if release and release.state == "preparing" and not seen[release.id] then
+            seen[release.id] = true
+            table.insert(list, { group = group, release = release })
+        end
+    end
+    for _, idolId in ipairs(idolIds or {}) do
+        local idol = state.idols[idolId]
+        if idol and idol.groupId then
+            considerGroup(state.groups[idol.groupId])
+        end
+    end
+    return list
+end
+
+function PracticeService.GetPreparingReleasesForIdols(state, idolIds)
+    return CollectPreparingReleases(state, idolIds)
+end
+
+function PracticeService.NormalizeRoomOccupancy(state)
+    if not state then return end
+    state.flags = state.flags or {}
+    -- 旧档曾把所有空闲偶像默认塞进练习室；只迁移一次，之后放进去的人会留下。
+    if state.flags.roomOccupancyNormalized then return end
+    state.flags.roomOccupancyNormalized = true
+    local occupied = {}
+    for _, schedule in ipairs(state.schedules or {}) do
+        if schedule.kind == "practice" or schedule.kind == "rest" then
+            local roomId = schedule.roomId
+            if roomId then
+                for _, idolId in ipairs(schedule.idolIds or {}) do
+                    occupied[idolId] = roomId
+                end
+            end
+        end
+    end
+    for _, idol in pairs(state.idols or {}) do
+        if occupied[idol.id] then
+            idol.roomId = occupied[idol.id]
+        elseif idol.status ~= "training" and (idol.roomId == "classroom" or (type(idol.roomId) == "string" and idol.roomId:find("^practice_"))) then
+            idol.roomId = "office"
+        end
+    end
+end
+
+local function ResolveTrainingRoom(state, roomId)
+    roomId = roomId or "practice_1"
+    if roomId == "classroom" then
+        return { id = "classroom", capacity = 6, kind = "classroom" }
+    end
+    if roomId == "studio" then
+        return { id = "studio", capacity = 6, kind = "studio" }
+    end
+    if roomId == "lounge" then
+        return { id = "lounge", capacity = 6, kind = "lounge" }
+    end
+    local rooms = state.rooms and state.rooms.practice and state.rooms.practice.rooms or {}
+    for _, room in ipairs(rooms) do
+        if room.id == roomId then
+            return {
+                id = room.id,
+                capacity = tonumber(room.capacity) or 6,
+                kind = "practice",
+                teacherId = room.teacherId,
+            }
+        end
+    end
+    return nil
+end
+
+function PracticeService.GetActiveRoomSchedule(state, roomId)
+    if not state or not roomId then return nil end
+    local now = state.now or 0
+    local best = nil
+    for _, schedule in ipairs(state.schedules or {}) do
+        if schedule.roomId == roomId
+            and schedule.kind == "practice"
+            and (tonumber(schedule.endsAt) or 0) > now then
+            if not best or (tonumber(schedule.startedAt) or 0) > (tonumber(best.startedAt) or 0) then
+                best = schedule
+            end
+        end
+    end
+    return best
+end
+
+function PracticeService.GetRoomOccupants(state, roomId)
+    local list = {}
+    if not state or not roomId then return list end
+    for _, idol in pairs(state.idols or {}) do
+        if idol.roomId == roomId then
+            table.insert(list, idol)
+        end
+    end
+    table.sort(list, function(a, b)
+        return tostring(a.name or a.id) < tostring(b.name or b.id)
+    end)
+    return list
+end
+
+function PracticeService.GetRoomOccupantIds(state, roomId)
+    local ids = {}
+    for _, idol in ipairs(PracticeService.GetRoomOccupants(state, roomId)) do
+        table.insert(ids, idol.id)
+    end
+    return ids
+end
+
+-- 安排进入房间是玩家显式派遣：打断该成员的休息（从休息日程移除并清状态）
+local function InterruptRest(state, idolId)
+    local idol = state.idols and state.idols[idolId]
+    if not idol or idol.status ~= "resting" then return end
+    idol.status = "idle"
+    local schedules = state.schedules or {}
+    for i = #schedules, 1, -1 do
+        local schedule = schedules[i]
+        if schedule.kind == "rest" then
+            local ids = schedule.idolIds or {}
+            for j = #ids, 1, -1 do
+                if ids[j] == idolId then table.remove(ids, j) end
+            end
+            if #ids == 0 then
+                table.remove(schedules, i)
+            end
+        end
+    end
+end
+
+function PracticeService.PlaceMembersInRoom(sim, payload)
+    payload = payload or {}
+    local room = ResolveTrainingRoom(sim.state, payload.roomId or "practice_1")
+    if not room then return Shared.Fail("房间不存在") end
+    if PracticeService.GetActiveRoomSchedule(sim.state, room.id) then
+        return Shared.Fail("该房间正在训练，请结束后再调整人员")
+    end
+
+    local idolIds = payload.idolIds
+    local groupId = payload.groupId
+    -- 制作室（录音棚/摄影棚）仅支持整团进入，不允许散挑成员
+    if room.kind == "studio" and not groupId then
+        return Shared.Fail("制作室仅支持整团进入，请先选择组合")
+    end
+    if groupId and sim.state.groups[groupId] then
+        idolIds = MathUtil.DeepCopy(sim.state.groups[groupId].memberIds)
+    end
+    if type(idolIds) ~= "table" then return Shared.Fail("请选择成员") end
+    if #idolIds > (room.capacity or 6) then
+        return Shared.Fail(string.format("该房间最多 %d 人", room.capacity or 6))
+    end
+
+    local wanted = {}
+    for _, idolId in ipairs(idolIds) do
+        local idol = sim.state.idols[idolId]
+        if not idol then return Shared.Fail("成员不存在") end
+        if idol.status == "training" and idol.roomId ~= room.id then
+            return Shared.Fail((idol.name or "成员") .. " 正在其他房间训练")
+        end
+        -- 显式派遣可打断休息；仍在训练中（同房间外）才拦截
+        InterruptRest(sim.state, idolId)
+        wanted[idolId] = true
+    end
+
+    for _, idol in pairs(sim.state.idols or {}) do
+        if idol.roomId == room.id and not wanted[idol.id] then
+            idol.roomId = "office"
+            if idol.status == "training" then idol.status = "idle" end
+        end
+    end
+    for _, idolId in ipairs(idolIds) do
+        local idol = sim.state.idols[idolId]
+        if idol then
+            idol.roomId = room.id
+            if idol.status == "training" then idol.status = "idle" end
+        end
+    end
+
+    local verb = room.kind == "classroom" and "教学室" or "练习室"
+    Shared.PushNotice(sim.state, string.format("已安排 %d 人进入%s", #idolIds, verb))
+    print(string.format("[ROOM] 放入成员 room=%s people=%d", room.id, #idolIds))
+    sim:_SyncLegacyViews()
+    return Shared.Ok("成员已放入", { roomId = room.id, idolIds = idolIds })
+end
+
+local function MatchingTeacherMul(state, room, target)
+    local best = 1
+    local function consider(teacher)
+        if not teacher then return end
+        if teacher.subject == target.stat or teacher.subject == target.id then
+            local mul = 1 + (tonumber(teacher.level) or 1) * 0.15
+            if mul > best then best = mul end
+        end
+    end
+    if room.kind == "classroom" then
+        for _, teacher in pairs(state.teachers or {}) do
+            consider(teacher)
+        end
+        return best
+    end
+    if room.teacherId then
+        consider(state.teachers and state.teachers[room.teacherId])
+    end
+    return best
+end
+
+local function EstimateIdolGain(idol, intensity, teacherMul)
+    intensity = intensity or Catalogs.INTENSITY.normal
+    teacherMul = tonumber(teacherMul) or 1
+    local mood = idol and idol.condition and tonumber(idol.condition.mood) or 80
+    local iq = idol and idol.stats and tonumber(idol.stats.iq) or 50
+    return intensity.gain * (0.7 + mood / 200 + iq / 500) * 1.1 * teacherMul
+end
+
+local function EstimateCostMul(idol)
+    return Shared.HasTrait(idol and idol.traits, "fragile") and 1.3 or 1
+end
+
+function PracticeService.EstimateSession(state, payload)
+    payload = payload or {}
+    local hours = tonumber(payload.hours) or 2
+    local intensity = Catalogs.INTENSITY[payload.intensity or "normal"] or Catalogs.INTENSITY.normal
+    local target = Catalogs.PRACTICE_TARGETS[payload.target or "vocal"] or Catalogs.PRACTICE_TARGETS.vocal
+    local room = ResolveTrainingRoom(state, payload.roomId or "practice_1")
+    local teacherMul = room and MatchingTeacherMul(state, room, target) or 1
+    local idolIds = payload.idolIds
+    if (not idolIds or #idolIds == 0) and room then
+        idolIds = PracticeService.GetRoomOccupantIds(state, room.id)
+    end
+    local minGain, maxGain
+    local minStamina, maxStamina
+    local minMood, maxMood
+    for _, idolId in ipairs(idolIds or {}) do
+        local idol = state and state.idols and state.idols[idolId]
+        local gain = EstimateIdolGain(idol, intensity, teacherMul) * hours
+        local costMul = EstimateCostMul(idol)
+        local stamina = intensity.stamina * 5 * hours * costMul
+        local mood = intensity.stamina * 2 * hours * costMul
+        minGain = minGain and math.min(minGain, gain) or gain
+        maxGain = maxGain and math.max(maxGain, gain) or gain
+        minStamina = minStamina and math.min(minStamina, stamina) or stamina
+        maxStamina = maxStamina and math.max(maxStamina, stamina) or stamina
+        minMood = minMood and math.min(minMood, mood) or mood
+        maxMood = maxMood and math.max(maxMood, mood) or mood
+    end
+    if not minGain then
+        local gain = EstimateIdolGain(nil, intensity, teacherMul) * hours
+        local stamina = intensity.stamina * 5 * hours
+        local mood = intensity.stamina * 2 * hours
+        minGain, maxGain = gain, gain
+        minStamina, maxStamina = stamina, stamina
+        minMood, maxMood = mood, mood
+    end
+    local prepMin, prepMax
+    if target.kind == "prep" then
+        prepMin = minGain * 1.8
+        prepMax = maxGain * 1.8
+    end
+    return {
+        hours = hours,
+        intensity = intensity,
+        target = target,
+        teacherMul = teacherMul,
+        gainMin = minGain,
+        gainMax = maxGain,
+        staminaMin = minStamina,
+        staminaMax = maxStamina,
+        moodMin = minMood,
+        moodMax = maxMood,
+        prepMin = prepMin,
+        prepMax = prepMax,
+    }
+end
+
 function PracticeService.StartPractice(sim, payload)
     payload = payload or {}
     local hours = tonumber(payload.hours) or 2
@@ -19,44 +312,57 @@ function PracticeService.StartPractice(sim, payload)
     local target = Catalogs.PRACTICE_TARGETS[payload.target or "vocal"]
     if not target then return Shared.Fail("未知练习目标") end
 
-    local idolIds = payload.idolIds
-    local groupId = payload.groupId
-    if groupId and sim.state.groups[groupId] then
-        idolIds = MathUtil.DeepCopy(sim.state.groups[groupId].memberIds)
+    local room = ResolveTrainingRoom(sim.state, payload.roomId or "practice_1")
+    if not room then return Shared.Fail("房间不存在") end
+    if room.kind == "classroom" and not CLASSROOM_TARGETS[target.id] then
+        return Shared.Fail("教学室只支持文化/造型/情商/创作课")
     end
-    if type(idolIds) ~= "table" or #idolIds == 0 then return Shared.Fail("请选择练习成员") end
+    if room.kind == "practice" and not PRACTICE_SKILL_TARGETS[target.id] then
+        return Shared.Fail("练习室只支持唱/舞/台/说唱")
+    end
 
-    -- 若未指定团，从成员反查其团的进行中发行，用于推筹备
-    local releaseId = nil
-    if groupId and sim.state.groups[groupId] then
-        releaseId = sim.state.groups[groupId].currentReleaseId
-    else
+    local idolIds = PracticeService.GetRoomOccupantIds(sim.state, room.id)
+    local groupId = payload.groupId
+    if type(idolIds) ~= "table" or #idolIds == 0 then
+        return Shared.Fail("请先安排成员进入房间")
+    end
+    if PracticeService.GetActiveRoomSchedule(sim.state, room.id) then
+        return Shared.Fail("该房间正在训练，请结束后再安排")
+    end
+    do
+        local ActivityService = require("IdolCompany.Domain.ActivityService")
+        local startAt = sim.state.now
+        local endsAt = startAt + hours * Time.HOUR
         for _, idolId in ipairs(idolIds) do
-            local idol = sim.state.idols[idolId]
-            if idol and idol.groupId and sim.state.groups[idol.groupId] then
-                local rid = sim.state.groups[idol.groupId].currentReleaseId
-                if rid and sim.state.releases[rid] and sim.state.releases[rid].state == "preparing" then
-                    releaseId = rid
-                    groupId = idol.groupId
+            local reason = ActivityService.BusyReason(sim.state, idolId, startAt, endsAt)
+            if reason then return Shared.Fail(reason) end
+        end
+    end
+
+    local releaseId = nil
+    if target.kind == "prep" then
+        local preparing = CollectPreparingReleases(sim.state, idolIds)
+        if #preparing == 0 then
+            return Shared.Fail("当前成员没有进行中的专辑筹备")
+        end
+        if payload.releaseId then
+            for _, item in ipairs(preparing) do
+                if item.release.id == payload.releaseId then
+                    releaseId = item.release.id
+                    groupId = item.group.id
                     break
                 end
             end
+            if not releaseId then return Shared.Fail("该专辑不在筹备中") end
+        else
+            releaseId = preparing[1].release.id
+            groupId = preparing[1].group.id
         end
     end
 
-    -- 老师加成：匹配科目时写在 schedule 上，Advance 时读取
-    local teacherMul = 1
-    local practiceRooms = sim.state.rooms and sim.state.rooms.practice and sim.state.rooms.practice.rooms or {}
-    local roomId = payload.roomId or "practice_1"
-    for _, room in ipairs(practiceRooms) do
-        if room.id == roomId and room.teacherId and sim.state.teachers[room.teacherId] then
-            local teacher = sim.state.teachers[room.teacherId]
-            local subjectMap = { vocal = "vocal", dance = "dance", stage = "stage", rap = "rap" }
-            if subjectMap[target.stat] == teacher.subject or subjectMap[target.id] == teacher.subject then
-                teacherMul = 1 + (teacher.level or 1) * 0.15
-            end
-        end
-    end
+    local teacherMul = MatchingTeacherMul(sim.state, room, target)
+    local roomId = room.id
+    local isLesson = room.kind == "classroom"
 
     local schedule = {
         id = Id.Next("schedule"),
@@ -70,6 +376,8 @@ function PracticeService.StartPractice(sim, payload)
         releaseId = releaseId,
         teacherMul = teacherMul,
         groupId = groupId,
+        lesson = isLesson,
+        prep = target.kind == "prep",
     }
     table.insert(sim.state.schedules, schedule)
     for _, idolId in ipairs(idolIds) do
@@ -79,10 +387,13 @@ function PracticeService.StartPractice(sim, payload)
             idol.roomId = schedule.roomId
         end
     end
-    Shared.PushNotice(sim.state, string.format("已安排练习：%s · %s · %d 小时%s",
-        target.label, intensity.label, hours, teacherMul > 1 and " · 有老师加成" or ""))
+    local verb = isLesson and "上课" or "练习"
+    Shared.PushNotice(sim.state, string.format("已安排%s：%s · %s · %d 小时 · %d 人%s",
+        verb, target.label, intensity.label, hours, #idolIds, teacherMul > 1 and " · 有老师加成" or ""))
+    print(string.format("[ROOM] 开始%s room=%s target=%s hours=%d people=%d teacherMul=%.2f",
+        verb, roomId, target.id, hours, #idolIds, teacherMul))
     sim:_SyncLegacyViews()
-    return Shared.Ok("练习已开始", schedule)
+    return Shared.Ok(verb .. "已开始", schedule)
 end
 
 function PracticeService.StartRest(sim, payload)
@@ -99,6 +410,15 @@ function PracticeService.StartRest(sim, payload)
         for _, idol in pairs(sim.state.idols) do table.insert(idolIds, idol.id) end
     end
     if #idolIds == 0 then return Shared.Fail("没有可休息的成员") end
+    do
+        local ActivityService = require("IdolCompany.Domain.ActivityService")
+        local startAt = sim.state.now
+        local endsAt = startAt + hours * Time.HOUR
+        for _, idolId in ipairs(idolIds) do
+            local reason = ActivityService.BusyReason(sim.state, idolId, startAt, endsAt)
+            if reason then return Shared.Fail(reason) end
+        end
+    end
 
     local schedule = {
         id = Id.Next("schedule"),
@@ -121,6 +441,14 @@ function PracticeService.StartRest(sim, payload)
     return Shared.Ok("休息已开始", schedule)
 end
 
+local function ReleaseIdolFromSchedule(idol, _schedule)
+    if not idol then return end
+    if idol.status == "training" or idol.status == "resting" or idol.status == "promoting" then
+        idol.status = "idle"
+    end
+    -- 训练/上课结束后人留在当前房间，等待下一次设定目标
+end
+
 function PracticeService.CancelSchedule(sim, payload)
     payload = payload or {}
     local scheduleId = payload.scheduleId
@@ -130,8 +458,7 @@ function PracticeService.CancelSchedule(sim, payload)
         if schedule.id == scheduleId then
             cancelled = true
             for _, idolId in ipairs(schedule.idolIds or {}) do
-                local idol = sim.state.idols[idolId]
-                if idol then idol.status = "idle" end
+                ReleaseIdolFromSchedule(sim.state.idols[idolId], schedule)
             end
         else
             table.insert(remain, schedule)
@@ -225,7 +552,9 @@ function PracticeService.AdvanceSchedules(sim, dt)
     local hours = dt / Time.HOUR
     local remain = {}
     for _, schedule in ipairs(state.schedules) do
-        if schedule.kind == "practice" and schedule.endsAt > state.now - dt then
+        if schedule.kind == "activity" then
+            table.insert(remain, schedule)
+        elseif schedule.kind == "practice" and schedule.endsAt > state.now - dt then
             local intensity = Catalogs.INTENSITY[schedule.intensity] or Catalogs.INTENSITY.normal
             local target = Catalogs.PRACTICE_TARGETS[schedule.target] or Catalogs.PRACTICE_TARGETS.vocal
             local release = schedule.releaseId and state.releases[schedule.releaseId] or nil
@@ -235,13 +564,12 @@ function PracticeService.AdvanceSchedules(sim, dt)
                 if idol and not (idol.condition.injuryUntil and state.now < idol.condition.injuryUntil) then
                     local gain = intensity.gain * (0.7 + idol.condition.mood / 200 + idol.stats.iq / 500) * 1.1 * teacherMul
                     idol.stats[target.stat] = MathUtil.Clamp((idol.stats[target.stat] or 50) + gain * hours, 1, 99)
-                    if release and release.state == "preparing" and target.prep then
+                    if schedule.prep and release and release.state == "preparing" and target.prep then
                         release.prep[target.prep] = MathUtil.Clamp((release.prep[target.prep] or 0) + gain * 1.8 * hours, 0, 100)
                     end
                     local fragileMul = Shared.HasTrait(idol.traits, "fragile") and 1.3 or 1
                     idol.condition.stamina = MathUtil.Clamp(idol.condition.stamina - intensity.stamina * 5 * hours * fragileMul, 0, 100)
                     idol.condition.mood = MathUtil.Clamp(idol.condition.mood - intensity.stamina * 2 * hours * fragileMul, 0, 100)
-                    idol.condition.health = MathUtil.Clamp(idol.condition.health - intensity.stamina * 0.6 * hours * fragileMul, 0, 100)
                     idol.status = "training"
                     idol.roomId = schedule.roomId or "practice_1"
                     if idol.condition.stamina <= 5 then
@@ -266,10 +594,7 @@ function PracticeService.AdvanceSchedules(sim, dt)
             table.insert(remain, schedule)
         else
             for _, idolId in ipairs(schedule.idolIds or {}) do
-                local idol = state.idols[idolId]
-                if idol and (idol.status == "training" or idol.status == "resting") then
-                    idol.status = "idle"
-                end
+                ReleaseIdolFromSchedule(state.idols[idolId], schedule)
             end
         end
     end

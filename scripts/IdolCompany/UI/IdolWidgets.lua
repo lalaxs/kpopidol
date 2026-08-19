@@ -7,6 +7,8 @@
 local Shared = require("IdolCompany.UI.Shared")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local CharacterEditor = require("IdolCompany.CharacterEditor")
+local GenderMark = require("IdolCompany.UI.GenderMark")
+local Time = require("IdolCompany.Core.Time")
 
 local IdolWidgets = {}
 
@@ -20,6 +22,17 @@ local function GenderLabel(gender)
     if gender == "M" or gender == "male" then return "男" end
     if gender == "F" or gender == "female" then return "女" end
     return tostring(gender or "-")
+end
+
+local function GenderBadge(person)
+    return GenderMark {
+        gender = person and person.gender,
+        position = "absolute",
+        left = 4,
+        top = 4,
+        width = 18,
+        height = 18,
+    }
 end
 
 local function AppearanceGender(gender)
@@ -63,11 +76,15 @@ function IdolWidgets.GroupName(sim, idol)
     return group and group.name or "未入团"
 end
 
-function IdolWidgets.StatusLabel(idol)
+function IdolWidgets.StatusLabel(idol, sim)
+    if sim and sim.GetIdolScheduleText then
+        return sim:GetIdolScheduleText(idol)
+    end
     local status = idol and idol.status or "idle"
     if status == "training" then return "练习中" end
     if status == "resting" then return "休息中" end
     if status == "producing" then return "制作中" end
+    if status == "promoting" then return "活动中" end
     if status == "idle" then return "空闲" end
     return tostring(status)
 end
@@ -93,7 +110,11 @@ function IdolWidgets.IdolCard(ctx, opts)
 
     local appearance = IdolWidgets.EnsureAppearance(person)
     local selected = opts.selected == true
-    local cardBackground = selected and COLORS.chip or COLORS.surface
+    local selectedBg = COLORS.chipSelected or { 255, 150, 172, 255 }
+    local selectedBorder = COLORS.primaryPressed or COLORS.primary
+    local cardBackground = selected and selectedBg or COLORS.surface
+    local cardBorder = selected and selectedBorder or COLORS.line
+    local cardBorderWidth = selected and 2 or 1
     local name = person.name or "未命名"
     local styleText = Catalogs.StyleLabel(person.style)
     local groupName = IdolWidgets.GroupName(opts.sim or ctx.simulation, person)
@@ -148,7 +169,7 @@ function IdolWidgets.IdolCard(ctx, opts)
             text = line2 or "未入团",
             fontSize = 11,
             fontWeight = "bold",
-            fontColor = (line2 == "未入团") and COLORS.caption or COLORS.mintText,
+            fontColor = (line2 == "未入团" or line2 == "空闲") and COLORS.caption or COLORS.mintText,
             textAlign = "center",
             maxLines = 1,
         },
@@ -165,8 +186,11 @@ function IdolWidgets.IdolCard(ctx, opts)
     if badge and badge ~= "" then
         table.insert(kids, Chip(UI, COLORS, badge, selected))
     end
+    table.insert(kids, GenderBadge(person))
 
     return UI.Panel {
+        id = opts.id,
+        position = "relative",
         flexGrow = 1,
         flexBasis = 0,
         minHeight = figureAreaHeight + 72,
@@ -175,8 +199,8 @@ function IdolWidgets.IdolCard(ctx, opts)
         alignItems = "center",
         justifyContent = "flex-start",
         backgroundColor = cardBackground,
-        borderColor = COLORS.line,
-        borderWidth = 1,
+        borderColor = cardBorder,
+        borderWidth = cardBorderWidth,
         borderRadius = 12,
         boxShadow = ctx.PANEL_SHADOW,
         onClick = opts.onClick,
@@ -440,6 +464,12 @@ function IdolWidgets.BuildProfileBody(ctx, person, extra)
                             fontColor = COLORS.mintText,
                             textAlign = "center",
                         },
+                        extra.isCandidate and UI.Panel { height = 0 } or UI.Label {
+                            text = IdolWidgets.StatusLabel(person, sim),
+                            fontSize = 11,
+                            fontColor = COLORS.caption,
+                            textAlign = "center",
+                        },
                     },
                 },
             },
@@ -604,10 +634,10 @@ function IdolWidgets.OpenCandidateProfile(ctx, card)
         end,
         footer = function(close)
             local signingFee = card.signingFee or c.signingFeePaid or 0
-            return UI.Panel {
+            return ctx.UI.Panel {
                 padding = { 8, 0 },
                 children = {
-                    UI.Panel {
+                    ctx.UI.Panel {
                         width = "100%",
                         height = 54,
                         justifyContent = "center",
@@ -622,8 +652,8 @@ function IdolWidgets.OpenCandidateProfile(ctx, card)
                             end
                         end,
                         children = {
-                            UI.Label { text = "签约", fontSize = 12, fontWeight = "bold", fontColor = modalColors.white, textAlign = "center" },
-                            UI.Label { text = FormatNumber(signingFee), fontSize = 10, fontWeight = "bold", fontColor = modalColors.white, textAlign = "center" },
+                            ctx.UI.Label { text = "签约", fontSize = 12, fontWeight = "bold", fontColor = modalColors.white, textAlign = "center" },
+                            ctx.UI.Label { text = FormatNumber(signingFee), fontSize = 10, fontWeight = "bold", fontColor = modalColors.white, textAlign = "center" },
                         },
                     },
                 },
@@ -657,5 +687,128 @@ function IdolWidgets.Confirm(ctx, title, message, confirmText, onConfirm)
         end,
     })
 end
+
+
+function IdolWidgets.GroupCenterIdol(sim, group)
+    if not sim or not group then return nil end
+    local roles = group.roles or {}
+    for _, idolId in ipairs(group.memberIds or {}) do
+        local role = roles[idolId] or roles[tostring(idolId)]
+        if role == "center" then
+            return sim.state.idols[idolId]
+        end
+    end
+    local firstId = group.memberIds and group.memberIds[1]
+    return firstId and sim.state.idols[firstId] or nil
+end
+
+function IdolWidgets.GroupStatusText(sim, group, release)
+    release = release or (sim and sim.GetActiveRelease and sim:GetActiveRelease(group.id)) or nil
+    if release then
+        if release.state == "preparing" then
+            return string.format("发行筹备 %.0f%%", Shared.PrepAvg(release))
+        elseif release.state == "published" then
+            local remain = math.max(0, (release.windowEndsAt or sim.state.now) - sim.state.now)
+            return "回归期 · 剩 " .. Time.FormatDuration(remain)
+        end
+    end
+    return Shared.ReleaseStatusChip(release, group)
+end
+
+--- 与组合主界面列表同一套卡片：左文案 + 右侧 C 位立绘
+function IdolWidgets.GroupCard(ctx, opts)
+    opts = opts or {}
+    local UI, COLORS = ctx.UI, ctx.COLORS
+    local sim = opts.sim or ctx.simulation
+    local group = opts.group
+    if not group then
+        return UI.Label { text = "组合缺失", fontSize = 11, fontColor = COLORS.coral }
+    end
+    local release = opts.release
+    if release == nil and sim and sim.GetActiveRelease then
+        release = sim:GetActiveRelease(group.id)
+    end
+    local selected = opts.selected == true
+    local statusText = IdolWidgets.GroupStatusText(sim, group, release)
+    local statusActive = release ~= nil
+    local centerIdol = IdolWidgets.GroupCenterIdol(sim, group)
+    local figure = nil
+    if centerIdol and ctx.CharacterFigure then
+        figure = ctx.CharacterFigure {
+            appearance = IdolWidgets.EnsureAppearance(centerIdol),
+            width = 72,
+            height = 96,
+            actionId = "idle",
+            pointerEvents = "none",
+        }
+    end
+    return UI.Panel {
+        flexDirection = "row",
+        alignItems = "center",
+        padding = { 14, 16 },
+        gap = 12,
+        backgroundColor = selected and (COLORS.chipSelected or { 255, 150, 172, 255 }) or COLORS.surface,
+        borderColor = selected and (COLORS.primaryPressed or COLORS.primary) or COLORS.line,
+        borderWidth = selected and 2 or 1,
+        borderRadius = 16,
+        boxShadow = ctx.PANEL_SHADOW,
+        onClick = opts.onClick,
+        children = {
+            UI.Panel {
+                flexGrow = 1,
+                gap = 8,
+                children = {
+                    UI.Label {
+                        text = group.name,
+                        fontSize = 18,
+                        fontWeight = "bold",
+                        fontColor = COLORS.text,
+                        maxLines = 1,
+                    },
+                    UI.Panel {
+                        flexDirection = "row",
+                        alignItems = "center",
+                        gap = 6,
+                        children = {
+                            UI.Label {
+                                id = "group_card_status_" .. tostring(group.id),
+                                text = statusText,
+                                fontSize = 11,
+                                fontWeight = "bold",
+                                fontColor = statusActive and COLORS.primaryPressed or COLORS.caption,
+                            },
+                        },
+                    },
+                    UI.Panel {
+                        flexDirection = "row",
+                        flexWrap = "wrap",
+                        gap = 6,
+                        children = {
+                            Chip(UI, COLORS, Shared.FormLabel(group.form), false),
+                            Chip(UI, COLORS, Catalogs.StyleLabel(group.groupStyle), false),
+                            Chip(UI, COLORS, tostring(#(group.memberIds or {})) .. " 人", false),
+                        },
+                    },
+                    UI.Label {
+                        id = "group_card_fans_" .. tostring(group.id),
+                        text = "粉丝  " .. FormatNumber(group.groupFans),
+                        fontSize = 13,
+                        fontWeight = "bold",
+                        fontColor = COLORS.mintText,
+                    },
+                },
+            },
+            UI.Panel {
+                width = 76,
+                height = 100,
+                alignItems = "center",
+                justifyContent = "flex-end",
+                pointerEvents = "none",
+                children = figure and { figure } or {},
+            },
+        },
+    }
+end
+
 
 return IdolWidgets

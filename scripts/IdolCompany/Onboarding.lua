@@ -26,8 +26,6 @@ function Onboarding:Init(characterEditor, callbacks)
     self.managerNameError = ""
     self.companyNameError = ""
     self.errorMessage = ""
-    self.savePending = false
-    self.saveDelay = 0
     self.appearanceScrollPositions = {}
 end
 
@@ -45,14 +43,10 @@ function Onboarding:Initialize()
         return
     end
 
-    local draft = PlayerProfile.LoadDraft()
-    if draft then
-        self.draft = draft
-        if not SAFE_STATES[draft.state] then draft.state = "appearance" end
-        self.characterEditor:SetCurrent(draft.appearance)
-        self.state = "resume"
-        print("[ONBOARDING] 检测到未完成的创建草稿。")
-        return
+    -- 创建过程不落盘。若上次中途离开留下旧草稿，直接清掉，下次从欢迎页重新开始。
+    if PlayerProfile.LoadDraft() then
+        PlayerProfile.DeleteDraft()
+        print("[ONBOARDING] 已丢弃未完成的创建草稿，创建过程不存档。")
     end
 
     self.state = "welcome"
@@ -88,60 +82,31 @@ function Onboarding:StartNew()
     self.draft = PlayerProfile.CreateDraft(appearance)
     self.characterEditor:SetCurrent(self.draft.appearance)
     self.state = "appearance"
-    PlayerProfile.SaveDraft(self.draft)
-    print("[ONBOARDING] 已创建新的经纪人资料草稿。")
-    self:NotifyChanged()
-end
-
-function Onboarding:Resume()
-    if not self.draft then return end
-    self.state = SAFE_STATES[self.draft.state] and self.draft.state or "appearance"
-    self.characterEditor:SetCurrent(self.draft.appearance)
+    print("[ONBOARDING] 已开始创建经纪人资料（仅内存，确认开业后才存档）。")
     self:NotifyChanged()
 end
 
 function Onboarding:DiscardAndRestart()
-    PlayerProfile.DeleteDraft()
     self.draft = nil
     self.state = "welcome"
-    print("[ONBOARDING] 已丢弃旧草稿。")
+    print("[ONBOARDING] 已返回欢迎页，创建进度未保存。")
     self:NotifyChanged()
 end
 
-function Onboarding:SaveDraftNow()
-    if not self.draft then return false end
-    self.draft.state = self.state
-    self.draft.appearance = self.characterEditor:GetCurrentCopy()
-    local ok = PlayerProfile.SaveDraft(self.draft)
-    self.savePending = false
-    self.saveDelay = 0
-    return ok
-end
-
-function Onboarding:ScheduleSave()
-    self.savePending = true
-    self.saveDelay = 0.4
-end
-
-function Onboarding:Tick(timeStep)
-    if not self.savePending then return end
-    self.saveDelay = self.saveDelay - timeStep
-    if self.saveDelay <= 0 then self:SaveDraftNow() end
+function Onboarding:Tick(_timeStep)
 end
 
 function Onboarding:GoTo(state)
     if not self.draft then return end
-    self:SaveDraftNow()
+    if not SAFE_STATES[state] then return end
     self.state = state
     self.draft.state = state
-    PlayerProfile.SaveDraft(self.draft)
     print("[ONBOARDING] 进入步骤：" .. state)
     self:NotifyChanged()
 end
 
 function Onboarding:SetGender(gender)
     self.characterEditor:SetGender(gender)
-    self:ScheduleSave()
     self:NotifyChanged()
 end
 
@@ -152,13 +117,11 @@ end
 
 function Onboarding:SetOption(optionId)
     self.characterEditor:SetOption(optionId)
-    self:ScheduleSave()
     self:NotifyChanged()
 end
 
 function Onboarding:SetColor(color)
     self.characterEditor:SetColor(color)
-    self:ScheduleSave()
     self:NotifyChanged()
 end
 
@@ -166,14 +129,12 @@ function Onboarding:RandomizeAppearance()
     local name = self.draft and self.draft.managerName or ""
     local currentGender = self.characterEditor:GetCurrent().gender
     self.characterEditor:SetCurrent(CharacterEditor.CreateRandomAppearance(name, currentGender))
-    self:ScheduleSave()
     self:NotifyChanged()
 end
 
 function Onboarding:ResetAppearance()
     local name = self.draft and self.draft.managerName or ""
     self.characterEditor:SetCurrent(CharacterEditor.CreateDefaultAppearance(name))
-    self:ScheduleSave()
     self:NotifyChanged()
 end
 
@@ -182,7 +143,6 @@ function Onboarding:SetManagerName(value)
     self.draft.managerName = tostring(value or "")
     local _, message = PlayerProfile.ValidateManagerName(self.draft.managerName)
     self.managerNameError = message
-    self:ScheduleSave()
 end
 
 function Onboarding:RandomizeManagerName()
@@ -208,7 +168,6 @@ function Onboarding:SetCompanyName(value)
     self.draft.companyName = tostring(value or "")
     local _, message = PlayerProfile.ValidateCompanyName(self.draft.companyName)
     self.companyNameError = message
-    self:ScheduleSave()
 end
 
 function Onboarding:RandomizeCompanyName()
@@ -251,7 +210,7 @@ function Onboarding:Commit()
     }
 
     if not PlayerProfile.Save(profile) then
-        self.errorMessage = "无法保存玩家资料，你的创建草稿仍然保留。"
+        self.errorMessage = "无法保存玩家资料，请重试后再进入游戏。"
         self.state = "error"
         self:NotifyChanged()
         return false

@@ -41,6 +41,10 @@ function LocalCompanySession:SetPlayerProfile(profile)
     self.simulation:SetPlayerProfile(profile)
 end
 
+function LocalCompanySession:PeekSave()
+    return self.repository:Load()
+end
+
 function LocalCompanySession:LoadOrBootstrap()
     local data, errorCode = self.repository:Load()
     if not data then
@@ -49,15 +53,33 @@ function LocalCompanySession:LoadOrBootstrap()
         return false, "未恢复经营存档：" .. tostring(errorCode) .. "，已创建调试种子新档。"
     end
     local ok, message = self.simulation:ImportSaveData(data)
-    if ok then return true, message end
+    if ok then
+        local groups = self.simulation.GetGroups and self.simulation:GetGroups() or {}
+        print(string.format("[SAVE] 本地经营档已恢复 groups=%d", #groups))
+        return true, message
+    end
     self.simulation:BootstrapNewGame({ debugSeed = true })
     self.saveDirty = true
     return false, "经营存档恢复失败：" .. tostring(message) .. "，已重建调试种子。"
 end
 
+local IMMEDIATE_SAVE_COMMANDS = {
+    CreateGroup = true,
+    RenameGroup = true,
+    SetGroupRoles = true,
+    AddGroupMember = true,
+    RemoveGroupMember = true,
+    DisbandGroup = true,
+}
+
 function LocalCompanySession:Execute(command, payload, onCompleted)
     local ok, message, result = self.gateway:Execute(command, payload or {})
-    if ok then self.saveDirty = true end
+    if ok then
+        self.saveDirty = true
+        if IMMEDIATE_SAVE_COMMANDS[command] then
+            self:Save(false)
+        end
+    end
     if onCompleted then onCompleted(ok, message, result) end
     return ok, message, result
 end
@@ -82,6 +104,8 @@ function LocalCompanySession:Save(manual)
     if ok then
         self.saveDirty = false
         self.saveElapsed = 0
+        local groups = self.simulation.GetGroups and self.simulation:GetGroups() or {}
+        print(string.format("[SAVE] 本地经营档已写入 groups=%d", #groups))
         return true, manual and "经营进度已保存。" or ""
     end
     return false, manual and "经营进度保存失败。" or ""
@@ -92,6 +116,9 @@ function LocalCompanySession:GetRankingProvider()
 end
 
 function LocalCompanySession:Stop()
+    if self.saveDirty then
+        self:Save(false)
+    end
 end
 
 return LocalCompanySession

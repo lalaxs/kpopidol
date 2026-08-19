@@ -124,15 +124,15 @@ function PracticeRoomSimulation:SyncMembers(members, project)
         local member = membersById[actor.memberId]
         local isTired = MemberFatigue(member) >= 75
         local training = MemberIsTraining(member) or isProducing
-        local targetState = isTired and "tired" or (training and "practice" or "rest")
+        local targetState = isTired and "tired" or (training and "practice" or "wander")
         local targetLabel = isTired and "高疲劳休息"
             or (isChoreographyActive and "编舞排练")
             or (training and "练习中")
-            or "休息恢复"
+            or "待训练"
         if actor.forcedState ~= targetState or actor.forcedLabel ~= targetLabel then
             actor.forcedState = targetState
             actor.forcedLabel = targetLabel
-            local stateIndex = targetState == "practice" and 2 or (targetState == "tired" and 3 or 4)
+            local stateIndex = targetState == "practice" and 2 or (targetState == "tired" and 3 or 1)
             self:EnterState(actor, stateIndex, true)
             actor.stateLabel = targetLabel
         end

@@ -699,7 +699,7 @@ function CharacterEditor:DeleteSaved(index)
 end
 
 function CharacterEditor:Draw(ctx, fontId, width, height, elapsed, isOnboarding)
-    local backgroundColor = isOnboarding and { 255, 239, 246, 255 } or { 184, 184, 184, 255 }
+    local backgroundColor = isOnboarding and { 248, 244, 248, 255 } or { 184, 184, 184, 255 }
     CharacterDrawing.FillRect(ctx, 0, 0, width, height, backgroundColor)
 
     local previewTop = height * 0.145

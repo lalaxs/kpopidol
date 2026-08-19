@@ -15,6 +15,8 @@ local RemoteCompanySessionAdapter = require("IdolCompany.Session.RemoteCompanySe
 local M2Pages = require("IdolCompany.UI.M2Pages")
 local CharacterPage = require("IdolCompany.UI.CharacterPage")
 local Shared = require("IdolCompany.UI.Shared")
+local FloatingNotice = require("IdolCompany.UI.FloatingNotice")
+local Time = require("IdolCompany.Core.Time")
 
 -- 主路径：SimulationFacade + M2Pages + 命令网关。旧企划/部门/RoomModal 栈已移除。
 
@@ -44,6 +46,7 @@ local COLORS = {
     hero = { 36, 28, 48, 255 },
     heroSub = { 190, 180, 200, 255 },
     chip = { 255, 240, 244, 255 },
+    chipSelected = { 255, 150, 172, 255 },
     topbar = { 32, 24, 42, 255 },
     teal = { 48, 188, 168, 255 },
     tabIdle = { 255, 255, 255, 255 },
@@ -111,6 +114,8 @@ local characterEditor_ = CharacterEditor.New()
 local playerProfile_ = nil
 ---@type table|nil
 local onboarding_ = nil
+-- 前向声明：弹窗函数定义在文件末尾，供顶部 BuildUI 的 onClick 引用
+local OpenProfilePopup = nil
 local rivalRankAvatars_ = {
     CharacterEditor.CreateRandomAppearance("星野澪"),
     CharacterEditor.CreateRandomAppearance("沈知夏"),
@@ -141,9 +146,7 @@ local uiRoot_ = nil
 local refreshAccumulator_ = 0
 local saveAccumulator_ = 0
 local saveDirty_ = false
--- 列表页自动全量重建会闪烁；仅房间页较勤刷新时间/通知
-local LIST_PAGE_REFRESH_SEC = 8
-local ROOM_PAGE_REFRESH_SEC = 2
+local floatingNotice_ = FloatingNotice.New()
 -- 单行顶栏：头像跨两行 + 公司名/时间 + 经纪人与资源胶囊同行
 local TOPBAR_HEIGHT = 100
 local ROOM_TAB_HEIGHT = 52
@@ -157,6 +160,7 @@ local PRACTICE_SUBTAB_GAP = 8
 local ROOM_VIEWPORT = { x = 0, y = 0.228, w = 1, h = 0.485 }
 local FLOOR_RATIO = 0.70
 local recruitListSignature_ = nil
+local groupsPageSignature_ = nil
 local draggedRoomActor_ = nil
 local draggedRoomSimulation_ = nil
 local activeDragTouchId_ = nil
@@ -164,10 +168,16 @@ local activeDragTouchId_ = nil
 local ROOM_NAMES = {
     office = "办公室",
     practice = "练习室",
-    studio = "录音棚",
+    studio = "制作室",
     classroom = "教学室",
     lounge = "休息室",
     storage = "物料仓库", -- 兼容旧
+}
+
+-- 制作室子页签：录音棚（录音）/ 摄影棚（拍摄 MV）
+local STUDIO_SUBTABS = {
+    { id = "record", label = "录音棚" },
+    { id = "mv", label = "摄影棚" },
 }
 
 local ROOM_ORDER = { "office", "practice", "studio", "classroom", "lounge" }
@@ -178,7 +188,7 @@ local prototypeModalConfig_ = nil
 
 local PAGE_NAMES = {
     rooms = "房间",
-    rank = "排名",
+    rank = "活动",
     recruit = "招募",
     produce = "制作",
     groups = "组合",
@@ -214,7 +224,7 @@ local function GetRoomDragContext(logicalX, logicalY)
         activityWidth = width
         activityHeight = floorH
         actorSimulation = officeManagerSimulation_
-    elseif activeRoom_ == "practice" or activeRoom_ == "lounge" then
+    elseif activeRoom_ == "practice" or activeRoom_ == "lounge" or activeRoom_ == "classroom" or activeRoom_ == "studio" then
         activityX = 0
         activityY = floorY
         activityWidth = width
@@ -231,7 +241,7 @@ end
 
 local function CanDragRoomActor()
     return (activePage_ == "rooms" or activePage_ == "lobby")
-        and (activeRoom_ == "office" or activeRoom_ == "practice" or activeRoom_ == "lounge")
+        and (activeRoom_ == "office" or activeRoom_ == "practice" or activeRoom_ == "classroom" or activeRoom_ == "lounge" or activeRoom_ == "studio")
 end
 
 local function BeginRoomActorDrag(physicalX, physicalY)
@@ -275,6 +285,18 @@ end
 
 local SetNotice
 local GetRecruitListSignature
+local GetGroupsPageSignature
+local GetHudSignature
+local GetRoomsPageSignature
+local GetRankPageSignature
+local GetProducePageSignature
+local GetReportPageSignature
+local RefreshLiveTexts
+local hudSignature_ = nil
+local roomsPageSignature_ = nil
+local rankPageSignature_ = nil
+local producePageSignature_ = nil
+local reportPageSignature_ = nil
 
 local function SaveGameProgress(manual)
     if not companySession_ then return false end
@@ -300,59 +322,53 @@ local function LoadGameProgress()
     return ok
 end
 
-SetNotice = function(message)
+SetNotice = function(message, variant)
     if simulation_.state then
         simulation_.state.notice = message
     end
     simulation_.notice = message
-    print("[LUMEN] " .. message)
+    floatingNotice_:Show(message, variant or "warning")
+    print("[LUMEN] " .. tostring(message))
 end
 
-local function RunCommand(command, payload)
-    if not companySession_ then return false, "经营会话尚未初始化。" end
-    local ok, message, result = companySession_:Execute(command, payload or {})
+local function RunCommand(command, payload, onCompleted)
+    if not companySession_ then
+        local message = "经营会话尚未初始化。"
+        if onCompleted then onCompleted(false, message) end
+        return false, message
+    end
+    local ok, message, result = companySession_:Execute(command, payload or {}, onCompleted)
     if ok and command == "ExpandPracticeRoom" and result and result.id then
         Shared.ui.selectedPracticeRoomId = result.id
         print("[ROOM] 扩建成功，切到 " .. tostring(result.id))
     end
-    SetNotice(message)
+    if command ~= "ResolveReleaseAlbum" then
+        SetNotice(message)
+    elseif not ok then
+        SetNotice(message)
+    end
     if not companySession_:IsOnline() then
         MarkGameSaveDirty()
-        if not (activeModal_ and activeModalKey_) then
+        if command ~= "ResolveReleaseAlbum" and not (activeModal_ and activeModalKey_) then
             BuildUI()
         elseif not ok then
             print("[CMD] " .. tostring(command) .. " 失败：" .. tostring(message))
         end
     end
-    return ok, message
+    return ok, message, result
 end
+
+local suppressModalDismiss_ = false
 
 local function ClosePrototypeModal()
     if activeModal_ then
+        suppressModalDismiss_ = true
         activeModal_:Close()
+        suppressModalDismiss_ = false
         activeModal_ = nil
     end
     activeModalKey_ = nil
     prototypeModalConfig_ = nil
-end
-
-local function RefreshPrototypeModal()
-    if not activeModal_ or not prototypeModalConfig_ then return end
-    activeModal_:ClearContent()
-    if prototypeModalConfig_.subtitle and prototypeModalConfig_.subtitle ~= "" then
-        activeModal_:AddContent(UI.Label {
-            text = prototypeModalConfig_.subtitle,
-            fontSize = 11,
-            fontColor = COLORS.caption,
-            whiteSpace = "normal",
-        })
-    end
-    if prototypeModalConfig_.body then
-        activeModal_:AddContent(prototypeModalConfig_.body())
-    end
-    if prototypeModalConfig_.footer then
-        activeModal_:SetFooter(prototypeModalConfig_.footer(ClosePrototypeModal))
-    end
 end
 
 local function OpenPrototypeModal(config)
@@ -382,11 +398,16 @@ local function OpenPrototypeModal(config)
         boxShadow = MODAL_SHADOW,
         closeOnOverlay = false, -- 防误触
         closeOnEscape = true,
-        showCloseButton = true,
+        showCloseButton = config.showCloseButton ~= false,
+        maxHeight = config.modalMaxHeight,
         onClose = function()
             activeModal_ = nil
             activeModalKey_ = nil
+            local dismiss = prototypeModalConfig_ and prototypeModalConfig_.onDismiss
             prototypeModalConfig_ = nil
+            if dismiss and not suppressModalDismiss_ then
+                dismiss()
+            end
         end,
     }
     if config.subtitle and config.subtitle ~= "" then
@@ -403,9 +424,44 @@ local function OpenPrototypeModal(config)
     if config.footer then
         activeModal_:SetFooter(config.footer(ClosePrototypeModal))
     end
+    if config.modalFit == "portrait" then
+        local screenW = (UI.GetWidth and UI.GetWidth()) or 390
+        local screenH = (UI.GetHeight and UI.GetHeight()) or 800
+        local heightRatio = tonumber(config.modalHeightRatio) or 0.86
+        local fitSize = {
+            width = math.min(420, math.max(300, math.floor(screenW * 0.92))),
+            maxHeight = math.floor(screenH * heightRatio),
+        }
+        local originalRender = activeModal_.Render
+        activeModal_.Render = function(self, nvg)
+            local saved = self.size_
+            rawset(self, "size_", fitSize)
+            originalRender(self, nvg)
+            rawset(self, "size_", saved)
+        end
+    end
     activeModal_:Open()
     activeModal_.animProgress_ = 1
     activeModal_.targetAnimProgress_ = 1
+end
+
+local function RefreshPrototypeModal()
+    if not activeModal_ or not prototypeModalConfig_ then return end
+    activeModal_:ClearContent()
+    if prototypeModalConfig_.subtitle and prototypeModalConfig_.subtitle ~= "" then
+        activeModal_:AddContent(UI.Label {
+            text = prototypeModalConfig_.subtitle,
+            fontSize = 11,
+            fontColor = COLORS.caption,
+            whiteSpace = "normal",
+        })
+    end
+    if prototypeModalConfig_.body then
+        activeModal_:AddContent(prototypeModalConfig_.body())
+    end
+    if prototypeModalConfig_.footer then
+        activeModal_:SetFooter(prototypeModalConfig_.footer(ClosePrototypeModal))
+    end
 end
 
 local function SyncOfficeManager(profile)
@@ -501,6 +557,14 @@ local function SelectPracticeRoom(roomId)
     BuildUI()
 end
 
+local function SelectStudioSubTab(subTab)
+    EndRoomActorDrag()
+    Shared.ui.studioSubTab = subTab or "record"
+    print("[ROOM] 制作室子页签：" .. tostring(Shared.ui.studioSubTab))
+    SetNotice(Shared.ui.studioSubTab == "mv" and "已切换到「摄影棚」。" or "已切换到「录音棚」。")
+    BuildUI()
+end
+
 local function SelectRoom(room)
     EndRoomActorDrag()
     activeDragTouchId_ = nil
@@ -550,10 +614,21 @@ local function GetM2Context()
         CanRunCommand = function(command)
             return companySession_ and companySession_:CanExecute(command) or false
         end,
+        companySessionOnline = function()
+            return companySession_ and companySession_:IsOnline() == true
+        end,
         SetNotice = SetNotice,
         OpenModal = OpenPrototypeModal,
         CloseModal = ClosePrototypeModal,
         RefreshModal = RefreshPrototypeModal,
+        SuppressModalDismiss = function()
+            if prototypeModalConfig_ then
+                prototypeModalConfig_.onDismiss = nil
+            end
+        end,
+        GetActiveModal = function()
+            return activeModal_
+        end,
         Rebuild = function()
             if not (activeModal_ and activeModalKey_) then BuildUI() end
         end,
@@ -578,7 +653,7 @@ local function BuildPageContent()
     return {}
 end
 
-local function ResourceCapsule(label, value)
+local function ResourceCapsule(label, value, valueId)
     return UI.Panel {
         flexDirection = "row",
         alignItems = "center",
@@ -591,7 +666,7 @@ local function ResourceCapsule(label, value)
         flexShrink = 1,
         children = {
             UI.Label { text = label, fontSize = 9, fontColor = { 255, 255, 255, 180 }, maxLines = 1 },
-            UI.Label { text = value, fontSize = 11, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
+            UI.Label { id = valueId, text = value, fontSize = 11, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
         },
     }
 end
@@ -722,6 +797,84 @@ local function BuildPracticeSubTabs()
     }
 end
 
+-- 制作室子页签状态文案：录音中 / MV 拍摄中 / 空闲
+local function StudioSubTabStatus(subTabId)
+    local songs = simulation_ and simulation_.state and simulation_.state.songs or {}
+    if subTabId == "record" then
+        for _, song in pairs(songs) do
+            if song.state == "recording" then
+                return "录音中"
+            end
+        end
+        return "空闲"
+    end
+    for _, song in pairs(songs) do
+        if song.mvState == "shooting" then
+            return "拍摄中"
+        end
+    end
+    return "空闲"
+end
+
+local function StudioSubTabButton(def, selected, onClick)
+    local bg = selected and COLORS.primary or COLORS.surface
+    local fg = selected and COLORS.white or COLORS.text
+    return UI.Panel {
+        width = 84,
+        height = PRACTICE_SUBTAB_HEIGHT,
+        padding = { 6, 4 },
+        borderRadius = 16,
+        backgroundColor = bg,
+        alignItems = "center",
+        justifyContent = "center",
+        gap = 2,
+        boxShadow = { { x = 0, y = 3, blur = 8, color = { 40, 20, 40, 28 } } },
+        onClick = onClick,
+        children = {
+            UI.Label {
+                text = def.label,
+                fontSize = 12,
+                fontWeight = "bold",
+                fontColor = fg,
+                textAlign = "center",
+                maxLines = 1,
+            },
+            UI.Label {
+                text = StudioSubTabStatus(def.id),
+                fontSize = 10,
+                fontWeight = "bold",
+                fontColor = fg,
+                textAlign = "center",
+                maxLines = 1,
+            },
+        },
+    }
+end
+
+local function BuildStudioSubTabs()
+    local selectedTab = Shared.ui.studioSubTab or "record"
+    local kids = {}
+    for _, def in ipairs(STUDIO_SUBTABS) do
+        local tabId = def.id
+        table.insert(kids, StudioSubTabButton(def, tabId == selectedTab, function()
+            SelectStudioSubTab(tabId)
+        end))
+    end
+    return UI.Panel {
+        position = "absolute",
+        left = 12,
+        right = 12,
+        top = ROOM_TAB_TOP + ROOM_TAB_HEIGHT + PRACTICE_SUBTAB_GAP,
+        height = PRACTICE_SUBTAB_HEIGHT,
+        flexDirection = "row",
+        justifyContent = "center",
+        alignItems = "center",
+        gap = 8,
+        pointerEvents = "auto",
+        children = kids,
+    }
+end
+
 
 function BuildUI()
     -- 原型模态打开时：禁止整页每帧重绘（防丢点击/闪烁）
@@ -740,7 +893,7 @@ function BuildUI()
     local reportLabel = reportCount > 0 and ("报告 " .. tostring(reportCount)) or "报告"
 
     local navigation = {
-        { id = "rank", text = "排名" },
+        { id = "rank", text = "活动" },
         { id = "recruit", text = "成员" },
         { id = "rooms", text = "房间" },
         { id = "produce", text = "制作" },
@@ -781,6 +934,8 @@ function BuildUI()
                     width = 56, height = 56,
                     flexShrink = 0,
                     maskColor = COLORS.topbar,
+                    pointerEvents = "auto",
+                    onClick = function() OpenProfilePopup() end,
                 },
                 UI.Panel {
                     flexGrow = 1,
@@ -804,6 +959,7 @@ function BuildUI()
                                     maxLines = 1,
                                 },
                                 UI.Label {
+                                    id = "hud_clock",
                                     text = simulation_:GetClockText(),
                                     flexShrink = 0,
                                     fontSize = 16,
@@ -825,9 +981,9 @@ function BuildUI()
                                     fontColor = COLORS.heroSub,
                                     maxLines = 1,
                                 },
-                                ResourceCapsule("资金", FormatNumber(resources.cash)),
-                                ResourceCapsule("粉丝", FormatNumber(resources.fans)),
-                                ResourceCapsule("灵感", FormatNumber(resources.inspiration)),
+                                ResourceCapsule("资金", FormatNumber(resources.cash), "hud_cash"),
+                                ResourceCapsule("粉丝", FormatNumber(resources.fans), "hud_fans"),
+                                ResourceCapsule("灵感", FormatNumber(resources.inspiration), "hud_inspiration"),
                             },
                         },
                     },
@@ -866,13 +1022,19 @@ function BuildUI()
         if showPracticeSubTabs then
             table.insert(children, BuildPracticeSubTabs())
         end
+        local showStudioSubTabs = activeRoom_ == "studio"
+        if showStudioSubTabs then
+            table.insert(children, BuildStudioSubTabs())
+        end
+        local hasSubTabs = showPracticeSubTabs or showStudioSubTabs
 
-        local headerBottom = ROOM_TAB_TOP + ROOM_TAB_HEIGHT + (showPracticeSubTabs and (PRACTICE_SUBTAB_GAP + PRACTICE_SUBTAB_HEIGHT) or 0)
+        local headerBottom = ROOM_TAB_TOP + ROOM_TAB_HEIGHT + (hasSubTabs and (PRACTICE_SUBTAB_GAP + PRACTICE_SUBTAB_HEIGHT) or 0)
         table.insert(children, UI.Panel {
             position = "absolute", top = headerBottom + 8, right = 16,
             pointerEvents = "auto",
             children = {
                 UI.Button {
+                    id = "hud_report",
                     text = reportLabel,
                     variant = "primary",
                     width = reportCount > 0 and 84 or 68, height = 36, fontSize = 12,
@@ -902,6 +1064,7 @@ function BuildUI()
             children = {
                 M2Pages.BuildRoomActionGrid(GetM2Context(), activeRoom_),
                 UI.Label {
+                    id = "hud_notice",
                     text = simulation_:GetNotice() or "",
                     fontSize = 9, fontColor = COLORS.caption, maxLines = 1, whiteSpace = "normal",
                 },
@@ -944,6 +1107,7 @@ function BuildUI()
                     children = BuildPageContent(),
                 },
                 UI.Label {
+                    id = "hud_notice",
                     text = simulation_:GetNotice() or "",
                     fontSize = 9, fontColor = COLORS.caption, maxLines = 1,
                 },
@@ -976,7 +1140,18 @@ function BuildUI()
     }
     if activePage_ == "recruit" then
         recruitListSignature_ = GetRecruitListSignature()
+    elseif activePage_ == "groups" then
+        groupsPageSignature_ = GetGroupsPageSignature()
+    elseif activePage_ == "rooms" or activePage_ == "lobby" then
+        roomsPageSignature_ = GetRoomsPageSignature()
+    elseif activePage_ == "rank" then
+        rankPageSignature_ = GetRankPageSignature()
+    elseif activePage_ == "produce" or activePage_ == "production" or activePage_ == "inventory" then
+        producePageSignature_ = GetProducePageSignature()
+    elseif activePage_ == "report" then
+        reportPageSignature_ = GetReportPageSignature()
     end
+    hudSignature_ = GetHudSignature()
     UI.SetRoot(uiRoot_, true)
 end
 
@@ -1010,6 +1185,374 @@ GetRecruitListSignature = function()
     return table.concat(parts, "|")
 end
 
+GetGroupsPageSignature = function()
+    local ui = Shared.ui
+    local parts = {
+        tostring(ui.groupsView or "list"),
+        tostring(ui.selectedGroupId or ""),
+    }
+    -- 筹备中状态板的"曲目录音 / 主打 MV"进度随制作任务变化，需要触发重建
+    for _, song in pairs(simulation_.state.songs or {}) do
+        if song.state == "recording" or song.mvState == "shooting" or song.recordedAt or song.hasMv == true then
+            table.insert(parts, "gmk:" .. tostring(song.id) .. ":" .. tostring(song.state) .. ":" .. tostring(song.mvState) .. ":" .. tostring(song.recordedAt ~= nil))
+        end
+    end
+    for _, group in ipairs(simulation_:GetGroups()) do
+        local release = simulation_:GetActiveRelease(group.id)
+        local prepBucket = 0
+        if release and release.state == "preparing" then
+            prepBucket = math.floor((((release.prep and release.prep.vocal) or 0) + ((release.prep and release.prep.dance) or 0)) / 10)
+        end
+        table.insert(parts, table.concat({
+            tostring(group.id),
+            tostring(group.name or ""),
+            tostring(group.form or ""),
+            tostring(group.groupStyle or ""),
+            tostring(group.debuted and 1 or 0),
+            tostring(#(group.memberIds or {})),
+            release and tostring(release.id) or "",
+            release and tostring(release.state) or "",
+            tostring(prepBucket),
+        }, ":"))
+        if ui.groupsView == "detail" and ui.selectedGroupId == group.id then
+            for _, schedule in ipairs(simulation_.state.schedules or {}) do
+                if schedule.groupId == group.id and (schedule.endsAt or 0) > (simulation_.state.now or 0) then
+                    table.insert(parts, table.concat({
+                        tostring(schedule.id or ""),
+                        tostring(schedule.activityId or schedule.kind or ""),
+                    }, ":"))
+                end
+            end
+        end
+    end
+    return table.concat(parts, "|")
+end
+
+GetHudSignature = function()
+    local resources = simulation_:GetResources() or {}
+    local badges = simulation_.GetHudBadges and simulation_:GetHudBadges() or {}
+    return table.concat({
+        simulation_:GetClockText() or "",
+        FormatNumber(resources.cash),
+        FormatNumber(resources.fans),
+        FormatNumber(resources.inspiration),
+        simulation_:GetNotice() or "",
+        tostring((badges.pendingShows or 0) + (badges.endingSoon or 0) + (badges.demoReady or 0)),
+    }, "|")
+end
+
+GetRoomsPageSignature = function()
+    local parts = {
+        tostring(activeRoom_ or ""),
+        tostring(Shared.ui.selectedPracticeRoomId or ""),
+        tostring(#GetPracticeRooms()),
+        tostring(Shared.ui.studioSubTab or "record"),
+    }
+    -- 制作室子页签的状态文案（录音中/拍摄中/空闲）随制作任务变化，需要触发重建
+    for _, song in pairs(simulation_.state.songs or {}) do
+        if song.state == "recording" or song.mvState == "shooting" then
+            table.insert(parts, "mk:" .. tostring(song.id) .. ":" .. tostring(song.state) .. ":" .. tostring(song.mvState))
+        end
+    end
+    for _, schedule in ipairs(simulation_.state.schedules or {}) do
+        table.insert(parts, table.concat({
+            tostring(schedule.id or ""),
+            tostring(schedule.kind or ""),
+            tostring(schedule.roomId or ""),
+            tostring(schedule.activityId or ""),
+            tostring(schedule.groupId or ""),
+        }, ":"))
+    end
+    return table.concat(parts, "|")
+end
+
+GetRankPageSignature = function()
+    local parts = {
+        tostring(Shared.ui.rankSeg or "stage"),
+        tostring(Time.Weekday(simulation_.state.now)),
+    }
+    for _, group in ipairs(simulation_:GetGroups()) do
+        local info = simulation_.GetNextShow and simulation_:GetNextShow(group.id) or nil
+        if info and info.show then
+            table.insert(parts, table.concat({
+                tostring(group.id),
+                tostring(info.show.id or info.show.name or ""),
+                tostring(info.joinState or ""),
+            }, ":"))
+        end
+    end
+    for _, release in pairs(simulation_.state.releases or {}) do
+        if release.state == "published" then
+            table.insert(parts, tostring(release.id) .. ":" .. tostring(release.state))
+        end
+    end
+    return table.concat(parts, "|")
+end
+
+GetProducePageSignature = function()
+    local parts = { tostring(Shared.ui.produceSeg or "library") }
+    for _, song in pairs(simulation_.state.songs or {}) do
+        table.insert(parts, table.concat({
+            tostring(song.id or ""),
+            tostring(song.state or ""),
+            tostring(song.tier or ""),
+        }, ":"))
+    end
+    for _, album in pairs(simulation_.state.albums or {}) do
+        table.insert(parts, table.concat({
+            tostring(album.id or ""),
+            tostring(album.state or ""),
+            tostring(album.groupId or ""),
+        }, ":"))
+    end
+    for _, staff in pairs(simulation_.state.staff or {}) do
+        table.insert(parts, table.concat({
+            tostring(staff.id or ""),
+            tostring(staff.state or ""),
+        }, ":"))
+    end
+    return table.concat(parts, "|")
+end
+
+GetReportPageSignature = function()
+    local report = simulation_.GetReport and simulation_:GetReport() or {}
+    local parts = {}
+    for _, item in ipairs(report.items or {}) do
+        table.insert(parts, table.concat({
+            tostring(item.kind or item.type or ""),
+            tostring(item.releaseId or item.groupId or item.title or ""),
+            tostring(item.endingSoon and 1 or 0),
+            tostring(item.pendingShows or 0),
+            tostring(item.bookedShows or 0),
+        }, ":"))
+    end
+    return table.concat(parts, "|")
+end
+
+local function SetLabelText(id, text, color)
+    local function apply(root)
+        if not root or not root.FindById then return false end
+        local node = root:FindById(id)
+        if node and node.SetText then
+            node:SetText(text or "")
+            if color and node.SetFontColor then
+                node:SetFontColor(color)
+            end
+            return true
+        end
+        return false
+    end
+    if apply(uiRoot_) then return true end
+    if apply(activeModal_) then return true end
+    return false
+end
+
+local function SetBarValue(id, value)
+    local function apply(root)
+        if not root or not root.FindById then return false end
+        local node = root:FindById(id)
+        if node and node.SetValue then
+            node:SetValue(value)
+            return true
+        end
+        return false
+    end
+    if apply(uiRoot_) then return true end
+    if apply(activeModal_) then return true end
+    return false
+end
+
+-- 制作室任务进度（录音/MV）：房间页就地刷新倒计时与进度条
+local function RefreshStudioLiveTexts()
+    local Catalogs = require("IdolCompany.Data.Catalogs")
+    local now = simulation_.state.now or 0
+    local songs = simulation_.state.songs or {}
+    local subTab = Shared.ui.studioSubTab or "record"
+    local endsAt, totalHours
+    if subTab == "mv" then
+        totalHours = (Catalogs.MV and Catalogs.MV.hours) or 6
+        for _, s in pairs(songs) do
+            if s.mvState == "shooting" and s.mvEndsAt then
+                endsAt = s.mvEndsAt
+                break
+            end
+        end
+    else
+        totalHours = Catalogs.RECORDING.hours
+        for _, s in pairs(songs) do
+            if s.state == "recording" and s.recordEndsAt then
+                endsAt = s.recordEndsAt
+                break
+            end
+        end
+    end
+    if not endsAt then return end
+    local remain = math.max(0, endsAt - now)
+    SetLabelText("studio_task_remain", "剩余 " .. Time.FormatDuration(remain))
+    local total = totalHours * Time.HOUR
+    if total > 0 then
+        SetBarValue("studio_task_bar", math.min(1, math.max(0, 1 - remain / total)))
+    end
+end
+
+-- 专辑详情弹窗内曲目双标签的实时刷新（录音/MV 倒计时与完成态）
+local function RefreshModalLiveTexts()
+    if activeModalKey_ ~= "album_detail" then return end
+    local now = simulation_.state.now or 0
+    for _, song in pairs(simulation_.state.songs or {}) do
+        local recText, recColor = Shared.SongRecordTag(song, now, COLORS)
+        SetLabelText("album_rec_" .. tostring(song.id), recText, recColor)
+        local mvText, mvColor = Shared.SongMvTag(song, now, COLORS)
+        SetLabelText("album_mv_" .. tostring(song.id), mvText, mvColor)
+    end
+end
+
+local function RefreshHudInPlace()
+    if not uiRoot_ then return false end
+    local resources = simulation_:GetResources() or {}
+    local badges = simulation_.GetHudBadges and simulation_:GetHudBadges() or {}
+    local reportCount = (badges.pendingShows or 0) + (badges.endingSoon or 0) + (badges.demoReady or 0)
+    local reportLabel = reportCount > 0 and ("报告 " .. tostring(reportCount)) or "报告"
+    SetLabelText("hud_clock", simulation_:GetClockText())
+    SetLabelText("hud_cash", FormatNumber(resources.cash))
+    SetLabelText("hud_fans", FormatNumber(resources.fans))
+    SetLabelText("hud_inspiration", FormatNumber(resources.inspiration))
+    SetLabelText("hud_notice", simulation_:GetNotice() or "")
+    local report = uiRoot_:FindById("hud_report")
+    if report and report.SetText then
+        report:SetText(reportLabel)
+    end
+    hudSignature_ = GetHudSignature()
+    return true
+end
+
+local function ShouldRebuildForCurrentPage()
+    if activePage_ == "recruit" then
+        return recruitListSignature_ ~= GetRecruitListSignature()
+    end
+    if activePage_ == "groups" then
+        return groupsPageSignature_ ~= GetGroupsPageSignature()
+    end
+    if activePage_ == "rooms" or activePage_ == "lobby" then
+        return roomsPageSignature_ ~= GetRoomsPageSignature()
+    end
+    if activePage_ == "rank" then
+        return rankPageSignature_ ~= GetRankPageSignature()
+    end
+    if activePage_ == "produce" or activePage_ == "production" or activePage_ == "inventory" then
+        return producePageSignature_ ~= GetProducePageSignature()
+    end
+    if activePage_ == "report" then
+        return reportPageSignature_ ~= GetReportPageSignature()
+    end
+    return false
+end
+
+RefreshLiveTexts = function()
+    if not uiRoot_ then return end
+    if GetHudSignature() ~= hudSignature_ then
+        RefreshHudInPlace()
+    end
+    if activePage_ == "rooms" or activePage_ == "lobby" then
+        RefreshStudioLiveTexts()
+    end
+    if activePage_ == "groups" then
+        for _, group in ipairs(simulation_:GetGroups()) do
+            local release = simulation_:GetActiveRelease(group.id)
+            local status = nil
+            if release then
+                if release.state == "preparing" then
+                    local vocal = (release.prep and release.prep.vocal) or 0
+                    local dance = (release.prep and release.prep.dance) or 0
+                    status = string.format("发行筹备 %.0f%%", (vocal + dance) / 2)
+                elseif release.state == "published" then
+                    local remain = math.max(0, (release.windowEndsAt or simulation_.state.now) - simulation_.state.now)
+                    status = "回归期 · 剩 " .. Time.FormatDuration(remain)
+                    SetLabelText("group_remain", "回归中 · 剩余 " .. Time.FormatDuration(remain))
+                    local promo = release.promo or { stage = {}, sales = {} }
+                    SetLabelText("group_live_remain", string.format("剩余 %s · 舞台粉 %s · 销量 %s · 一位 %d",
+                        Time.FormatDuration(remain),
+                        FormatNumber((promo.stage and promo.stage.fanGain) or 0),
+                        FormatNumber((promo.sales and promo.sales.units) or 0),
+                        (promo.stage and promo.stage.numberOnes) or 0))
+                end
+            end
+            if status then
+                SetLabelText("group_card_status_" .. tostring(group.id), status)
+            end
+            SetLabelText("group_card_fans_" .. tostring(group.id), "粉丝  " .. FormatNumber(group.groupFans))
+        end
+    elseif activePage_ == "produce" or activePage_ == "production" or activePage_ == "inventory" then
+        local soonest, left
+        for _, song in pairs(simulation_.state.songs or {}) do
+            if song.state == "producing" and song.produceEndsAt then
+                local remain = math.max(0, song.produceEndsAt - simulation_.state.now)
+                if not left or remain < left then
+                    soonest = song
+                    left = remain
+                end
+            end
+        end
+        if left then
+            SetLabelText("produce_remain", Time.FormatDuration(left))
+        end
+    elseif activePage_ == "report" then
+        local report = simulation_.GetReport and simulation_:GetReport() or {}
+        for _, item in ipairs(report.items or {}) do
+            if item.remainSeconds then
+                SetLabelText("report_remain_" .. tostring(item.releaseId or item.title or ""),
+                    string.format("打歌 %d · 一位 %d · 待办 %d · 已报名 %d · 剩余 %s",
+                        item.sessions or 0, item.numberOnes or 0, item.pendingShows or 0, item.bookedShows or 0,
+                        Time.FormatDuration(item.remainSeconds or 0)))
+            end
+        end
+    elseif activePage_ == "rank" then
+        local Catalogs = require("IdolCompany.Data.Catalogs")
+        for _, event in ipairs(Catalogs.AllPrograms()) do
+            local view = simulation_.GetTodayProgramView and simulation_:GetTodayProgramView(event.id) or nil
+            if view then
+                local remain = view.remain or 0
+                local status
+                if view.isToday and view.today and view.today.nextSlot then
+                    status = Time.FormatDuration(remain) .. "后开演"
+                elseif view.isToday and view.today and view.today.current then
+                    status = (view.today.current.slotLabel or "本场") .. "已开演"
+                elseif view.isToday then
+                    status = "今日场次已结束"
+                elseif view.nextOcc then
+                    status = Time.FormatDuration(remain) .. "后开演"
+                else
+                    status = "本周暂无下场"
+                end
+                SetLabelText("rank_cd_" .. event.id, status)
+                SetLabelText("show_book_countdown", status)
+            end
+        end
+    end
+end
+
+local function CountGroups(state)
+    if type(state) ~= "table" or type(state.groups) ~= "table" then return 0 end
+    local count = 0
+    for _ in pairs(state.groups) do count = count + 1 end
+    return count
+end
+
+local function ReplayLocalGroupsToServer()
+    if not (isOnlineMode_ and companySession_ and companySession_:IsOnline()) then return end
+    local localSave = companySession_.PeekLocalSave and companySession_:PeekLocalSave() or nil
+    if type(localSave) ~= "table" then return end
+    local payloads = simulation_:BuildRestoreGroupPayloads(localSave)
+    if #payloads == 0 then return end
+    print(string.format("[GROUP] 准备向服务器补交 %d 个本地组合", #payloads))
+    for _, payload in ipairs(payloads) do
+        RunCommand("CreateGroup", payload, function(ok, message)
+            print("[GROUP] 补交 " .. tostring(payload.name) .. "：" .. tostring(ok) .. " " .. tostring(message))
+            if ok then SaveGameProgress(false) end
+        end)
+    end
+end
+
 local function SetupCompanySession(profile)
     if companySession_ then return end
     if isOnlineMode_ and not profile then return end
@@ -1025,15 +1568,19 @@ local function SetupCompanySession(profile)
     companySession_ = RemoteCompanySessionAdapter.New(localFallback)
     rankingProvider_ = companySession_:GetRankingProvider()
     companySession_:SetStateListener(function(snapshot)
+        local incomingGroups = CountGroups(snapshot and snapshot.state)
+        local localGroups = simulation_.GetGroups and simulation_:GetGroups() or {}
+        if incomingGroups == 0 and #localGroups > 0 then
+            print(string.format("[NETWORK] 服务器空档，保留本地 %d 个组合并等待补交", #localGroups))
+            ReplayLocalGroupsToServer()
+            BuildUI()
+            return
+        end
         local ok, message = simulation_:ImportSaveData(snapshot.state)
         if not ok then
-            print("[NETWORK] 权威状态导入失败：" .. tostring(message) .. "，本地暂用调试种子")
-            simulation_:BootstrapNewGame({ debugSeed = true })
-            if type(snapshot.profile) == "table" then
-                playerProfile_ = snapshot.profile
-                simulation_:SetPlayerProfile(playerProfile_)
-            end
-            SetNotice("服务器旧档已作废，等待权威服重建新档…")
+            print("[NETWORK] 权威状态导入失败：" .. tostring(message) .. "，保留本地经营档")
+            SetNotice("服务器旧档无法导入，已保留本地组合。")
+            ReplayLocalGroupsToServer()
             BuildUI()
             return
         end
@@ -1042,15 +1589,18 @@ local function SetupCompanySession(profile)
             simulation_:SetPlayerProfile(playerProfile_)
             SyncOfficeManager(playerProfile_)
         end
+        ReplayLocalGroupsToServer()
         saveDirty_ = false
         SetNotice("服务器经营状态已同步，版本 " .. tostring(snapshot.revision or 0)
             .. "，竞争池 " .. tostring(snapshot.competitionPoolId or "未分配") .. "。")
-        if activePage_ ~= "recruit" or recruitListSignature_ ~= GetRecruitListSignature() then
+        if ShouldRebuildForCurrentPage() then
             BuildUI()
+        else
+            RefreshLiveTexts()
         end
     end)
     companySession_:SetRankingListener(function()
-        if activePage_ == "rank" then BuildUI() end
+        -- 活动页现在是节目单，不再因排行榜心跳整页闪。
     end)
     companySession_:SetStatusListener(function(status, message)
         print("[NETWORK] " .. status .. "：" .. message)
@@ -1062,6 +1612,183 @@ local function SetupCompanySession(profile)
         end
     end)
     companySession_:Start(profile)
+end
+
+-- 清除全部本地存档并回到经纪人创建流程（重新开始游戏）。
+local function RestartWithClearedSave()
+    if companySession_ then
+        companySession_:Stop()
+        companySession_ = nil
+    end
+    PlayerProfile.ClearSave()
+    simulation_ = Simulation.New()
+    onboarding_ = Onboarding.New(characterEditor_, {
+        onChanged = function() BuildRootUI() end,
+        onCompleted = function(profile)
+            playerProfile_ = profile
+            simulation_:SetPlayerProfile(profile)
+            SyncOfficeManager(profile)
+            SetupCompanySession(profile)
+            LoadGameProgress()
+            SyncOfficeManager(profile)
+            BuildRootUI()
+        end,
+    })
+    onboarding_:Initialize()
+    playerProfile_ = nil
+    BuildRootUI()
+    print("[LUMEN] 存档已清除，已返回创建流程。")
+end
+
+-- 二次确认：是否清除存档
+local function OpenClearSaveConfirm()
+    OpenPrototypeModal({
+        key = "clear_save_confirm",
+        title = "清除存档",
+        modalSize = "sm",
+        showCloseButton = false,
+        closeOnOverlay = false,
+        body = function()
+            return UI.Label {
+                text = "是否确认清除存档？",
+                fontSize = 14,
+                fontWeight = "bold",
+                fontColor = COLORS.text,
+                whiteSpace = "normal",
+            }
+        end,
+        footer = function(close)
+            return UI.Panel {
+                flexDirection = "row",
+                gap = 10,
+                children = {
+                    UI.Button {
+                        text = "取消",
+                        variant = "secondary",
+                        flexGrow = 1,
+                        onClick = function() close() end,
+                    },
+                    UI.Button {
+                        text = "确认清除",
+                        variant = "error",
+                        flexGrow = 1,
+                        onClick = function()
+                            close()
+                            RestartWithClearedSave()
+                        end,
+                    },
+                },
+            }
+        end,
+    })
+end
+
+-- 设置弹窗：音乐 / 音效音量 + 清除存档入口（右上角 × 关闭）
+local function OpenSettingsPopup()
+    local audioSettings = PlayerProfile.LoadAudioSettings()
+    OpenPrototypeModal({
+        key = "settings",
+        title = "音乐和音效",
+        modalSize = "md",
+        closeOnOverlay = false,
+        body = function()
+            return UI.Panel {
+                gap = 18,
+                children = {
+                    UI.Panel {
+                        flexDirection = "row",
+                        alignItems = "center",
+                        gap = 12,
+                        children = {
+                            UI.Label { text = "音乐音量", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, flexShrink = 0, width = 76 },
+                            UI.Slider {
+                                flexGrow = 1,
+                                min = 0, max = 1, step = 0.01,
+                                value = audioSettings.music,
+                                onChange = function(_self, value)
+                                    if audio then audio:SetMasterGain(SOUND_MASTER, value) end
+                                    PlayerProfile.SaveAudioSettings({ music = value, sfx = audioSettings.sfx })
+                                end,
+                            },
+                        },
+                    },
+                    UI.Panel {
+                        flexDirection = "row",
+                        alignItems = "center",
+                        gap = 12,
+                        children = {
+                            UI.Label { text = "音效音量", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, flexShrink = 0, width = 76 },
+                            UI.Slider {
+                                flexGrow = 1,
+                                min = 0, max = 1, step = 0.01,
+                                value = audioSettings.sfx,
+                                onChange = function(_self, value)
+                                    if audio then audio:SetMasterGain(SOUND_EFFECT, value) end
+                                    PlayerProfile.SaveAudioSettings({ music = audioSettings.music, sfx = value })
+                                end,
+                            },
+                        },
+                    },
+                    UI.Button {
+                        text = "清除存档",
+                        variant = "error",
+                        width = "100%",
+                        onClick = function()
+                            ClosePrototypeModal()
+                            OpenClearSaveConfirm()
+                        end,
+                    },
+                },
+            }
+        end,
+    })
+end
+
+-- 头像主弹窗：公司名 / 玩家名 / 形象 / 说明 / 设置入口
+-- 注意：此处赋值给文件顶部已声明的同一 upvalue（非 local function），避免作用域遮蔽导致 onClick 捕获到 nil
+OpenProfilePopup = function()
+    local manager = playerProfile_ and playerProfile_.manager
+    local company = playerProfile_ and playerProfile_.company
+    local managerName = (manager and manager.name) or "经纪人"
+    local companyName = (company and company.name) or "事务所"
+    local appearance = (manager and manager.appearance) or nil
+    OpenPrototypeModal({
+        key = "profile",
+        title = "档案",
+        modalSize = "sm",
+        body = function()
+            return UI.Panel {
+                gap = 16,
+                alignItems = "center",
+                children = {
+                    AvatarPortrait {
+                        appearance = appearance,
+                        width = 96, height = 96,
+                        maskColor = COLORS.surface,
+                    },
+                    UI.Panel {
+                        alignItems = "center",
+                        gap = 4,
+                        children = {
+                            UI.Label { text = managerName, fontSize = 18, fontWeight = "bold", fontColor = COLORS.text },
+                            UI.Label { text = companyName, fontSize = 13, fontColor = COLORS.muted },
+                        },
+                    },
+                },
+            }
+        end,
+        footer = function(close)
+            return UI.Button {
+                text = "设置",
+                variant = "primary",
+                width = "100%",
+                onClick = function()
+                    close()
+                    OpenSettingsPopup()
+                end,
+            }
+        end,
+    })
 end
 
 function Start()
@@ -1081,8 +1808,9 @@ function Start()
             simulation_:SetPlayerProfile(profile)
             SyncOfficeManager(profile)
             SetupCompanySession(profile)
+            LoadGameProgress()
             SetNotice("欢迎，" .. profile.manager.name .. "。你的娱乐公司正式开业。")
-            BuildUI()
+            BuildRootUI()
         end,
     })
     onboarding_:Initialize()
@@ -1092,13 +1820,12 @@ function Start()
         activeRoom_ = "practice"
     end
     playerProfile_ = onboarding_ and onboarding_:GetProfile() or nil
-    SetupCompanySession(playerProfile_)
-    if not isOnlineMode_ then
+    -- 创建经纪人/公司期间不初始化经营会话，避免中途离开时落盘。
+    if not (onboarding_ and onboarding_:IsBlocking()) then
+        SetupCompanySession(playerProfile_)
         LoadGameProgress()
-    elseif not playerProfile_ then
-        simulation_:BootstrapNewGame({ debugSeed = true })
+        SyncOfficeManager(playerProfile_)
     end
-    SyncOfficeManager(playerProfile_)
     SubscribeToEvent(nvgContext_, "NanoVGRender", "HandleNanoVGRender")
     SubscribeToEvent("Update", "HandleUpdate")
     SubscribeToEvent("MouseButtonDown", "HandlePracticeMouseDown")
@@ -1107,6 +1834,12 @@ function Start()
     SubscribeToEvent("TouchBegin", "HandlePracticeTouchBegin")
     SubscribeToEvent("TouchMove", "HandlePracticeTouchMove")
     SubscribeToEvent("TouchEnd", "HandlePracticeTouchEnd")
+    -- 应用已保存的音量设置
+    local savedAudio = PlayerProfile.LoadAudioSettings()
+    if audio then
+        audio:SetMasterGain(SOUND_MASTER, savedAudio.music)
+        audio:SetMasterGain(SOUND_EFFECT, savedAudio.sfx)
+    end
     BuildRootUI()
     print("[LUMEN] 启动流程已加载。")
     if stressActorCount_ > 3 then
@@ -1115,7 +1848,11 @@ function Start()
 end
 
 function Stop()
-    if companySession_ then companySession_:Stop() companySession_ = nil end
+    if companySession_ then
+        if companySession_.Save then companySession_:Save(false) end
+        companySession_:Stop()
+        companySession_ = nil
+    end
     UI.Shutdown()
     if nvgContext_ then nvgDelete(nvgContext_) nvgContext_ = nil end
 end
@@ -1144,13 +1881,45 @@ function HandleUpdate(eventType, eventData)
             local roomId = Shared.ui.selectedPracticeRoomId or "practice_1"
             local filtered = {}
             for _, idol in ipairs(idols) do
-                if (idol.roomId or "practice_1") == roomId then
+                if idol.roomId == roomId then
+                    table.insert(filtered, idol)
+                end
+            end
+            practiceRoomSimulation_:SyncMembers(filtered, nil)
+        elseif activeRoom_ == "classroom" then
+            local filtered = {}
+            for _, idol in ipairs(idols) do
+                if idol.roomId == "classroom" then
+                    table.insert(filtered, idol)
+                end
+            end
+            practiceRoomSimulation_:SyncMembers(filtered, nil)
+        elseif activeRoom_ == "office" then
+            local filtered = {}
+            for _, idol in ipairs(idols) do
+                if (idol.roomId or "office") == "office" then
+                    table.insert(filtered, idol)
+                end
+            end
+            practiceRoomSimulation_:SyncMembers(filtered, nil)
+        elseif activeRoom_ == "lounge" then
+            local filtered = {}
+            for _, idol in ipairs(idols) do
+                if idol.roomId == "lounge" then
+                    table.insert(filtered, idol)
+                end
+            end
+            practiceRoomSimulation_:SyncMembers(filtered, nil)
+        elseif activeRoom_ == "studio" then
+            local filtered = {}
+            for _, idol in ipairs(idols) do
+                if idol.roomId == "studio" then
                     table.insert(filtered, idol)
                 end
             end
             practiceRoomSimulation_:SyncMembers(filtered, nil)
         else
-            practiceRoomSimulation_:SyncMembers(idols, nil)
+            practiceRoomSimulation_:SyncMembers({}, nil)
         end
     end
     practiceRoomSimulation_:Tick(delta)
@@ -1169,7 +1938,11 @@ function HandleUpdate(eventType, eventData)
     refreshAccumulator_ = refreshAccumulator_ + delta
     -- 原型/房间模态打开期间：禁止整页每帧重绘（防丢点击、闪烁）
     if activeModal_ and activeModalKey_ then
-        if refreshAccumulator_ >= 1 then refreshAccumulator_ = 0 end
+        if refreshAccumulator_ >= 1 then
+            refreshAccumulator_ = 0
+            -- 专辑详情弹窗内录音/MV 双标签倒计时就地刷新
+            RefreshModalLiveTexts()
+        end
         return
     end
     -- 形象编辑页：仅用户操作时重建，保留滚动位置
@@ -1182,11 +1955,13 @@ function HandleUpdate(eventType, eventData)
         if refreshAccumulator_ >= 1 then refreshAccumulator_ = 0 end
         return
     end
-    -- 非成员页维持原有的定时刷新策略。
-    local interval = (activePage_ == "rooms" or activePage_ == "lobby") and ROOM_PAGE_REFRESH_SEC or LIST_PAGE_REFRESH_SEC
-    if refreshAccumulator_ >= interval then
+    -- 列表页和房间页：时钟/倒计时就地改字，结构变化才整页重建。
+    if refreshAccumulator_ >= 1 then
         refreshAccumulator_ = 0
-        BuildUI()
+        RefreshLiveTexts()
+        if ShouldRebuildForCurrentPage() then
+            BuildUI()
+        end
     end
 end
 

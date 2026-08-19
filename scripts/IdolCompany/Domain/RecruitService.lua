@@ -75,7 +75,7 @@ function RecruitService.SignTrainee(sim, payload)
     sim.state.resources.cash = sim.state.resources.cash - fee
     local idol = card.candidate
     idol.signingFeePaid = fee
-    idol.roomId = "practice_1"
+    idol.roomId = "office"
     idol.status = "idle"
     sim.state.idols[idol.id] = idol
     card.signed = true

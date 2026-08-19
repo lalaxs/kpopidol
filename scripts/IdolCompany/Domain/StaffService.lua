@@ -236,7 +236,7 @@ function StaffService.ProduceDailyTag(sim, payload)
         local preferStyle = (tag.styleBias == staff.style) and 2 or 1
         local weight = preferStyle
         if tag.rarity == "rare" then
-            -- 稀有只更难抽出，不是更强
+            -- 稀有更难抽出；数值上只在已有维向上微增
             weight = (math.random() < rareChance) and preferStyle or 0
         end
         for _ = 1, weight do

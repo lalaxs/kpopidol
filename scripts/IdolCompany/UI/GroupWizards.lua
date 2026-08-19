@@ -47,27 +47,86 @@ local function ToggleMember(id)
             if mid ~= id then table.insert(nextIds, mid) end
         end
         ui.createMemberIds = nextIds
-    else
-        if #ui.createMemberIds >= 5 then return end
-        table.insert(ui.createMemberIds, id)
+        if ui.createRoles then ui.createRoles[id] = nil end
+        return false
     end
+    if #ui.createMemberIds >= 5 then return nil end
+    table.insert(ui.createMemberIds, id)
+    return true
+end
+
+local function CreateWizardMinHeight()
+    local physH = graphics and graphics.GetHeight and graphics:GetHeight() or 1280
+    local dpr = graphics and graphics.GetDPR and graphics:GetDPR() or 1
+    if not dpr or dpr <= 0 then dpr = 1 end
+    return math.floor((physH / dpr) * 0.78)
+end
+
+local function ApplyMemberCardSelected(card, COLORS, selected)
+    if not card then return end
+    local selectedBg = COLORS.chipSelected or { 255, 150, 172, 255 }
+    local selectedBorder = COLORS.primaryPressed or COLORS.primary
+    card:SetBackgroundColor(selected and selectedBg or COLORS.surface)
+    card:SetBorderColor(selected and selectedBorder or COLORS.line)
+    card:SetBorderWidth(selected and 2 or 1)
+end
+
+local function RoleOptions(idolId, roles)
+    local taken = {}
+    for otherId, roleId in pairs(roles or {}) do
+        if otherId ~= idolId and roleId then
+            local def = Catalogs.RoleDef(roleId)
+            if def and def.unique then taken[roleId] = true end
+        end
+    end
+    local options = {}
+    for _, def in ipairs(Catalogs.ROLES) do
+        table.insert(options, {
+            value = def.id,
+            label = def.label,
+            disabled = taken[def.id] == true,
+        })
+    end
+    return options
+end
+
+local function RefreshRoleDropdowns()
+    for idolId, dropdown in pairs(ui.createRoleDropdowns or {}) do
+        if dropdown and dropdown.SetOptions then
+            dropdown:SetOptions(RoleOptions(idolId, ui.createRoles))
+        end
+    end
+end
+
+local function MissingRoleNames(sim)
+    local names = {}
+    for _, idolId in ipairs(ui.createMemberIds) do
+        if not ui.createRoles[idolId] then
+            local idol = sim.state.idols[idolId]
+            table.insert(names, idol and idol.name or tostring(idolId))
+        end
+    end
+    return names
 end
 
 function M2Pages.BuildCreateWizardBody(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local step = ui.createStep
+    ui.createMemberCards = {}
+    ui.createRoleDropdowns = {}
     local kids = {
         UI.Label { text = "步骤 " .. step .. " / 3", fontSize = 10, fontColor = COLORS.caption },
     }
 
     if step == 1 then
-        table.insert(kids, UI.Label { text = "选择成员（1～5）与团名、团风", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, whiteSpace = "normal" })
+        table.insert(kids, UI.Label { text = "团名", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
         table.insert(kids, UI.TextField {
             value = ui.createName,
             placeholder = "输入团名",
             height = 40,
             onChange = function(_, value) ui.createName = value or "" end,
         })
+        table.insert(kids, UI.Label { text = "团风", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
         local styleRow = {}
         for _, style in ipairs(Catalogs.STYLES) do
             local sid = style.id
@@ -76,26 +135,48 @@ function M2Pages.BuildCreateWizardBody(ctx)
                 variant = ui.createStyle == sid and "primary" or "secondary",
                 height = 36, fontSize = 11, flexGrow = 1,
                 onClick = function()
+                    if ui.createStyle == sid then return end
                     ui.createStyle = sid
                     if ctx.RefreshModal then ctx.RefreshModal() end
                 end,
             })
         end
         table.insert(kids, UI.Panel { flexDirection = "row", gap = 6, children = styleRow })
+        ui.createMemberHint = UI.Label {
+            id = "create_member_hint",
+            text = string.format("选择成员（1～5）· 已选 %d 人", #ui.createMemberIds),
+            fontSize = 12,
+            fontWeight = "bold",
+            fontColor = COLORS.text,
+            whiteSpace = "normal",
+        }
+        table.insert(kids, ui.createMemberHint)
         do
             local cards = {}
             for _, idol in ipairs(FreeIdols(sim)) do
                 local selected = IsSelectedMember(idol.id)
                 local idolId = idol.id
-                table.insert(cards, IdolWidgets.IdolCard(ctx, {
+                local card = IdolWidgets.IdolCard(ctx, {
+                    id = "create_member_" .. tostring(idolId),
                     idol = idol,
                     sim = sim,
                     selected = selected,
                     onClick = function()
-                        ToggleMember(idolId)
-                        if ctx.RefreshModal then ctx.RefreshModal() end
+                        local nowSelected = ToggleMember(idolId)
+                        if nowSelected == nil then
+                            ctx.SetNotice("最多选择 5 名成员")
+                            return
+                        end
+                        ApplyMemberCardSelected(ui.createMemberCards[idolId], COLORS, nowSelected)
+                        local modal = ctx.GetActiveModal and ctx.GetActiveModal() or ctx.activeModal
+                        local hint = (modal and modal.FindById and modal:FindById("create_member_hint")) or ui.createMemberHint
+                        if hint and hint.SetText then
+                            hint:SetText(string.format("选择成员（1～5）· 已选 %d 人", #ui.createMemberIds))
+                        end
                     end,
-                }))
+                })
+                ui.createMemberCards[idolId] = card
+                table.insert(cards, card)
             end
             table.insert(kids, IdolWidgets.IdolCardGrid(ctx, cards, 3))
         end
@@ -103,31 +184,26 @@ function M2Pages.BuildCreateWizardBody(ctx)
             table.insert(kids, UI.Label { text = "没有未入团练习生。", fontSize = 11, fontColor = COLORS.coral })
         end
     elseif step == 2 then
-        table.insert(kids, UI.Label { text = "为成员选择担当（可跳过）", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, whiteSpace = "normal" })
+        table.insert(kids, UI.Label {
+            text = "为每位成员选择担当（必选，一人一个）",
+            fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, whiteSpace = "normal",
+        })
         for _, idolId in ipairs(ui.createMemberIds) do
             local idol = sim.state.idols[idolId]
             if idol then
-                local roleBtns = {}
-                for _, r in ipairs({ "leader", "main_vocal", "main_dance", "center", "rap", "visual" }) do
-                    ---@type string
-                    local rid = r
-                    local label = rid
-                    for _, def in ipairs(Catalogs.ROLES) do
-                        if def.id == rid then
-                            ---@type string
-                            label = def.label
-                        end
-                    end
-                    table.insert(roleBtns, UI.Button {
-                        text = label,
-                        variant = ui.createRoles[idolId] == rid and "primary" or "secondary",
-                        height = 32, fontSize = 10, width = "48%",
-                        onClick = function()
-                            ui.createRoles[idolId] = rid
-                            if ctx.RefreshModal then ctx.RefreshModal() end
-                        end,
-                    })
-                end
+                local currentId = idolId
+                local dropdown = UI.Dropdown {
+                    options = RoleOptions(currentId, ui.createRoles),
+                    value = ui.createRoles[currentId],
+                    placeholder = "选择担当",
+                    height = 40,
+                    maxVisibleItems = 6,
+                    onChange = function(_, value)
+                        ui.createRoles[currentId] = value
+                        RefreshRoleDropdowns()
+                    end,
+                }
+                ui.createRoleDropdowns[currentId] = dropdown
                 table.insert(kids, UI.Panel {
                     flexDirection = "row",
                     alignItems = "center",
@@ -145,19 +221,75 @@ function M2Pages.BuildCreateWizardBody(ctx)
                         UI.Panel {
                             flexGrow = 1,
                             flexBasis = 0,
-                            flexDirection = "row",
-                            flexWrap = "wrap",
                             gap = 6,
-                            children = roleBtns,
+                            children = {
+                                UI.Label {
+                                    text = idol.name .. " 的担当",
+                                    fontSize = 11,
+                                    fontWeight = "bold",
+                                    fontColor = COLORS.text,
+                                },
+                                dropdown,
+                            },
                         },
                     },
                 })
             end
         end
     else
-        table.insert(kids, UI.Label { text = "确认组建", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
-        table.insert(kids, UI.Label { text = "团名：" .. (ui.createName ~= "" and ui.createName or "（未填）"), fontSize = 12, fontColor = COLORS.text })
-        table.insert(kids, UI.Label { text = "团风：" .. Catalogs.StyleLabel(ui.createStyle), fontSize = 12, fontColor = COLORS.text })
+        table.insert(kids, UI.Label { text = "确认组建", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
+        table.insert(kids, UI.Panel {
+            flexDirection = "row",
+            gap = 10,
+            children = {
+                UI.Panel {
+                    flexGrow = 1,
+                    flexBasis = 0,
+                    minHeight = 84,
+                    padding = { 12, 14 },
+                    gap = 6,
+                    backgroundColor = COLORS.hero,
+                    borderRadius = 16,
+                    children = {
+                        UI.Label { text = "团名", fontSize = 11, fontWeight = "bold", fontColor = COLORS.heroSub },
+                        UI.Label {
+                            text = ui.createName ~= "" and ui.createName or "（未填）",
+                            fontSize = 22,
+                            fontWeight = "bold",
+                            fontColor = COLORS.white,
+                            maxLines = 1,
+                        },
+                    },
+                },
+                UI.Panel {
+                    flexGrow = 1,
+                    flexBasis = 0,
+                    minHeight = 84,
+                    padding = { 12, 14 },
+                    gap = 6,
+                    backgroundColor = COLORS.surfacePink,
+                    borderColor = COLORS.primary,
+                    borderWidth = 2,
+                    borderRadius = 16,
+                    children = {
+                        UI.Label { text = "团风", fontSize = 11, fontWeight = "bold", fontColor = COLORS.primary },
+                        UI.Label {
+                            text = Catalogs.StyleLabel(ui.createStyle),
+                            fontSize = 22,
+                            fontWeight = "bold",
+                            fontColor = COLORS.text,
+                            maxLines = 1,
+                        },
+                    },
+                },
+            },
+        })
+        table.insert(kids, UI.Label {
+            text = "成员与担当",
+            fontSize = 12,
+            fontWeight = "bold",
+            fontColor = COLORS.text,
+        })
         do
             local cards = {}
             for _, idolId in ipairs(ui.createMemberIds) do
@@ -166,6 +298,7 @@ function M2Pages.BuildCreateWizardBody(ctx)
                     table.insert(cards, IdolWidgets.IdolCard(ctx, {
                         idol = idol,
                         sim = sim,
+                        trailing = Catalogs.RoleLabel(ui.createRoles[idolId]),
                     }))
                 end
             end
@@ -173,7 +306,13 @@ function M2Pages.BuildCreateWizardBody(ctx)
         end
     end
 
-    return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = kids }
+    return UI.ScrollView {
+        flexGrow = 1,
+        scrollY = true,
+        gap = 8,
+        minHeight = CreateWizardMinHeight(),
+        children = kids,
+    }
 end
 
 function M2Pages.OpenCreateWizard(ctx)
@@ -186,6 +325,7 @@ function M2Pages.OpenCreateWizard(ctx)
             key = "create_group",
             title = "组建新组合",
             modalSize = "fullscreen",
+            modalMaxHeightRatio = 0.78,
             body = function() return M2Pages.BuildCreateWizardBody(ctx) end,
             footer = function(close)
                 local leftText = ui.createStep == 1 and "取消" or "上一步"
@@ -219,20 +359,30 @@ function M2Pages.OpenCreateWizard(ctx)
                                 ui.createStep = 2
                                 if ctx.RefreshModal then ctx.RefreshModal() end
                             elseif ui.createStep == 2 then
+                                local missing = MissingRoleNames(ctx.simulation)
+                                if #missing > 0 then
+                                    ctx.SetNotice("请为每位成员选择担当：" .. table.concat(missing, "、"))
+                                    return
+                                end
                                 ui.createStep = 3
                                 if ctx.RefreshModal then ctx.RefreshModal() end
                             else
-                                local ok = ctx.RunCommand("CreateGroup", {
-                                    name = ui.createName,
-                                    memberIds = ui.createMemberIds,
-                                    groupStyle = ui.createStyle,
-                                    roles = ui.createRoles,
-                                })
-                                if ok then
+                                if ui.createSubmitting then return end
+                                ui.createSubmitting = true
+                                local createdName = ui.createName
+                                local function FinishCreate(ok, message)
+                                    if not ui.createSubmitting and not ok then return end
+                                    ui.createSubmitting = false
+                                    if not ok then
+                                        ctx.SetNotice(message or "组建失败，请重试")
+                                        print("[GROUP] 确认组建失败：" .. tostring(message))
+                                        return
+                                    end
+                                    print("[GROUP] 确认组建成功：" .. tostring(createdName))
                                     close()
                                     local groups = ctx.simulation:GetGroups()
                                     for _, g in ipairs(groups) do
-                                        if g.name == ui.createName then
+                                        if g.name == createdName then
                                             ui.selectedGroupId = g.id
                                             ui.groupsView = "detail"
                                             break
@@ -244,6 +394,21 @@ function M2Pages.OpenCreateWizard(ctx)
                                     end
                                     if ctx.SelectPage then ctx.SelectPage("groups") end
                                 end
+                                local submitted, message = ctx.RunCommand("CreateGroup", {
+                                    name = createdName,
+                                    memberIds = ui.createMemberIds,
+                                    groupStyle = ui.createStyle,
+                                    roles = ui.createRoles,
+                                }, FinishCreate)
+                                if not submitted then
+                                    FinishCreate(false, message)
+                                    return
+                                end
+                                local online = ctx.companySessionOnline
+                                if type(online) == "function" then online = online() end
+                                if online then
+                                    ctx.SetNotice("正在组建组合…")
+                                end
                             end
                         end,
                     },
@@ -254,167 +419,68 @@ function M2Pages.OpenCreateWizard(ctx)
     open()
 end
 
--- ========== 准备发行 4 步 ==========
+-- ========== 发售专辑 2 步：选库存专辑 / 回归期 ==========
+
+local function AlbumTrackLine(sim, album)
+    local names = {}
+    local title = album and album.titleSongId and sim.state.songs[album.titleSongId]
+    if title then table.insert(names, "主打 " .. (title.title or "未命名")) end
+    for _, songId in ipairs((album and album.bsideSongIds) or {}) do
+        local song = sim.state.songs[songId]
+        if song then table.insert(names, song.title or "未命名") end
+    end
+    return table.concat(names, " / ")
+end
 
 function M2Pages.BuildReleaseWizardBody(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local step = ui.releaseStep
-    local typeDef = Catalogs.ReleaseType(ui.releaseType)
     local kids = {
-        UI.Label { text = "步骤 " .. step .. " / 4", fontSize = 10, fontColor = COLORS.caption },
+        UI.Label { text = "步骤 " .. step .. " / 2", fontSize = 10, fontColor = COLORS.caption },
     }
+    local albums = sim.GetGroupAlbums and sim:GetGroupAlbums(ui.releaseGroupId, "library") or {}
 
     if step == 1 then
-        table.insert(kids, UI.Label { text = "选择发行类型", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
-        for _, key in ipairs({ "single", "mini", "full" }) do
-            local def = Catalogs.ReleaseType(key)
-            local selected = ui.releaseType == key
-            table.insert(kids, UI.Button {
-                text = string.format("%s%s\n主打1 · B-side %d～%d · 筹备费 %s",
-                    selected and "✓ " or "",
-                    def.label, def.bsideMin, def.bsideMax, FormatNumber(def.prepFee)),
-                variant = selected and "primary" or "secondary",
-                height = 64, fontSize = 11,
-                onClick = function()
-                    ui.releaseType = key
-                    if ctx.RefreshModal then ctx.RefreshModal() end
-                end,
-            })
-        end
-    elseif step == 2 then
-        table.insert(kids, UI.Label { text = "选曲入盘并设置主打", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
-        table.insert(kids, UI.Label {
-            text = string.format("%s：B-side 需 %d～%d 首（可 0 若为单曲专辑）",
-                typeDef.label, typeDef.bsideMin, typeDef.bsideMax),
-            fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
-        })
-        local idle = sim:GetIdleSongs()
-        if #idle == 0 then
-            table.insert(kids, UI.Label { text = "没有空闲已录曲，无法准备发行。", fontSize = 12, fontColor = COLORS.coral, whiteSpace = "normal" })
-            table.insert(kids, GhostButton(UI, "去制作页看曲库", function()
+        table.insert(kids, UI.Label { text = "选择要发售的专辑", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
+        if #albums == 0 then
+            table.insert(kids, UI.Label { text = "这个团还没有已制作好的专辑。", fontSize = 12, fontColor = COLORS.coral, whiteSpace = "normal" })
+            table.insert(kids, GhostButton(UI, "去制作页制作专辑", function()
                 if ctx.CloseModal then ctx.CloseModal() end
                 if ctx.SelectPage then ctx.SelectPage("produce") end
             end))
         end
-        for _, song in ipairs(idle) do
-            local isTitle = ui.releaseTitleSongId == song.id
-            local isB = false
-            for _, id in ipairs(ui.releaseBsides) do if id == song.id then isB = true end end
-            local sid = song.id
+        for _, album in ipairs(albums) do
+            local selected = ui.releaseAlbumId == album.id
+            local aid = album.id
+            local typeDef = Catalogs.ReleaseType(album.type)
             table.insert(kids, UI.Panel {
-                padding = 10, gap = 6,
-                backgroundColor = COLORS.surface,
-                borderColor = COLORS.line, borderWidth = 1,
+                padding = 12, gap = 6,
+                backgroundColor = selected and COLORS.chip or COLORS.surface,
+                borderColor = selected and COLORS.primary or COLORS.line,
+                borderWidth = selected and 2 or 1,
+                onClick = function()
+                    ui.releaseAlbumId = aid
+                    ui.releaseType = album.type
+                    ui.releaseTitle = album.title
+                    ui.releaseTitleSongId = album.titleSongId
+                    ui.releaseBsides = album.bsideSongIds or {}
+                    ui.releaseStep = 2
+                    if ctx.RefreshModal then ctx.RefreshModal() end
+                end,
                 children = {
-                    UI.Label { text = song.title .. " · " .. song.grade, fontSize = 12, fontWeight = "bold", fontColor = COLORS.text },
-                    UI.Label { text = string.format("质量 %.0f · 唱%d 跳%d 说%d", song.quality, song.performance.vocal, song.performance.dance, song.performance.rap), fontSize = 9, fontColor = COLORS.caption },
-                    UI.Panel {
-                        flexDirection = "row", gap = 6,
-                        children = {
-                            UI.Button {
-                                text = isTitle and "主打 ✓" or "设为主打",
-                                variant = isTitle and "primary" or "secondary",
-                                height = 34, fontSize = 10, flexGrow = 1,
-                                onClick = function()
-                                    ui.releaseTitleSongId = sid
-                                    local nextB = {}
-                                    for _, id in ipairs(ui.releaseBsides) do
-                                        if id ~= sid then table.insert(nextB, id) end
-                                    end
-                                    ui.releaseBsides = nextB
-                                    if ui.releaseTitle == "" then ui.releaseTitle = song.title end
-                                    if ctx.RefreshModal then ctx.RefreshModal() end
-                                end,
-                            },
-                            UI.Button {
-                                text = isB and "B-side ✓" or "加入 B-side",
-                                variant = isB and "primary" or "secondary",
-                                height = 34, fontSize = 10, flexGrow = 1,
-                                disabled = isTitle,
-                                onClick = function()
-                                    if isB then
-                                        local nextB = {}
-                                        for _, id in ipairs(ui.releaseBsides) do
-                                            if id ~= sid then table.insert(nextB, id) end
-                                        end
-                                        ui.releaseBsides = nextB
-                                    else
-                                        if #ui.releaseBsides >= typeDef.bsideMax then return end
-                                        table.insert(ui.releaseBsides, sid)
-                                    end
-                                    if ctx.RefreshModal then ctx.RefreshModal() end
-                                end,
-                            },
-                        },
+                    UI.Label { text = (selected and "✓ " or "") .. "《" .. (album.title or "未命名") .. "》", fontSize = 14, fontWeight = "bold", fontColor = COLORS.text },
+                    UI.Label {
+                        text = (typeDef and typeDef.label or album.type) .. " · 筹备费 " .. FormatNumber(typeDef and typeDef.prepFee or 0),
+                        fontSize = 11, fontColor = COLORS.caption,
                     },
+                    UI.Label { text = AlbumTrackLine(sim, album), fontSize = 11, fontColor = COLORS.text, whiteSpace = "normal" },
                 },
             })
         end
-    elseif step == 3 then
-        local group = GetGroup(sim, ui.releaseGroupId)
-        if not group then
-            table.insert(kids, UI.Label { text = "组合丢失", fontSize = 12, fontColor = COLORS.coral })
-        else
-            if not ui.releaseParts or PartsSum(ui.releaseParts) == 0 then
-                ui.releaseParts = EqualParts(group.memberIds)
-            end
-            table.insert(kids, UI.Label { text = "分配 Part%（合计须 100）", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
-            table.insert(kids, GhostButton(UI, "一键均分", function()
-                ui.releaseParts = EqualParts(group.memberIds)
-                if ctx.RefreshModal then ctx.RefreshModal() end
-            end))
-            for _, idolId in ipairs(group.memberIds) do
-                local idol = sim.state.idols[idolId]
-                local percent = ui.releaseParts[idolId] or 0
-                local iid = idolId
-                table.insert(kids, UI.Panel {
-                    gap = 6,
-                    children = {
-                        IdolWidgets.IdolCard(ctx, {
-                            idol = idol,
-                            sim = sim,
-                            trailing = tostring(percent) .. "%",
-                        }),
-                        UI.Panel {
-                            flexDirection = "row", alignItems = "center", gap = 6,
-                            children = {
-                                UI.Button {
-                                    text = "−",
-                                    variant = "secondary", width = 40, height = 36, fontSize = 16,
-                                    onClick = function()
-                                        ui.releaseParts[iid] = MathUtil.Clamp((ui.releaseParts[iid] or 0) - 1, 0, 100)
-                                        if ctx.RefreshModal then ctx.RefreshModal() end
-                                    end,
-                                },
-                                UI.Label { text = tostring(percent) .. "%", width = 48, textAlign = "center", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text },
-                                UI.Button {
-                                    text = "+",
-                                    variant = "secondary", width = 40, height = 36, fontSize = 16,
-                                    onClick = function()
-                                        ui.releaseParts[iid] = MathUtil.Clamp((ui.releaseParts[iid] or 0) + 1, 0, 100)
-                                        if ctx.RefreshModal then ctx.RefreshModal() end
-                                    end,
-                                },
-                            },
-                        },
-                    },
-                })
-            end
-            local sum = PartsSum(ui.releaseParts)
-            table.insert(kids, UI.Label {
-                text = "合计 " .. tostring(sum) .. "% " .. (sum == 100 and "✓" or "（需 100）"),
-                fontSize = 12,
-                fontColor = sum == 100 and COLORS.mintText or COLORS.coral,
-            })
-        end
     else
-        table.insert(kids, UI.Label { text = "命名 · 窗口 · 费用摘要", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
-        table.insert(kids, UI.TextField {
-            value = ui.releaseTitle,
-            placeholder = "发行计划名称",
-            height = 40,
-            onChange = function(_, value) ui.releaseTitle = value or "" end,
-        })
+        local album = ui.releaseAlbumId and sim.state.albums[ui.releaseAlbumId]
+        local typeDef = Catalogs.ReleaseType(album and album.type or ui.releaseType)
+        table.insert(kids, UI.Label { text = "选择出道 / 回归周期", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
         local dayRow = {}
         for _, d in ipairs(Catalogs.WINDOW_DAYS) do
             local days = d
@@ -432,27 +498,48 @@ function M2Pages.BuildReleaseWizardBody(ctx)
         local group = GetGroup(sim, ui.releaseGroupId)
         local kind = group and group.debuted and "回归公开" or "出道公开"
         table.insert(kids, UI.Label {
-            text = string.format("类型 %s · 主打 1 · B-side %d · 窗口 %d 天\n筹备费 %s · 公开后身份：%s",
-                typeDef.label, #ui.releaseBsides, ui.releaseWindowDays, FormatNumber(typeDef.prepFee), kind),
+            text = string.format("专辑《%s》· %s · 周期 %d 天\n筹备费 %s · 公开后身份：%s",
+                album and album.title or "未选",
+                typeDef and typeDef.label or "",
+                ui.releaseWindowDays,
+                FormatNumber(typeDef and typeDef.prepFee or 0),
+                kind),
             fontSize = 11, fontColor = COLORS.mintText, whiteSpace = "normal",
         })
+        if album then
+            table.insert(kids, UI.Label {
+                text = AlbumTrackLine(sim, album),
+                fontSize = 11, fontColor = COLORS.text, whiteSpace = "normal",
+            })
+        end
     end
 
     return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = kids }
 end
 
-function M2Pages.OpenReleaseWizard(ctx, groupId)
+function M2Pages.OpenReleaseWizard(ctx, groupId, albumId)
     M2Pages.ResetReleaseWizard()
     ui.releaseGroupId = groupId
     local group = GetGroup(ctx.simulation, groupId)
     if group then ui.releaseParts = EqualParts(group.memberIds) end
+    if albumId then
+        local album = ctx.simulation.state.albums[albumId]
+        if album then
+            ui.releaseAlbumId = album.id
+            ui.releaseType = album.type
+            ui.releaseTitle = album.title
+            ui.releaseTitleSongId = album.titleSongId
+            ui.releaseBsides = album.bsideSongIds or {}
+            ui.releaseStep = 2
+        end
+    end
     ctx.OpenModal({
         key = "release_wizard",
-        title = "准备发行",
+        title = "发售专辑",
         body = function() return M2Pages.BuildReleaseWizardBody(ctx) end,
         footer = function(close)
             local leftText = ui.releaseStep == 1 and "取消" or "上一步"
-            local rightText = ui.releaseStep == 4 and "确认发行计划" or "下一步"
+            local rightText = ui.releaseStep == 2 and "确认发售筹备" or "下一步"
             return UI_Footer(ctx, {
                 {
                     text = leftText,
@@ -469,40 +556,24 @@ function M2Pages.OpenReleaseWizard(ctx, groupId)
                     text = rightText,
                     variant = "primary",
                     onClick = function()
-                        local typeDef = Catalogs.ReleaseType(ui.releaseType)
                         if ui.releaseStep == 1 then
+                            if not ui.releaseAlbumId then
+                                ctx.SetNotice("请选择要发售的专辑")
+                                return
+                            end
                             ui.releaseStep = 2
-                        elseif ui.releaseStep == 2 then
-                            if not ui.releaseTitleSongId then
-                                ctx.SetNotice("请设置主打")
-                                return
-                            end
-                            local b = #ui.releaseBsides
-                            if b < typeDef.bsideMin or b > typeDef.bsideMax then
-                                ctx.SetNotice(string.format("B-side 数量须在 %d～%d", typeDef.bsideMin, typeDef.bsideMax))
-                                return
-                            end
-                            ui.releaseStep = 3
-                        elseif ui.releaseStep == 3 then
-                            if MathUtil.Round(PartsSum(ui.releaseParts)) ~= 100 then
-                                ctx.SetNotice("Part 合计必须为 100%")
-                                return
-                            end
-                            ui.releaseStep = 4
                         else
-                            local ok = ctx.RunCommand("CreateReleasePlan", {
+                            local ok = ctx.RunCommand("StartAlbumRelease", {
+                                albumId = ui.releaseAlbumId,
                                 groupId = ui.releaseGroupId,
-                                type = ui.releaseType,
-                                title = ui.releaseTitle,
                                 windowDays = ui.releaseWindowDays,
-                                titleSongId = ui.releaseTitleSongId,
-                                bsideSongIds = ui.releaseBsides,
                                 parts = ui.releaseParts,
                             })
                             if ok then
                                 close()
                                 ui.groupsView = "detail"
                                 ui.selectedGroupId = ui.releaseGroupId
+                                if ctx.Rebuild then ctx.Rebuild() end
                             end
                             return
                         end

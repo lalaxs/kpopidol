@@ -175,26 +175,32 @@ function ProductionService.StartSongProduction(sim, payload)
     local themeDef = Catalogs.FindTagDef("theme", themeId) or themeTag
     local textureDef = Catalogs.FindTagDef("texture", textureId) or textureTag
     local moodDef = Catalogs.FindTagDef("mood", moodId) or moodTag
-    local emergence = Catalogs.MatchEmergence(genreId, themeId, moodId, textureId)
-    local recipeBonus = emergence and (emergence.bonus or 0) or 0
-    local tierFactor = tier * 6
 
     local songStyle = genreDef.styleBias
     local producerCraft = Schema.StaffAttrValue(producer, "arrange")
     local melodyScore = composerCraft * JobBonus(composerKind == "staff" and composerObj or nil, "composer") * StyleMul(composerKind == "staff" and composerObj or nil, songStyle)
     local lyricScore = lyricCraft * JobBonus(lyricKind == "staff" and lyricObj or nil, "lyricist") * StyleMul(lyricKind == "staff" and lyricObj or nil, songStyle)
     local arrangeScore = producerCraft * JobBonus(producer, "producer") * StyleMul(producer, songStyle)
-    -- 稀有不是战力；情绪不进四维。记忆点只吃配方 bonus。
-    local melody = 28 + melodyScore * 0.38 + tierFactor * 0.55 + math.random(-3, 3)
-    local lyric = 28 + lyricScore * 0.38 + tierFactor * 0.4 + math.random(-3, 3)
-    local arrange = 28 + arrangeScore * 0.42 + tierFactor * 0.65 + math.random(-3, 3)
-    local hook = 22 + recipeBonus + tierFactor * 0.35 + math.random(-3, 3)
-    melody = MathUtil.Clamp(MathUtil.Round(melody), 1, 99)
-    lyric = MathUtil.Clamp(MathUtil.Round(lyric), 1, 99)
-    arrange = MathUtil.Clamp(MathUtil.Round(arrange), 1, 99)
-    hook = MathUtil.Clamp(MathUtil.Round(hook), 1, 99)
-
-    local dims = { melody = melody, lyric = lyric, arrange = arrange, hook = hook }
+    local scored = Catalogs.ScoreSongDims({
+        genreId = genreId,
+        themeId = themeId,
+        moodId = moodId,
+        textureId = textureId,
+        tier = tier,
+        staff = {
+            melody = melodyScore,
+            lyric = lyricScore,
+            arrange = arrangeScore,
+            hook = (melodyScore + lyricScore + arrangeScore) / 3,
+        },
+    })
+    local emergence = scored.emergence
+    local recipeBonus = emergence and (emergence.bonus or 0) or 0
+    local dims = scored.dims
+    local melody = dims.melody or 0
+    local lyric = dims.lyric or 0
+    local arrange = dims.arrange or 0
+    local hook = dims.hook or 0
     local mean = (melody + lyric + arrange + hook) / 4
     local spread = math.abs(melody - mean) + math.abs(lyric - mean) + math.abs(arrange - mean) + math.abs(hook - mean)
     local quality = mean - spread * 0.08
@@ -243,6 +249,7 @@ function ProductionService.StartSongProduction(sim, payload)
     }
     song.emergenceName = emergence and emergence.name or nil
     song.emergenceBonus = recipeBonus
+    song.emergenceDims = emergence and emergence.dims or nil
     song.produceEndsAt = sim.state.now + tierInfo.hours * Time.HOUR
     song.recordedAt = nil
 

@@ -10,6 +10,7 @@ local Catalogs = require("IdolCompany.Data.Catalogs")
 local Schema = require("IdolCompany.Data.Schema")
 local Shared = require("IdolCompany.Domain.Shared")
 local ReleaseService = require("IdolCompany.Domain.ReleaseService")
+local AlbumService = require("IdolCompany.Domain.AlbumService")
 local PromotionService = require("IdolCompany.Domain.PromotionService")
 local StaffService = require("IdolCompany.Domain.StaffService")
 local ProductionService = require("IdolCompany.Domain.ProductionService")
@@ -19,6 +20,7 @@ local GroupService = require("IdolCompany.Domain.GroupService")
 local PracticeService = require("IdolCompany.Domain.PracticeService")
 local CompanyService = require("IdolCompany.Domain.CompanyService")
 local RankingService = require("IdolCompany.Domain.RankingService")
+local ActivityService = require("IdolCompany.Domain.ActivityService")
 
 local SimulationFacade = {}
 SimulationFacade.__index = SimulationFacade
@@ -100,7 +102,18 @@ function SimulationFacade:HasActiveSaveData()
 end
 
 function SimulationFacade:ExportSaveData()
-    return MathUtil.DeepCopy(self.state)
+    local data = MathUtil.DeepCopy(self.state)
+    if Schema.KeyedRecordsToList then
+        data.idols = Schema.KeyedRecordsToList(data.idols)
+        data.groups = Schema.KeyedRecordsToList(data.groups)
+        data.staff = Schema.KeyedRecordsToList(data.staff)
+        data.teachers = Schema.KeyedRecordsToList(data.teachers)
+        data.songs = Schema.KeyedRecordsToList(data.songs)
+        data.albums = Schema.KeyedRecordsToList(data.albums)
+        data.releases = Schema.KeyedRecordsToList(data.releases)
+        data.schedules = Schema.KeyedRecordsToList(data.schedules)
+    end
+    return data
 end
 
 function SimulationFacade:ImportSaveData(data)
@@ -114,6 +127,12 @@ function SimulationFacade:ImportSaveData(data)
     if not self.state.lastTickAt then
         self.state.lastTickAt = self.state.now or Time.Now()
     end
+    self.state.albums = self.state.albums or {}
+    if Schema.NormalizeKeyedCollections then
+        Schema.NormalizeKeyedCollections(self.state)
+    elseif Schema.NormalizeGroups then
+        Schema.NormalizeGroups(self.state)
+    end
     if Schema.NormalizeTagInventory then
         self.state.tags = Schema.NormalizeTagInventory(self.state.tags)
     end
@@ -122,6 +141,12 @@ function SimulationFacade:ImportSaveData(data)
     end
     if StaffService.NormalizeState then
         StaffService.NormalizeState(self)
+    end
+    if ActivityService.NormalizeState then
+        ActivityService.NormalizeState(self)
+    end
+    if PracticeService.NormalizeRoomOccupancy then
+        PracticeService.NormalizeRoomOccupancy(self.state)
     end
     self:_SyncLegacyViews()
     return true, "已加载新规则存档"
@@ -157,6 +182,49 @@ end
 
 function SimulationFacade:GetIdleSongs()
     return GetSongList(self.state, "library_idle")
+end
+
+function SimulationFacade:GetAlbums(filterState)
+    return AlbumService.GetAlbums(self, filterState)
+end
+
+function SimulationFacade:GetGroupAlbums(groupId, filterState)
+    return AlbumService.GetGroupAlbums(self, groupId, filterState)
+end
+
+function SimulationFacade:CreateAlbum(payload)
+    return AlbumService.CreateAlbum(self, payload)
+end
+
+function SimulationFacade:ScrapAlbum(payload)
+    return AlbumService.ScrapAlbum(self, payload)
+end
+
+function SimulationFacade:CanScrapAlbum(album)
+    return AlbumService.CanScrapAlbum(self, album)
+end
+
+function SimulationFacade:GetUnrecordedAlbumSongs(groupId)
+    return SongLibraryService.GetUnrecordedAlbumSongs(self, groupId)
+end
+
+function SimulationFacade:GetMvCandidateSongs(groupId)
+    return SongLibraryService.GetMvCandidateSongs(self, groupId)
+end
+
+function SimulationFacade:ResolveReleaseAlbum(payload)
+    local release = payload
+    if type(payload) == "table" and payload.releaseId and not payload.titleSongId then
+        release = self.state.releases[payload.releaseId]
+    end
+    local album = AlbumService.ResolveReleaseAlbum(self, release)
+    if not album then return Shared.Fail("找不到这张专辑") end
+    self:_SyncLegacyViews()
+    return Shared.Ok("ok", album)
+end
+
+function SimulationFacade:StartAlbumRelease(payload)
+    return AlbumService.StartAlbumRelease(self, payload)
 end
 
 function SimulationFacade:GetActiveRelease(groupId)
@@ -355,6 +423,7 @@ function SimulationFacade:_Advance(dt)
 
     -- 练习日程
     PracticeService.AdvanceSchedules(self, dt)
+    ActivityService.AdvanceActivities(self)
 
     -- 员工灵感 / 培训到期
     if StaffService.NormalizeState then
@@ -368,13 +437,17 @@ function SimulationFacade:_Advance(dt)
     -- 做曲 / 录音到期
     ProductionService.AdvanceProducing(self)
     SongLibraryService.AdvanceRecording(self)
+    if SongLibraryService.AdvanceMusicVideo then
+        SongLibraryService.AdvanceMusicVideo(self)
+    end
+    AlbumService.AdvanceAssembling(self)
 
     -- 宣发双轨
     for _, release in pairs(state.releases) do
         if release.state == "published" and release.promo then
             PromotionService.AdvancePromotion(self, release, dt)
             if release.windowEndsAt and state.now >= release.windowEndsAt then
-                PromotionService.EndRelease(self, release, "窗口到期")
+                PromotionService.EndRelease(self, release, "回归期结束")
             end
         end
     end
@@ -480,6 +553,14 @@ function SimulationFacade:CreateGroup(payload)
     return GroupService.CreateGroup(self, payload)
 end
 
+function SimulationFacade:RestoreMissingGroups(sourceState)
+    return GroupService.RestoreMissingGroups(self, sourceState)
+end
+
+function SimulationFacade:BuildRestoreGroupPayloads(sourceState)
+    return GroupService.BuildRestorePayloads(self, sourceState)
+end
+
 
 function SimulationFacade:RenameGroup(payload)
     return GroupService.RenameGroup(self, payload)
@@ -536,8 +617,134 @@ function SimulationFacade:EndPromoWindow(payload)
 end
 
 
+function SimulationFacade:BookActivity(payload)
+    return ActivityService.BookActivity(self, payload)
+end
+
+
+function SimulationFacade:CancelActivity(payload)
+    return ActivityService.CancelActivity(self, payload)
+end
+
+
+function SimulationFacade:GetWeekGrid(groupId, weekOffset)
+    return ActivityService.BuildWeekGrid(self, groupId, weekOffset)
+end
+
+
+function SimulationFacade:GetGroupPhase(groupId)
+    local group = self.state.groups[groupId]
+    return ActivityService.PhaseOf(self.state, group)
+end
+
+
+function SimulationFacade:GetIdolScheduleText(idol)
+    return ActivityService.StatusText(self.state, idol)
+end
+
+
+function SimulationFacade:GetWeeklyShowClock()
+    local list = {}
+    for _, event in ipairs(Catalogs.AllDailyEvents()) do
+        for _, slot in ipairs(Catalogs.SHOW_SLOTS or {}) do
+            table.insert(list, {
+                id = event.id .. "_" .. tostring(event.weekday) .. "_" .. slot.id,
+                name = event.name,
+                weekday = event.weekday,
+                hour = slot.hour,
+                slotId = slot.id,
+                slotLabel = slot.label,
+                category = event.category,
+                fee = event.fee,
+            })
+        end
+    end
+    return list
+end
+
+
+function SimulationFacade:GetNextShow(groupId)
+    local group = self.state.groups[groupId]
+    if not group then return nil end
+    local release = self:GetActiveRelease(group.id)
+    if not release or release.state ~= "published" then return nil end
+    local show, joinState = PromotionService.FindNextShow(release, self.state.now)
+    if not show then return nil end
+    return {
+        show = show,
+        release = release,
+        joinState = joinState,
+        remain = math.max(0, (show.startAt or self.state.now) - self.state.now),
+    }
+end
+
+function SimulationFacade:GetTodayProgramView(programId)
+    local program = Catalogs.Program(programId)
+    if not program then return nil end
+    local now = self.state.now
+    local today = PromotionService.TodayOccurrence(program, now)
+    local nextOcc = PromotionService.NextOccurrence(program, now)
+    local bookings = {}
+    for _, group in ipairs(self:GetGroups()) do
+        local show, release, joinState = PromotionService.FindGroupShow(self, group.id, program.id, now)
+        if show then
+            table.insert(bookings, {
+                group = group,
+                show = show,
+                release = release,
+                joinState = joinState,
+            })
+        end
+    end
+    return {
+        program = program,
+        today = today,
+        nextOcc = nextOcc,
+        bookings = bookings,
+        isToday = today ~= nil,
+        remain = (today and today.nextSlot and today.remain)
+            or (nextOcc and math.max(0, nextOcc.startAt - now) or 0),
+        nextStartAt = (today and today.nextSlot and today.nextSlot.startAt)
+            or (nextOcc and nextOcc.startAt)
+            or nil,
+    }
+end
+
+function SimulationFacade:GetEligibleShowAlbums(groupId)
+    return PromotionService.CollectEligibleAlbums(self, groupId)
+end
+
+
 function SimulationFacade:StartPractice(payload)
     return PracticeService.StartPractice(self, payload)
+end
+
+function SimulationFacade:PlaceMembersInRoom(payload)
+    return PracticeService.PlaceMembersInRoom(self, payload)
+end
+
+function SimulationFacade:GetActiveRoomSchedule(roomId)
+    return PracticeService.GetActiveRoomSchedule(self.state, roomId)
+end
+
+function SimulationFacade:GetRoomOccupants(roomId)
+    return PracticeService.GetRoomOccupants(self.state, roomId)
+end
+
+function SimulationFacade:GetRoomOccupantIds(roomId)
+    return PracticeService.GetRoomOccupantIds(self.state, roomId)
+end
+
+function SimulationFacade:GetPreparingReleasesForIdols(idolIds)
+    return PracticeService.GetPreparingReleasesForIdols(self.state, idolIds)
+end
+
+function SimulationFacade:EstimatePracticeSession(payload)
+    return PracticeService.EstimateSession(self.state, payload)
+end
+
+function SimulationFacade:NormalizeRoomOccupancy()
+    return PracticeService.NormalizeRoomOccupancy(self.state)
 end
 
 
@@ -615,6 +822,15 @@ function SimulationFacade:StartRecording(payload)
     return SongLibraryService.StartRecording(self, payload)
 end
 
+function SimulationFacade:StartMusicVideo(payload)
+    return SongLibraryService.StartMusicVideo(self, payload)
+end
+
+function SimulationFacade:GetReleaseChecklist(releaseId)
+    local release = releaseId and self.state.releases[releaseId] or nil
+    return Shared.ReleaseChecklist(self.state, release)
+end
+
 
 -- 兼容旧 gateway 未注册时的安全空实现
 function SimulationFacade:GetFinancialSummary()
@@ -657,7 +873,7 @@ function SimulationFacade:GetReleaseOperationInfo()
     return {
         items = items,
         summary = report.summary,
-        message = #items == 0 and "暂无进行中的宣发窗口" or "报告已更新",
+        message = #items == 0 and "暂无进行中的回归期" or "报告已更新",
         promotionCost = 0,
         stageCost = 0,
     }

@@ -11,13 +11,15 @@ function RemoteCommandGateway.New(session, onCompleted)
     return self
 end
 
-function RemoteCommandGateway:Execute(command, ...)
-    local args = { ... }
+function RemoteCommandGateway:Execute(command, payload, extraCallback)
     local submitted, message = self.session:Execute(command, function(ok, responseMessage, response)
+        if extraCallback then extraCallback(ok, responseMessage, response) end
         if self.onCompleted then self.onCompleted(ok, responseMessage, response) end
-    end, table.unpack(args))
-    -- 提交成功返回 true：UI 可先关闭向导；权威结果随后以快照刷新
-    if not submitted then return false, message end
+    end, payload or {})
+    if not submitted then
+        if extraCallback then extraCallback(false, message) end
+        return false, message
+    end
     return true, message
 end
 

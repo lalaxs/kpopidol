@@ -32,6 +32,7 @@ function Start()
                 name = "Beta",
                 memberIds = { free[1], free[2] },
                 groupStyle = "cool",
+                roles = { [free[1]] = "leader", [free[2]] = "main_vocal" },
             })
         end
         local contention = sim:GetContentionStatus()
@@ -51,7 +52,7 @@ function Start()
             titleSongId = idle[1].id,
             bsideSongIds = {},
         })
-        exec("DebugAddPrep", { amount = 50 })
+        exec("DebugAddPrep", { amount = 100 })
         local release = sim:GetActiveRelease(g.id)
         exec("PublishRelease", { releaseId = release.id })
         release = sim.state.releases[release.id]

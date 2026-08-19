@@ -47,6 +47,29 @@ function Time.DayStart(unix)
     return dayStartUtc - 8 * Time.HOUR
 end
 
+--- 本周一 00:00（UTC+8），周一为一周开始
+function Time.MondayStart(unix)
+    local dayStart = Time.DayStart(unix)
+    local wday = Time.Weekday(dayStart)
+    local mondayOffset = (wday == 0) and 6 or (wday - 1)
+    return dayStart - mondayOffset * Time.DAY
+end
+
+--- UTC+8 当天小时 0～23（可带小数）
+function Time.HourOfDay(unix)
+    local shifted = Time.AsUnix(unix) + 8 * Time.HOUR
+    return (shifted % Time.DAY) / Time.HOUR
+end
+
+function Time.AtHour(dayStart, hour)
+    return Time.DayStart(dayStart) + (tonumber(hour) or 0) * Time.HOUR
+end
+
+function Time.FormatMd(unix)
+    local shifted = Time.AsUnix(unix) + 8 * Time.HOUR
+    return os.date("!%m/%d", shifted)
+end
+
 function Time.FormatClock(unix)
     local shifted = Time.AsUnix(unix) + 8 * Time.HOUR
     return os.date("!%m-%d %H:%M", shifted)

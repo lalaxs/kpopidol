@@ -36,11 +36,12 @@ function Start()
         assertTrue(sim.state.songs[song.id].state == "locked_in_release", "locked")
 
         ok, msg = sim:PublishRelease({ releaseId = release.id })
-        assertTrue(not ok, "should block publish under 40")
+        assertTrue(not ok, "should block publish before checklist is ready")
 
-        ok, msg = sim:DebugAddPrep({ amount = 40 })
+        ok, msg = sim:DebugAddPrep({ amount = 100 })
         assertTrue(ok, "prep: " .. tostring(msg))
-        assertTrue(((release.prep.vocal + release.prep.dance) / 2) >= 40, "prep avg")
+        assertTrue((release.prep.vocal or 0) >= 100 and (release.prep.dance or 0) >= 100, "prep 100")
+        assertTrue(sim.state.songs[song.id].hasMv == true, "title mv ready")
 
         ok, msg = sim:PublishRelease({ releaseId = release.id })
         assertTrue(ok, "publish: " .. tostring(msg))

@@ -321,6 +321,7 @@ function Schema.CreateSong(options)
         },
         emergenceName = emergence and emergence.name or nil,
         emergenceBonus = emergence and (emergence.bonus or 0) or 0,
+        emergenceDims = emergence and emergence.dims or nil,
         tier = tier,
         credits = options.credits or {},
         dims = dims,
@@ -329,11 +330,36 @@ function Schema.CreateSong(options)
         internalClass = Schema.ClassifySong(dims),
         performance = performance,
         state = options.state or "library_idle",
+        ownerAlbumId = options.ownerAlbumId,
         ownerReleaseId = nil,
         createdAt = options.createdAt or Time.Now(),
         recordedAt = options.recordedAt or Time.Now(),
         produceEndsAt = nil,
         recordEndsAt = nil,
+        hasMv = options.hasMv == true,
+        mvState = options.mvState or (options.hasMv and "ready" or "none"),
+        mvEndsAt = options.mvEndsAt,
+        mvShotAt = options.mvShotAt,
+    }
+end
+
+function Schema.CreateAlbum(options)
+    options = options or {}
+    local typeId = options.type or "single"
+    local typeDef = Catalogs.ReleaseType(typeId)
+    return {
+        id = options.id or Id.Next("album"),
+        groupId = options.groupId,
+        type = typeDef and typeDef.id or "single",
+        title = options.title or "未命名专辑",
+        titleSongId = options.titleSongId,
+        bsideSongIds = MathUtil.DeepCopy(options.bsideSongIds or {}),
+        state = options.state or "library",
+        releaseId = options.releaseId,
+        makeFee = options.makeFee or (typeDef and typeDef.makeFee) or 0,
+        makeHours = options.makeHours or (typeDef and typeDef.makeHours) or 0,
+        assembleEndsAt = options.assembleEndsAt,
+        createdAt = options.createdAt or Time.Now(),
     }
 end
 
@@ -454,6 +480,120 @@ function Schema.NormalizeTagInventory(inventory)
     return out
 end
 
+function Schema.NormalizeGroupRoles(roles)
+    local out = {}
+    if type(roles) ~= "table" then return out end
+    for idolId, role in pairs(roles) do
+        local roleId = role
+        if type(role) == "table" then
+            roleId = role[1] or role.id or role.role
+        end
+        if type(roleId) == "string" and roleId ~= "" then
+            out[tostring(idolId)] = roleId
+        end
+    end
+    return out
+end
+
+local function NormalizeKeyedRecords(raw)
+    local out = {}
+    if type(raw) ~= "table" then return out end
+    if raw[1] ~= nil then
+        for _, item in ipairs(raw) do
+            if type(item) == "table" and item.id then
+                out[item.id] = item
+            end
+        end
+        return out
+    end
+    for key, item in pairs(raw) do
+        if type(item) == "table" then
+            if not item.id then item.id = tostring(key) end
+            out[item.id] = item
+        end
+    end
+    return out
+end
+
+function Schema.KeyedRecordsToList(map)
+    local list = {}
+    if type(map) ~= "table" then return list end
+    for _, item in pairs(map) do
+        if type(item) == "table" then table.insert(list, item) end
+    end
+    table.sort(list, function(a, b)
+        return tostring(a.id or "") < tostring(b.id or "")
+    end)
+    return list
+end
+
+function Schema.NormalizeIdols(state)
+    if type(state) ~= "table" then return state end
+    state.idols = NormalizeKeyedRecords(state.idols)
+    return state
+end
+
+function Schema.NormalizeGroups(state)
+    if type(state) ~= "table" then return state end
+    local groups = NormalizeKeyedRecords(state.groups)
+    for _, group in pairs(groups) do
+        group.memberIds = group.memberIds or {}
+        group.roles = Schema.NormalizeGroupRoles(group.roles)
+        group.groupStyle = group.groupStyle or "pure"
+        group.name = group.name or "未命名组合"
+        group.groupFans = tonumber(group.groupFans) or 0
+        group.fanHeat = tonumber(group.fanHeat) or 0
+        group.activityCooldown = type(group.activityCooldown) == "table" and group.activityCooldown or {}
+        group.debuted = group.debuted == true
+        group.chemistry = tonumber(group.chemistry) or 0
+        for _, idolId in ipairs(group.memberIds) do
+            local idol = state.idols and state.idols[idolId]
+            if type(idol) == "table" then
+                idol.groupId = group.id
+            end
+        end
+    end
+    -- 调试种子默认团名相同，读档时清掉无人空壳，避免选团页画出两张一样的卡。
+    local byName = {}
+    for id, group in pairs(groups) do
+        local key = tostring(group.name or "")
+        byName[key] = byName[key] or {}
+        table.insert(byName[key], group)
+    end
+    for _, bucket in pairs(byName) do
+        if #bucket > 1 then
+            table.sort(bucket, function(a, b)
+                local ca, cb = #(a.memberIds or {}), #(b.memberIds or {})
+                if ca ~= cb then return ca > cb end
+                local fa, fb = tonumber(a.groupFans) or 0, tonumber(b.groupFans) or 0
+                if fa ~= fb then return fa > fb end
+                return tostring(a.id) < tostring(b.id)
+            end)
+            for i = 2, #bucket do
+                local extra = bucket[i]
+                if #(extra.memberIds or {}) == 0 and not extra.currentReleaseId then
+                    groups[extra.id] = nil
+                end
+            end
+        end
+    end
+    state.groups = groups
+    return state
+end
+
+function Schema.NormalizeKeyedCollections(state)
+    if type(state) ~= "table" then return state end
+    Schema.NormalizeIdols(state)
+    Schema.NormalizeGroups(state)
+    state.staff = NormalizeKeyedRecords(state.staff)
+    state.teachers = NormalizeKeyedRecords(state.teachers)
+    state.songs = NormalizeKeyedRecords(state.songs)
+    state.albums = NormalizeKeyedRecords(state.albums)
+    state.releases = NormalizeKeyedRecords(state.releases)
+    state.schedules = NormalizeKeyedRecords(state.schedules)
+    return state
+end
+
 function Schema.NormalizeSongRecord(song)
     if type(song) ~= "table" then return song end
     song.axes = song.axes or {}
@@ -468,10 +608,22 @@ function Schema.NormalizeSongRecord(song)
     local emergence = Catalogs.MatchEmergence(genre.id, theme.id, mood.id, texture.id)
     song.emergenceName = emergence and emergence.name or nil
     song.emergenceBonus = emergence and (emergence.bonus or 0) or 0
+    song.emergenceDims = emergence and emergence.dims or nil
     if emergence and emergence.name then
         song.title = emergence.name
     end
     song.internalClass = Schema.ClassifySong(song.dims)
+    if song.hasMv == true or song.mvState == "ready" then
+        song.hasMv = true
+        song.mvState = "ready"
+    elseif song.mvState == "shooting" then
+        song.hasMv = false
+        song.mvState = "shooting"
+    else
+        song.hasMv = false
+        song.mvState = "none"
+        song.mvEndsAt = nil
+    end
     return song
 end
 
@@ -534,6 +686,7 @@ function Schema.CreateEmptyState(options)
         teachers = {},
         groups = {},
         songs = {},
+        albums = {},
         tags = Schema.EmptyTagInventory(),
         releases = {},
         schedules = {},
@@ -568,7 +721,7 @@ function Schema.CreateOfficialStartState(options)
             boost = 0,
             rareChance = 0.1,
             gender = i == 1 and "F" or "M",
-            roomId = "practice_1",
+            roomId = "office",
         })
         state.idols[idol.id] = idol
     end
@@ -603,7 +756,7 @@ function Schema.CreateDebugSeedState(options)
             boost = i <= 2 and 8 or 0,
             rareChance = 0.2,
             gender = i % 2 == 0 and "F" or "M",
-            roomId = "practice_1",
+            roomId = "office",
         })
         state.idols[idol.id] = idol
     end
@@ -641,7 +794,7 @@ function Schema.CreateDebugSeedState(options)
     end
 
     state.studio = { level = 3 }
-    state.notice = "调试种子已加载：6 名练习生、3 名制作员工、8 首空闲已录曲、词条库存。可制作新曲或在组合页准备发行。"
+    state.notice = "调试种子已加载：6 名练习生、3 名制作员工、8 首空闲已录曲、词条库存。可制作新曲或制作专辑。"
     return state
 end
 

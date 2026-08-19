@@ -72,7 +72,7 @@ function Start()
             titleSongId = idle[1].id,
             bsideSongIds = {},
         })
-        exec("DebugAddPrep", { amount = 50 })
+        exec("DebugAddPrep", { amount = 100 })
         local release = sim:GetActiveRelease(g.id)
         assert(release and release.state == "preparing", "preparing")
         exec("PublishRelease", { releaseId = release.id })

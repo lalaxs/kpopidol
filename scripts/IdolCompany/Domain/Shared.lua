@@ -42,7 +42,17 @@ function Shared.GetIdolList(state)
 end
 
 function Shared.GetGroupList(state)
-    return Shared.SortedList(state.groups, "name")
+    local seen, list = {}, {}
+    for _, group in pairs(state.groups or {}) do
+        if type(group) == "table" and group.id and not seen[group.id] then
+            seen[group.id] = true
+            table.insert(list, group)
+        end
+    end
+    table.sort(list, function(a, b)
+        return tostring(a.name or a.id) < tostring(b.name or b.id)
+    end)
+    return list
 end
 
 function Shared.GetSongList(state, filterState)
@@ -53,6 +63,22 @@ function Shared.GetSongList(state, filterState)
         end
     end
     table.sort(list, function(a, b) return a.title < b.title end)
+    return list
+end
+
+function Shared.GetAlbumList(state, filterState)
+    local list = {}
+    for _, album in pairs(state.albums or {}) do
+        if not filterState or album.state == filterState then
+            table.insert(list, album)
+        end
+    end
+    table.sort(list, function(a, b)
+        local ta = tonumber(a.createdAt) or 0
+        local tb = tonumber(b.createdAt) or 0
+        if ta == tb then return tostring(a.id) < tostring(b.id) end
+        return ta > tb
+    end)
     return list
 end
 
@@ -90,6 +116,121 @@ end
 function Shared.PrepAverage(release)
     if not release or not release.prep then return 0 end
     return ((release.prep.vocal or 0) + (release.prep.dance or 0)) / 2
+end
+
+local function SongIdsOfRelease(release)
+    local ids = {}
+    if release and release.titleSongId then
+        table.insert(ids, release.titleSongId)
+    end
+    for _, songId in ipairs((release and release.bsideSongIds) or {}) do
+        table.insert(ids, songId)
+    end
+    return ids
+end
+
+local function SongRecorded(song)
+    if not song then return false end
+    if song.recordedAt then return true end
+    local state = song.state
+    return state == "library_idle" or state == "locked_in_album" or state == "locked_in_release"
+end
+
+local function SongHasMv(song)
+    return song ~= nil and (song.hasMv == true or song.mvState == "ready")
+end
+
+function Shared.ReleaseChecklist(state, release)
+    state = state or {}
+    local vocal = release and tonumber(release.prep and release.prep.vocal) or 0
+    local dance = release and tonumber(release.prep and release.prep.dance) or 0
+    local required = {
+        {
+            id = "album",
+            label = "选定专辑",
+            ready = release ~= nil and (release.albumId ~= nil or release.titleSongId ~= nil),
+        },
+        {
+            id = "title_mv",
+            label = "主打已拍 MV",
+            ready = false,
+        },
+        {
+            id = "recorded",
+            label = "曲目已录音",
+            ready = false,
+        },
+    }
+    local quality = {
+        {
+            id = "vocal",
+            label = "演唱训练",
+            value = vocal,
+        },
+        {
+            id = "dance",
+            label = "舞蹈筹备",
+            value = dance,
+        },
+    }
+    if not release then
+        return {
+            ready = false,
+            items = required,
+            required = required,
+            quality = quality,
+            missing = { "发行计划不存在" },
+            vocal = 0,
+            dance = 0,
+        }
+    end
+
+    local titleSong = release.titleSongId and state.songs and state.songs[release.titleSongId] or nil
+    required[2].ready = SongHasMv(titleSong)
+
+    local allRecorded = true
+    local songIds = SongIdsOfRelease(release)
+    if #songIds == 0 then
+        allRecorded = false
+    end
+    for _, songId in ipairs(songIds) do
+        local song = state.songs and state.songs[songId]
+        if not SongRecorded(song) then
+            allRecorded = false
+            break
+        end
+    end
+    required[3].ready = allRecorded
+
+    local missing = {}
+    local readyCount = 0
+    for _, item in ipairs(required) do
+        if item.ready then
+            readyCount = readyCount + 1
+        else
+            table.insert(missing, item.label)
+        end
+    end
+    return {
+        ready = #missing == 0,
+        readyCount = readyCount,
+        total = #required,
+        items = required,
+        required = required,
+        quality = quality,
+        missing = missing,
+        titleHasMv = required[2].ready,
+        allRecorded = allRecorded,
+        vocal = vocal,
+        dance = dance,
+        vocalReady = vocal >= 100,
+        danceReady = dance >= 100,
+    }
+end
+
+function Shared.ReleaseReady(state, release)
+    local checklist = Shared.ReleaseChecklist(state, release)
+    return checklist.ready, checklist
 end
 
 function Shared.StyleFit(groupStyle, songStyleBias)

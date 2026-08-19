@@ -10,7 +10,10 @@ local M2Pages = {}
 -- 状态 API
 M2Pages.GetUI = Shared.GetUI
 M2Pages.ResetCreateWizard = Shared.ResetCreateWizard
+M2Pages.ResetAlbumWizard = Shared.ResetAlbumWizard
 M2Pages.ResetReleaseWizard = Shared.ResetReleaseWizard
+M2Pages.ResetAssignWizard = Shared.ResetAssignWizard
+M2Pages.ResetBookShowWizard = Shared.ResetBookShowWizard
 
 -- 注册各页
 require("IdolCompany.UI.GroupsPage")(M2Pages)

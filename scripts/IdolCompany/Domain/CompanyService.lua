@@ -59,14 +59,17 @@ function CompanyService.DebugEnsureGroup(sim, payload)
     if #idols < 1 then return Shared.Fail("没有可入团的练习生") end
     local count = math.min(5, math.max(1, tonumber(payload.count) or math.min(4, #idols)))
     local memberIds = {}
+    local roles = {}
+    local fallbackRoles = { "leader", "main_vocal", "main_dance", "center", "visual" }
     for i = 1, count do
         table.insert(memberIds, idols[i].id)
+        roles[idols[i].id] = fallbackRoles[i] or "sub_vocal"
     end
     return sim:CreateGroup({
         name = payload.name or "LUMEN ONE",
         memberIds = memberIds,
         groupStyle = payload.groupStyle or "pure",
-        roles = {},
+        roles = roles,
     })
 end
 
@@ -87,6 +90,13 @@ function CompanyService.DebugAddPrep(sim, payload)
     local add = tonumber(payload.amount) or 40
     release.prep.vocal = MathUtil.Clamp((release.prep.vocal or 0) + add, 0, 100)
     release.prep.dance = MathUtil.Clamp((release.prep.dance or 0) + add, 0, 100)
+    local titleSong = release.titleSongId and sim.state.songs[release.titleSongId]
+    if titleSong then
+        titleSong.hasMv = true
+        titleSong.mvState = "ready"
+        titleSong.mvEndsAt = nil
+        titleSong.mvShotAt = titleSong.mvShotAt or sim.state.now
+    end
     Shared.PushNotice(sim.state, string.format("调试：演唱训练筹备 %.0f / 舞蹈筹备 %.0f（均值 %.0f）",
         release.prep.vocal, release.prep.dance, Shared.PrepAverage(release)))
     sim:_SyncLegacyViews()

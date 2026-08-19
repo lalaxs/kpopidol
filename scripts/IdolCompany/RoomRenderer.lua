@@ -84,7 +84,7 @@ function RoomRenderer.Draw(ctx, fontId, width, height, simulation, activeRoom, e
 
     if activeRoom == "office" then
         DrawActors(officeManagerSimulation, x, y, w, h, floorY, floorH)
-    elseif activeRoom == "practice" or activeRoom == "lounge" then
+    elseif activeRoom == "practice" or activeRoom == "lounge" or activeRoom == "classroom" or activeRoom == "studio" then
         DrawActors(practiceSimulation, x, y, w, h, floorY, floorH)
     end
 

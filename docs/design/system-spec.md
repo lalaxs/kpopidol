@@ -556,17 +556,21 @@ inspiration += ratePerHour * hours
 ### 5.4 做曲四维（原型）
 
 ```
-melody ≈ 28 + composer.craft*0.38 + tierFactor*0.55
-lyric  ≈ 28 + lyricist.craft*0.38 + tierFactor*0.4
-arrange≈ 28 + producer.craft*0.42 + tierFactor*0.65
-hook   ≈ 22 + recipeBonus + tierFactor*0.35
-± 小随机
+tagBias = sum(TagDimBias(genre/theme/mood/texture))
+-- 稀有：只在该词条已有正维向上 +1，最多两维
+emergence = MatchEmergence(genre, theme, mood, texture)
+recipeDims = RecipeDimBonus(emergence, tagBias)   -- 按当前词条形状放大
+staff = { melody=composer, lyric=lyricist, arrange=producer, hook=mean(staff) }
+
+dim = staff*0.40 + tagBias*1.5 + recipeDims + tier*4.5 ± 2
+-- 无固定底数
 quality = mean(dims) - imbalanceSoftPenalty
 grade = map(quality)  -- D~S 等
 internalClass = classify(dims)  -- 玩家不可见：12 类
-emergence = MatchEmergence(genre, theme, mood, texture)  -- 专名 + bonus 10~19
 performance = biasFromGenre(genre)  -- 唱跳说合计 100
 ```
+
+完整成曲大约：班底 40% / 词条形状 15% / 涌现 30% / 档位 15%。词条比形状不比强弱。
 
 投入档：
 

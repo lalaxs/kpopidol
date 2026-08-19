@@ -12,25 +12,64 @@ local Shared = {}
 Shared.ui = {
     groupsView = "list", -- list | detail
     selectedGroupId = nil,
-    produceSeg = "library", -- team | tags | library
-    rankSeg = "fans", -- fans | stage | promo
+    produceSeg = "library", -- team | tags | library | albums
+    rankSeg = "stage", -- stage | variety | radio
     debugOpen = false,
     roomTab = "office",
     selectedPracticeRoomId = "practice_1",
+    studioSubTab = "record", -- record | mv（制作室子页签：录音棚 / 摄影棚）
+    studioRecordGroupId = nil,
+    studioRecordSongId = nil,
+    studioMvGroupId = nil,
+    studioMvSongId = nil,
+    assignStep = 1,
+    assignMode = "member", -- member | group
+    assignRoomId = "practice_1",
+    assignIdolIds = {},
+    assignGroupId = nil,
+    assignTarget = "vocal",
+    assignIntensity = "normal",
+    assignHours = 2,
+    assignMemberCards = {},
+    assignReleaseId = nil,
+    assignFocus = "people", -- people | purpose
     showWeekday = nil, -- 0-6 or nil=all
     createStep = 1,
     createMemberIds = {},
     createName = "",
     createStyle = "pure",
     createRoles = {},
+    createMemberCards = {},
+    createRoleDropdowns = {},
+    createMemberHint = nil,
+    createSubmitting = false,
+    albumStep = 1,
+    albumGroupId = nil,
+    albumType = "single",
+    albumTitleSongId = nil,
+    albumBsides = {},
+    albumTitle = "",
+    albumPickSlot = nil,
+    albumPickSongId = nil,
     releaseStep = 1,
     releaseGroupId = nil,
+    releaseAlbumId = nil,
     releaseType = "single",
     releaseTitleSongId = nil,
     releaseBsides = {},
     releaseParts = {},
     releaseTitle = "",
     releaseWindowDays = 3,
+    scheduleWeekOffset = 0,
+    bookActivityId = nil,
+    bookActivityScope = nil,
+    bookActivityIdolIds = {},
+    bookGroupId = nil,
+    bookShowProgramId = nil,
+    bookShowGroupId = nil,
+    bookShowAlbumId = nil,
+    bookWeekday = nil,
+    bookSlotId = nil,
     toast = nil,
     toastUntil = 0,
     prodStep = 1,
@@ -53,11 +92,50 @@ function Shared.ResetCreateWizard()
     ui.createName = ""
     ui.createStyle = "pure"
     ui.createRoles = {}
+    ui.createMemberCards = {}
+    ui.createRoleDropdowns = {}
+    ui.createMemberHint = nil
+    ui.createSubmitting = false
+end
+
+function Shared.ResetAlbumWizard()
+    ui.albumStep = 1
+    ui.albumGroupId = nil
+    ui.albumType = "single"
+    ui.albumTitleSongId = nil
+    ui.albumBsides = {}
+    ui.albumTitle = ""
+    ui.albumPickSlot = nil
+    ui.albumPickSongId = nil
+end
+
+function Shared.ResetAssignWizard(opts)
+    opts = opts or {}
+    ui.assignStep = 1
+    ui.assignMode = opts.mode or (opts.wholeGroup and "group" or "member")
+    ui.assignRoomId = opts.roomId or "practice_1"
+    ui.assignIdolIds = {}
+    ui.assignGroupId = opts.groupId
+    ui.assignTarget = opts.defaultTarget or "vocal"
+    ui.assignIntensity = "normal"
+    ui.assignHours = 2
+    ui.assignMemberCards = {}
+    ui.assignReleaseId = opts.releaseId
+    ui.assignFocus = opts.focus or "people"
+end
+
+function Shared.ResetBookShowWizard()
+    ui.bookShowProgramId = nil
+    ui.bookShowGroupId = nil
+    ui.bookShowAlbumId = nil
+    ui.bookShowSongId = nil
+    ui.bookShowPicking = false
 end
 
 function Shared.ResetReleaseWizard()
     ui.releaseStep = 1
     ui.releaseGroupId = nil
+    ui.releaseAlbumId = nil
     ui.releaseType = "single"
     ui.releaseTitleSongId = nil
     ui.releaseBsides = {}
@@ -85,6 +163,51 @@ end
 function Shared.PrepAvg(release)
     if not release or not release.prep then return 0 end
     return ((release.prep.vocal or 0) + (release.prep.dance or 0)) / 2
+end
+
+function Shared.SongHasMv(song)
+    return song ~= nil and (song.hasMv == true or song.mvState == "ready")
+end
+
+function Shared.SongIsRecorded(song)
+    if not song then return false end
+    if song.recordedAt then return true end
+    local st = song.state
+    return st == "library_idle" or st == "locked_in_album" or st == "locked_in_release"
+end
+
+-- 录音状态标签：已录音 / 录音中·倒计时 / 未录音（返回 文本, 颜色）
+function Shared.SongRecordTag(song, now, COLORS)
+    if not song then return "曲目缺失", COLORS.coral end
+    if Shared.SongIsRecorded(song) then return "已录音", COLORS.mintText end
+    if song.state == "recording" and song.recordEndsAt then
+        local remain = math.max(0, song.recordEndsAt - now)
+        return "录音中 · 剩 " .. Time.FormatDuration(remain), COLORS.hero
+    end
+    return "未录音", COLORS.coral
+end
+
+-- MV 状态标签：MV 已拍 / 拍摄中·倒计时 / 未拍 MV（返回 文本, 颜色）
+function Shared.SongMvTag(song, now, COLORS)
+    if not song then return "曲目缺失", COLORS.coral end
+    if song.hasMv == true or song.mvState == "ready" then return "MV 已拍", COLORS.mintText end
+    if song.mvState == "shooting" and song.mvEndsAt then
+        local remain = math.max(0, song.mvEndsAt - now)
+        return "拍摄中 · 剩 " .. Time.FormatDuration(remain), COLORS.hero
+    end
+    return "未拍 MV", COLORS.coral
+end
+
+function Shared.SongMvLabel(song)
+    if not song then return "未拍 MV" end
+    if song.hasMv == true or song.mvState == "ready" then return "MV 已就绪" end
+    if song.mvState == "shooting" then return "MV 拍摄中" end
+    return "未拍 MV"
+end
+
+function Shared.ReleaseChecklist(state, release)
+    local DomainShared = require("IdolCompany.Domain.Shared")
+    return DomainShared.ReleaseChecklist(state, release)
 end
 
 function Shared.TraitText(traits)
@@ -361,7 +484,7 @@ function Shared.ReleaseStatusChip(release, group)
         return group.debuted and "可回归" or "可出道"
     end
     if release.state == "preparing" then return "发行筹备"
-    elseif release.state == "published" then return "宣发中"
+    elseif release.state == "published" then return "回归期"
     elseif release.state == "ended" then return "已结算"
     end
     return release.state or ""

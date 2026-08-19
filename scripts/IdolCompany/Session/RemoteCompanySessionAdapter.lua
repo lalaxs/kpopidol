@@ -63,15 +63,23 @@ function RemoteCompanySessionAdapter:Start(profile)
     return self.transport:Start(profile)
 end
 
-function RemoteCompanySessionAdapter:Execute(command, payload)
+function RemoteCompanySessionAdapter:Execute(command, payload, onCompleted)
     if self.transport and self.transport:IsReady() and self.gateway then
-        if not self:CanExecute(command) then return false, "该经营命令不可在线提交。" end
-        return self.gateway:Execute(command, payload or {})
+        if not self:CanExecute(command) then
+            local message = "该经营命令不可在线提交。"
+            if onCompleted then onCompleted(false, message) end
+            return false, message
+        end
+        return self.gateway:Execute(command, payload or {}, onCompleted)
     end
+    -- 联机未就绪时先走本地档，避免点确认无反馈；服务端快照会覆盖权威状态
     if self.localSession then
-        return self.localSession:Execute(command, payload or {})
+        print("[NETWORK] 经营服务器未就绪，先本地执行 " .. tostring(command))
+        return self.localSession:Execute(command, payload or {}, onCompleted)
     end
-    return false, "经营服务器尚未就绪，请稍后再试。"
+    local message = "经营服务器尚未就绪，请稍后再试。"
+    if onCompleted then onCompleted(false, message) end
+    return false, message
 end
 
 function RemoteCompanySessionAdapter:Update(rawDelta)
@@ -82,7 +90,24 @@ function RemoteCompanySessionAdapter:Update(rawDelta)
 end
 
 function RemoteCompanySessionAdapter:Save(manual)
+    if self.localSession and self.localSession.Save then
+        return self.localSession:Save(manual)
+    end
     return false, manual and "联网模式由服务器自动保存经营进度。" or ""
+end
+
+function RemoteCompanySessionAdapter:LoadOrBootstrap()
+    if self.localSession and self.localSession.LoadOrBootstrap then
+        return self.localSession:LoadOrBootstrap()
+    end
+    return false, "本地经营会话不可用。"
+end
+
+function RemoteCompanySessionAdapter:PeekLocalSave()
+    if self.localSession and self.localSession.PeekSave then
+        return self.localSession:PeekSave()
+    end
+    return nil
 end
 
 function RemoteCompanySessionAdapter:GetRankingProvider()

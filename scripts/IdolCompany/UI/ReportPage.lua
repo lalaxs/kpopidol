@@ -39,7 +39,7 @@ function M2Pages.BuildReport(ctx)
             backgroundColor = COLORS.hero, borderRadius = 16,
             children = {
                 UI.Label {
-                    text = string.format("宣发 %d · 筹备 %d · 待办节目 %d · 待录 demo %d",
+                    text = string.format("回归期 %d · 筹备 %d · 待办节目 %d · 待录 demo %d",
                         summary.activePromo or 0, summary.activePrep or 0,
                         badges.pendingShows or 0, badges.demoReady or 0),
                     fontSize = 12, fontWeight = "bold", fontColor = COLORS.white, whiteSpace = "normal",
@@ -61,7 +61,7 @@ function M2Pages.BuildReport(ctx)
     }
 
     if #items == 0 then
-        table.insert(children, UI.Label { text = "暂无进行中的筹备/宣发。", fontSize = 12, fontColor = COLORS.caption })
+        table.insert(children, UI.Label { text = "暂无进行中的筹备/回归。", fontSize = 12, fontColor = COLORS.caption })
     else
         for _, item in ipairs(items) do
             if item.preparing then
@@ -74,7 +74,7 @@ function M2Pages.BuildReport(ctx)
                             fontSize = 13, fontWeight = "bold", fontColor = COLORS.lemonText, whiteSpace = "normal",
                         },
                         UI.Label {
-                            text = string.format("均值 %.0f%% · 唱 %.0f · 舞 %.0f", item.prepAvg or 0, item.prepVocal or 0, item.prepDance or 0),
+                            text = string.format("唱 %.0f · 舞 %.0f · 主打 MV", item.prepVocal or 0, item.prepDance or 0),
                             fontSize = 11, fontColor = COLORS.text,
                         },
                         GhostButton(UI, "打开组合详情", function()
@@ -90,7 +90,7 @@ function M2Pages.BuildReport(ctx)
                     backgroundColor = COLORS.surface, borderColor = COLORS.line, borderWidth = 1, borderRadius = 14,
                     children = {
                         UI.Label {
-                            text = (item.endingSoon and "将结束 · " or "宣发中 · ") .. "《" .. item.title .. "》"
+                            text = (item.endingSoon and "将结束 · " or "回归期 · ") .. "《" .. item.title .. "》"
                                 .. (item.groupName ~= "" and (" · " .. item.groupName) or ""),
                             fontSize = 13, fontWeight = "bold", fontColor = COLORS.primaryPressed, whiteSpace = "normal",
                         },
@@ -99,6 +99,7 @@ function M2Pages.BuildReport(ctx)
                             fontSize = 11, fontColor = COLORS.text, whiteSpace = "normal",
                         },
                         UI.Label {
+                            id = "report_remain_" .. tostring(item.releaseId or item.title or ""),
                             text = string.format("打歌 %d · 一位 %d · 待办 %d · 已报名 %d · 剩余 %s",
                                 item.sessions or 0, item.numberOnes or 0, item.pendingShows or 0, item.bookedShows or 0,
                                 Time.FormatDuration(item.remainSeconds or 0)),
@@ -108,8 +109,8 @@ function M2Pages.BuildReport(ctx)
                             text = "下一档：" .. item.nextShowName .. (item.nextShowAt and (" · " .. Time.FormatClock(item.nextShowAt)) or ""),
                             fontSize = 10, fontColor = COLORS.mintText, whiteSpace = "normal",
                         } or nil,
-                        GhostButton(UI, "接节目", function()
-                            M2Pages.OpenShowSchedule(ctx, item.releaseId)
+                        GhostButton(UI, "去活动页报名", function()
+                            if ctx.SelectPage then ctx.SelectPage("rank") end
                         end),
                     },
                 })

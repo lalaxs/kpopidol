@@ -4,6 +4,7 @@ local PROFILE_PATH = "player_profile.json"
 local DRAFT_PATH = "player_onboarding_draft.json"
 local GAME_SAVE_PATH = "idol_lab_save_v2.json"
 local LEGACY_GAME_SAVE_PATH = "idol_company_save.json"
+local AUDIO_PATH = "player_audio.json"
 local PROFILE_VERSION = 1
 local DRAFT_VERSION = 1
 local GAME_SAVE_VERSION = 3
@@ -97,6 +98,14 @@ function PlayerProfile.Save(profile)
     return WriteJson(PROFILE_PATH, data)
 end
 
+local function CountRecords(raw)
+    if type(raw) ~= "table" then return 0 end
+    if raw[1] ~= nil then return #raw end
+    local count = 0
+    for _ in pairs(raw) do count = count + 1 end
+    return count
+end
+
 function PlayerProfile.LoadGameSave()
     local data, errorCode = ReadJson(GAME_SAVE_PATH)
     if not data then
@@ -113,16 +122,31 @@ function PlayerProfile.LoadGameSave()
     if data.simulation.version ~= STATE_VERSION then
         return nil, "obsolete_state_version"
     end
+    print(string.format("[SAVE] 读取本地经营档 groups=%d idols=%d",
+        CountRecords(data.simulation.groups), CountRecords(data.simulation.idols)))
     return data.simulation, nil
 end
 
 function PlayerProfile.SaveGameSave(simulationData)
-    return WriteJson(GAME_SAVE_PATH, {
+    local incomingGroups = CountRecords(simulationData and simulationData.groups)
+    local existing = ReadJson(GAME_SAVE_PATH)
+    if type(existing) == "table" and type(existing.simulation) == "table" then
+        local existingGroups = CountRecords(existing.simulation.groups)
+        if incomingGroups == 0 and existingGroups > 0 then
+            print(string.format("[SAVE] 拒绝用空组合覆盖本地档 existing=%d incoming=0", existingGroups))
+            return false
+        end
+    end
+    local ok = WriteJson(GAME_SAVE_PATH, {
         version = GAME_SAVE_VERSION,
         schemaVersion = STATE_VERSION,
         savedAt = os.time(),
         simulation = CopyValue(simulationData),
     })
+    if ok then
+        print(string.format("[SAVE] 本地经营档落盘成功 groups=%d", incomingGroups))
+    end
+    return ok
 end
 
 function PlayerProfile.LoadDraft()
@@ -189,6 +213,36 @@ end
 
 function PlayerProfile.Copy(value)
     return CopyValue(value)
+end
+
+-- 清除全部本地存档（玩家资料 + 经营进度 + 草稿），用于「清除存档并重新开始」。
+function PlayerProfile.ClearSave()
+    local removed = 0
+    for _, path in ipairs({ PROFILE_PATH, DRAFT_PATH, GAME_SAVE_PATH, LEGACY_GAME_SAVE_PATH }) do
+        if fileSystem:FileExists(path) then
+            if fileSystem:Delete(path) then removed = removed + 1 end
+        end
+    end
+    print(string.format("[PROFILE] 已清除本地存档 %d 个文件。", removed))
+    return removed
+end
+
+local function NormalizeAudioSettings(value)
+    local music = tonumber(value and value.music)
+    local sfx = tonumber(value and value.sfx)
+    if not music or music < 0 or music > 1 then music = 1 end
+    if not sfx or sfx < 0 or sfx > 1 then sfx = 1 end
+    return { music = music, sfx = sfx }
+end
+
+function PlayerProfile.LoadAudioSettings()
+    local data = ReadJson(AUDIO_PATH)
+    if not data then return NormalizeAudioSettings(nil) end
+    return NormalizeAudioSettings(data)
+end
+
+function PlayerProfile.SaveAudioSettings(settings)
+    return WriteJson(AUDIO_PATH, NormalizeAudioSettings(settings))
 end
 
 return PlayerProfile

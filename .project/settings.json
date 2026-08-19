@@ -25,14 +25,14 @@
       "enabled": true,
       "max_players": 4,
       "background_match": true,
-      "persistent_world": {
-        "enabled": false
-      },
       "match_info": {
         "desc_name": "free_match",
         "immediately_start": false,
         "match_timeout": 0,
         "player_number": 2
+      },
+      "persistent_world": {
+        "enabled": false
       }
     }
   }

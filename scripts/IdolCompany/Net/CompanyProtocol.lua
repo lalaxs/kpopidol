@@ -86,15 +86,16 @@ local function Roles(value)
         if count > MAX_GROUP_MEMBERS then return false, "担当成员数量无效" end
         local ok, normalizedId = Id(idolId, "成员", true)
         if not ok then return false, normalizedId end
-        if type(roleList) == "string" then roleList = { roleList } end
-        if type(roleList) ~= "table" or #roleList > 8 then return false, "担当列表无效" end
-        local normalizedRoles = {}
-        for _, role in ipairs(roleList) do
-            local name = BoundedString(role, 32)
-            if not name then return false, "担当名称无效" end
-            table.insert(normalizedRoles, name)
+        if type(roleList) == "table" then
+            roleList = roleList[1] or roleList.id or roleList.role
         end
-        out[normalizedId] = normalizedRoles
+        if type(roleList) ~= "string" then
+            return false, "担当名称无效"
+        end
+        local name = BoundedString(roleList, 32)
+        if not name or name == "" then return false, "担当名称无效" end
+        out[normalizedId] = name
+        out[tostring(normalizedId)] = name
     end
     return true, out
 end
@@ -149,6 +150,14 @@ local function NormalizeCreateGroup(params)
     if not ok then return false, memberIds end
     local rolesOk, roles = Roles(params.roles)
     if not rolesOk then return false, roles end
+    for _, memberId in ipairs(memberIds) do
+        local roleId = roles[memberId] or roles[tostring(memberId)]
+        if type(roleId) ~= "string" or roleId == "" then
+            return false, "每位成员必须选择担当"
+        end
+        roles[memberId] = roleId
+        roles[tostring(memberId)] = roleId
+    end
     local style = BoundedString(params.groupStyle or "", 16)
     if not style or style == "" then return false, "请选择组合风格" end
     return true, { name = name, memberIds = memberIds, groupStyle = style, roles = roles }
@@ -205,9 +214,9 @@ local function NormalizeReleasePlan(params)
     if typeName ~= "single" and typeName ~= "mini" and typeName ~= "full" then return false, "发行类型无效" end
     local title = TrimmedString(params.title or "", MAX_NAME_LENGTH)
     if params.title ~= nil and (not title or title == "") then return false, "发行名称无效" end
-    local daysOk, windowDays = Number(params.windowDays, "宣发窗口", 1, 7, true)
+    local daysOk, windowDays = Number(params.windowDays, "回归期", 1, 7, true)
     if not daysOk or (windowDays ~= 1 and windowDays ~= 3 and windowDays ~= 5 and windowDays ~= 7) then
-        return false, "宣发窗口天数须为 1/3/5/7"
+        return false, "回归期天数须为 1/3/5/7"
     end
     local bsideOk, bsideSongIds = StringArray(params.bsideSongIds or {}, "B-side", 0, MAX_ARRAY_ITEMS)
     if not bsideOk then return false, bsideSongIds end
@@ -240,13 +249,127 @@ local function NormalizeReleasePlan(params)
     }
 end
 
+local function NormalizeCreateAlbum(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local groupOk, groupId = Id(params.groupId, "组合", true)
+    if not groupOk then return false, groupId end
+    local titleOk, titleSongId = Id(params.titleSongId, "主打", true)
+    if not titleOk then return false, titleSongId end
+    local typeName = BoundedString(params.type or "", 16)
+    if typeName ~= "single" and typeName ~= "mini" and typeName ~= "full" then return false, "专辑类型无效" end
+    local title = TrimmedString(params.title or "", MAX_NAME_LENGTH)
+    if params.title ~= nil and (not title or title == "") then return false, "专辑名称无效" end
+    local bsideOk, bsideSongIds = StringArray(params.bsideSongIds or {}, "B-side", 0, MAX_ARRAY_ITEMS)
+    if not bsideOk then return false, bsideSongIds end
+    if #bsideSongIds > 0 then
+        for _, songId in ipairs(bsideSongIds) do
+            if songId == titleSongId then return false, "主打不能同时作为 B-side" end
+        end
+    end
+    return true, {
+        groupId = groupId,
+        type = typeName,
+        title = title,
+        titleSongId = titleSongId,
+        bsideSongIds = bsideSongIds,
+    }
+end
+
+local function NormalizeStartAlbumRelease(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local albumOk, albumId = Id(params.albumId, "专辑", true)
+    if not albumOk then return false, albumId end
+    local out = { albumId = albumId }
+    if params.groupId ~= nil then
+        local groupOk, groupId = Id(params.groupId, "组合", true)
+        if not groupOk then return false, groupId end
+        out.groupId = groupId
+    end
+    if params.windowDays ~= nil then
+        local daysOk, windowDays = Number(params.windowDays, "回归期", 1, 7, true)
+        if not daysOk or (windowDays ~= 1 and windowDays ~= 3 and windowDays ~= 5 and windowDays ~= 7) then
+            return false, "回归期天数须为 1/3/5/7"
+        end
+        out.windowDays = windowDays
+    end
+    if params.parts ~= nil then
+        if type(params.parts) ~= "table" or next(params.parts) == nil then return false, "Part 配置无效" end
+        local parts, count, total = {}, 0, 0
+        for idolId, percent in pairs(params.parts) do
+            count = count + 1
+            if count > MAX_GROUP_MEMBERS then return false, "Part 成员数量无效" end
+            local idolOk, normalizedId = Id(idolId, "成员", true)
+            if not idolOk then return false, normalizedId end
+            local percentOk, normalizedPercent = Number(percent, "Part", 0, 100, true)
+            if not percentOk then return false, normalizedPercent end
+            parts[normalizedId] = normalizedPercent
+            total = total + normalizedPercent
+        end
+        if math.abs(total - 100) > 0.001 then return false, "Part 合计必须为 100%" end
+        out.parts = parts
+    end
+    return true, out
+end
+
 local function NormalizeBookShow(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
-    local releaseOk, releaseId = Id(params.releaseId, "发行计划", true)
-    if not releaseOk then return false, releaseId end
-    local showOk, showId = Id(params.showId, "节目", true)
-    if not showOk then return false, showId end
-    return true, { releaseId = releaseId, showId = showId }
+    local out = {}
+    if params.releaseId ~= nil then
+        local releaseOk, releaseId = Id(params.releaseId, "发行计划", true)
+        if not releaseOk then return false, releaseId end
+        out.releaseId = releaseId
+    end
+    if params.showId ~= nil then
+        local showOk, showId = Id(params.showId, "节目", true)
+        if not showOk then return false, showId end
+        out.showId = showId
+    end
+    if params.groupId ~= nil then
+        local groupOk, groupId = Id(params.groupId, "组合", true)
+        if not groupOk then return false, groupId end
+        out.groupId = groupId
+    end
+    if params.albumId ~= nil then
+        local albumOk, albumId = Id(params.albumId, "专辑", true)
+        if not albumOk then return false, albumId end
+        out.albumId = albumId
+    end
+    if params.programId ~= nil then
+        local program = BoundedString(params.programId, 32)
+        if not program or program == "" then return false, "节目无效" end
+        out.programId = program
+    end
+    if params.songId ~= nil then
+        local songOk, songId = Id(params.songId, "曲目", true)
+        if not songOk then return false, songId end
+        out.songId = songId
+    end
+    if not out.releaseId and not out.groupId then
+        return false, "请选择组合"
+    end
+    if not out.showId and not out.programId then
+        return false, "请选择舞台"
+    end
+    return true, out
+end
+
+local function NormalizePlaceMembers(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local roomOk, roomId = Id(params.roomId or "practice_1", "房间", true)
+    if not roomOk then return false, roomId end
+    local out = { roomId = roomId }
+    if params.groupId ~= nil then
+        local groupOk, groupId = Id(params.groupId, "组合", true)
+        if not groupOk then return false, groupId end
+        out.groupId = groupId
+    elseif params.idolIds ~= nil then
+        local idolsOk, idolIds = StringArray(params.idolIds, "成员", 0, 6)
+        if not idolsOk then return false, idolIds end
+        out.idolIds = idolIds
+    else
+        out.idolIds = {}
+    end
+    return true, out
 end
 
 local function NormalizePractice(params)
@@ -259,14 +382,10 @@ local function NormalizePractice(params)
     if not hoursOk or (hours ~= 1 and hours ~= 2 and hours ~= 4) then return false, "练习时长须为 1/2/4 小时" end
     if not target or target == "" or not intensity or intensity == "" then return false, "练习参数不完整" end
     local out = { target = target, intensity = intensity, roomId = roomId, hours = hours }
-    if params.groupId ~= nil then
-        local groupOk, groupId = Id(params.groupId, "组合", true)
-        if not groupOk then return false, groupId end
-        out.groupId = groupId
-    else
-        local idolsOk, idolIds = StringArray(params.idolIds, "成员", 1, MAX_GROUP_MEMBERS)
-        if not idolsOk then return false, idolIds end
-        out.idolIds = idolIds
+    if params.releaseId ~= nil then
+        local releaseOk, releaseId = Id(params.releaseId, "专辑筹备", true)
+        if not releaseOk then return false, releaseId end
+        out.releaseId = releaseId
     end
     return true, out
 end
@@ -454,6 +573,21 @@ local COMMANDS = {
     RemoveGroupMember = { method = "RemoveGroupMember", localAllowed = true, remoteAllowed = true, normalize = NormalizeMemberChange },
     DisbandGroup = { method = "DisbandGroup", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("groupId", "组合") },
 
+    CreateAlbum = { method = "CreateAlbum", localAllowed = true, remoteAllowed = true, normalize = NormalizeCreateAlbum },
+    ScrapAlbum = { method = "ScrapAlbum", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("albumId", "专辑") },
+    StartAlbumRelease = { method = "StartAlbumRelease", localAllowed = true, remoteAllowed = true, normalize = NormalizeStartAlbumRelease },
+    ResolveReleaseAlbum = { method = "ResolveReleaseAlbum", localAllowed = true, remoteAllowed = true, normalize = function(params)
+        if type(params) ~= "table" then return false, "参数格式错误" end
+        local release = params.release or params
+        if type(release) ~= "table" then
+            local ok, releaseId = Id(params.releaseId, "发行计划", true)
+            if not ok then return false, releaseId end
+            return true, { releaseId = releaseId }
+        end
+        local ok, releaseId = Id(release.id or params.releaseId, "发行计划", true)
+        if not ok then return false, releaseId end
+        return true, { releaseId = releaseId }
+    end },
     CreateReleasePlan = { method = "CreateReleasePlan", localAllowed = true, remoteAllowed = true, normalize = NormalizeReleasePlan },
     CancelReleasePlan = { method = "CancelReleasePlan", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
     PublishRelease = { method = "PublishRelease", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
@@ -467,7 +601,44 @@ local COMMANDS = {
         return true, { releaseId = releaseId, bookingId = bookingId }
     end },
     EndPromoWindow = { method = "EndPromoWindow", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
+    BookActivity = { method = "BookActivity", localAllowed = true, remoteAllowed = true, normalize = function(params)
+        if type(params) ~= "table" then return false, "参数格式错误" end
+        local groupOk, groupId = Id(params.groupId, "组合", true)
+        if not groupOk then return false, groupId end
+        local activity = BoundedString(params.activityId or "", 16)
+        if not activity or activity == "" then return false, "活动无效" end
+        local out = { groupId = groupId, activityId = activity }
+        if params.scope == "group" or params.scope == "member" then out.scope = params.scope end
+        if params.idolIds ~= nil then
+            local idolsOk, idolIds = StringArray(params.idolIds, "成员", 1, MAX_GROUP_MEMBERS)
+            if not idolsOk then return false, idolIds end
+            out.idolIds = idolIds
+        end
+        if params.weekday ~= nil then
+            local dayOk, weekday = Number(params.weekday, "星期", 0, 6, true)
+            if not dayOk then return false, weekday end
+            out.weekday = math.floor(weekday)
+        end
+        if params.slotId ~= nil then
+            local slot = BoundedString(params.slotId, 16)
+            if not slot then return false, "时段无效" end
+            out.slotId = slot
+        end
+        if params.weekOffset ~= nil then
+            local weekOk, weekOffset = Number(params.weekOffset, "周偏移", 0, 2, true)
+            if not weekOk then return false, weekOffset end
+            out.weekOffset = math.floor(weekOffset)
+        end
+        if params.startAt ~= nil then
+            local startOk, startAt = Number(params.startAt, "开始时间", 1, 4102444800, true)
+            if not startOk then return false, startAt end
+            out.startAt = startAt
+        end
+        return true, out
+    end },
+    CancelActivity = { method = "CancelActivity", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("scheduleId", "活动") },
 
+    PlaceMembersInRoom = { method = "PlaceMembersInRoom", localAllowed = true, remoteAllowed = true, normalize = NormalizePlaceMembers },
     StartPractice = { method = "StartPractice", localAllowed = true, remoteAllowed = true, normalize = NormalizePractice },
     StartRest = { method = "StartRest", localAllowed = true, remoteAllowed = true, normalize = NormalizeRest },
     CancelSchedule = { method = "CancelSchedule", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("scheduleId", "日程") },
@@ -484,6 +655,7 @@ local COMMANDS = {
     ProduceDailyTag = { method = "ProduceDailyTag", localAllowed = true, remoteAllowed = true, normalize = NormalizeDailyTag },
     StartSongProduction = { method = "StartSongProduction", localAllowed = true, remoteAllowed = true, normalize = NormalizeSongProduction },
     StartRecording = { method = "StartRecording", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
+    StartMusicVideo = { method = "StartMusicVideo", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
 }
 
 function CompanyProtocol.RegisterServerEvents()
