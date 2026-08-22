@@ -5,7 +5,7 @@ local Catalogs = require("IdolCompany.Data.Catalogs")
 local CharacterEditor = require("IdolCompany.CharacterEditor")
 
 local Schema = {}
-Schema.STATE_VERSION = 2
+Schema.STATE_VERSION = 3
 
 local function Pick(list)
     return list[math.random(1, #list)]
@@ -181,20 +181,54 @@ function Schema.StaffStatus(staff, now)
 end
 
 function Schema.GetStudioCapacity(state)
-    local studio = state and state.studio or {}
-    local def = Catalogs.StudioLevelDef(studio.level or 1)
-    local nextDef = Catalogs.StudioLevelDef((def.level or 1) + 1)
+    local rooms = state and state.rooms or {}
+    local office = rooms.office or {}
+    local level = tonumber(office.level) or 1
+    local def = Catalogs.RoomLevelDef("office", level)
+    local nextLevel = def.level + 1
     local nextFee = nil
-    if nextDef and nextDef.level == (def.level or 1) + 1 then
-        nextFee = nextDef.upgradeFee
+    if nextLevel <= Catalogs.MaxRoomLevel("office") then
+        nextFee = Catalogs.RoomLevelDef("office", nextLevel).fee
     end
     return {
         level = def.level,
         staffSlots = def.staffSlots,
         produceSlots = def.produceSlots,
-        maxLevel = Catalogs.MaxStudioLevel(),
+        maxLevel = Catalogs.MaxRoomLevel("office"),
         nextFee = nextFee,
     }
+end
+
+--- 房间状态归一化：确保五个房间都有 level。
+function Schema.NormalizeRooms(state)
+    if not state then return end
+    state.rooms = state.rooms or {}
+    local defaults = {
+        { key = "office", defaultLevel = 1 },
+        { key = "practice", defaultLevel = 1 },
+        { key = "studio", defaultLevel = 1 },
+        { key = "lounge", defaultLevel = 1 },
+        { key = "classroom", defaultLevel = 1 },
+    }
+    for _, entry in ipairs(defaults) do
+        local room = state.rooms[entry.key]
+        if type(room) ~= "table" then
+            room = { id = entry.key }
+            state.rooms[entry.key] = room
+        end
+        local level = tonumber(room.level)
+        if not level then
+            level = entry.defaultLevel
+        end
+        room.level = MathUtil.Clamp(math.floor(level), 1, Catalogs.MaxRoomLevel(entry.key))
+        if type(room.decor) ~= "table" then
+            room.decor = {}
+        end
+    end
+    local practice = state.rooms.practice
+    if type(practice.rooms) ~= "table" or #practice.rooms == 0 then
+        practice.rooms = { { id = "practice_1", capacity = 6, teacherId = nil } }
+    end
 end
 
 function Schema.CreateIdol(options)
@@ -231,12 +265,16 @@ function Schema.CreateIdol(options)
         personality = options.personality or RandomPersonality(),
         traits = traits,
         condition = {
-            health = options.health or math.random(72, 95),
-            mood = options.mood or math.random(70, 92),
-            stamina = options.stamina or math.random(65, 95),
+            -- 健康/心情/体力初始均为满值：心情与体力仅休息日程恢复，健康只降不升（后期道具恢复），健康归零 = 退圈
+            health = options.health or 100,
+            mood = options.mood or 100,
+            stamina = options.stamina or 100,
             injuryUntil = nil,
         },
-        personalFans = options.personalFans or math.random(20, 120),
+        personalFans = math.max(0, tonumber(options.personalFans) or 0),
+        casualFans = options.casualFans,
+        loyalFans = options.loyalFans,
+        haters = 0,
         dailySalary = dailySalary,
         signingFeePaid = signingFee,
         groupId = nil,
@@ -265,7 +303,8 @@ function Schema.CreateStaff(job, options)
     local level = options.level or 1
     local staff = {
         id = options.id or Id.Next("staff"),
-        name = options.name or (Pick(Catalogs.LAST_NAMES) .. Pick({ "制作", "编曲", "词场", "声景", "节拍" })),
+        -- 与偶像一致的姓名风格：姓 + 名单池随机，避免「某编曲」式的职业名组合
+        name = options.name or (Pick(Catalogs.LAST_NAMES) .. Pick(Catalogs.FIRST_NAMES)),
         job = job,
         style = options.style or RandomStyle(),
         attrs = attrs,
@@ -461,12 +500,21 @@ function Schema.EnsureMoodTag(inventory, moodDef)
     return entry
 end
 
+-- 情绪词条无次数限制，解锁即永久可用；旧 id 兼容映射（改名后老存档自动迁移）
+local MOOD_LEGACY_IDS = {
+    ecstasy = "heartbeat",
+}
+
 function Schema.NormalizeTagInventory(inventory)
     local out = Schema.EmptyTagInventory()
     if type(inventory) ~= "table" then return out end
     for _, axis in ipairs({ "genre", "theme", "texture", "mood" }) do
         for _, item in ipairs(inventory[axis] or {}) do
-            local def = Catalogs.FindTagDef(axis, item and item.id)
+            local itemId = item and item.id
+            if axis == "mood" and itemId and MOOD_LEGACY_IDS[itemId] then
+                itemId = MOOD_LEGACY_IDS[itemId]
+            end
+            local def = Catalogs.FindTagDef(axis, itemId)
             if def then
                 if axis == "mood" then
                     Schema.EnsureMoodTag(out, def)
@@ -475,6 +523,12 @@ function Schema.NormalizeTagInventory(inventory)
                     entry.count = math.max(0, tonumber(item.count) or entry.count or 0)
                 end
             end
+        end
+    end
+    -- 免费情绪（unlockFee=0）永远可用，异常档也自动补齐
+    for _, def in ipairs(Catalogs.MOOD_TAGS) do
+        if (def.unlockFee or 0) <= 0 and not Schema.FindTag(out, "mood", def.id) then
+            Schema.EnsureMoodTag(out, def)
         end
     end
     return out
@@ -546,6 +600,7 @@ function Schema.NormalizeGroups(state)
         group.activityCooldown = type(group.activityCooldown) == "table" and group.activityCooldown or {}
         group.debuted = group.debuted == true
         group.chemistry = tonumber(group.chemistry) or 0
+        group.trophyCounts = type(group.trophyCounts) == "table" and group.trophyCounts or {}
         for _, idolId in ipairs(group.memberIds) do
             local idol = state.idols and state.idols[idolId]
             if type(idol) == "table" then
@@ -591,6 +646,40 @@ function Schema.NormalizeKeyedCollections(state)
     state.albums = NormalizeKeyedRecords(state.albums)
     state.releases = NormalizeKeyedRecords(state.releases)
     state.schedules = NormalizeKeyedRecords(state.schedules)
+    return state
+end
+
+--- 微博社区结构归一：兼容旧档（无 weibo 字段时补默认结构）
+function Schema.NormalizeWeibo(state)
+    if type(state) ~= "table" then return state end
+    state.weibo = state.weibo or {}
+    local wb = state.weibo
+    wb.hot = wb.hot or {}
+    wb.posts = wb.posts or {}
+    wb._seq = tonumber(wb._seq) or 0
+    wb._trendAcc = tonumber(wb._trendAcc) or 0
+    wb._postAcc = tonumber(wb._postAcc) or 0
+    -- 旧版本遗留字段：环境热搜已废弃，清除避免残留
+    wb._hotSeq = nil
+    wb._ambientAcc = nil
+    wb._ambientIdx = nil
+    for i = #wb.hot, 1, -1 do
+        if wb.hot[i] and wb.hot[i].source == "ambient" then
+            table.remove(wb.hot, i)
+        end
+    end
+    -- 旧版本热度单位是「百」级（300~880），新版本为「万」级（30~170）：
+    -- 加载旧档时按阈值缩放对齐，避免显示 400 万级别的夸张数值
+    for _, item in ipairs(wb.hot) do
+        if item and (tonumber(item.heat) or 0) > 200 then
+            item.heat = math.max(1, math.floor((tonumber(item.heat) or 0) / 10))
+        end
+    end
+    for _, post in ipairs(wb.posts or {}) do
+        post.comments = post.comments or {}
+        post.likes = tonumber(post.likes) or 0
+        post.reposts = tonumber(post.reposts) or 0
+    end
     return state
 end
 
@@ -663,23 +752,40 @@ function Schema.CreateEmptyState(options)
         resources = {
             -- 正式开局：偏紧，避免开局躺赢
             cash = options.cash or 120000,
-            fans = options.fans or 80,
-            reputation = options.reputation or 12,
+            fans = options.fans ~= nil and math.max(0, tonumber(options.fans) or 0) or 0,
             inspiration = options.inspiration or 2,
+            -- 星光：招募专用货币（登录/榜单/兑换获取，试镜开场消耗）
+            starlight = options.starlight or 0,
+        },
+        -- 星光领取状态：按现实日期判定每日登录奖励与每日兑换上限
+        starlight = {
+            lastLoginDay = nil, -- 最近一次领取登录奖励的现实日期 YYYY-MM-DD
+            exchangeDay = nil,  -- 最近一次兑换的现实日期
+            exchangeCount = 0,  -- 当日已兑换次数
         },
         rooms = {
-            office = { id = "office" },
+            office = { id = "office", level = 1 },
             practice = {
+                level = 1,
                 rooms = {
                     { id = "practice_1", capacity = 6, teacherId = nil },
                 },
             },
-            studio = { id = "studio" },
-            classroom = { id = "classroom" },
-            lounge = { id = "lounge" },
+            studio = { id = "studio", level = 1 },
+            classroom = { id = "classroom", level = 1 },
+            lounge = { id = "lounge", level = 1 },
         },
-        studio = {
+        -- 公司成长：等级(1~30)/经验/评级(金/银/铜)
+        company = {
             level = 1,
+            exp = 0,
+            rating = "bronze",
+            lastRating = "bronze",
+            ratingWeekKey = Time.WeekKey(now),
+            weeklyScore = 0,
+            weeklyScoreParts = { fans = 0, promo = 0, stage = 0 },
+            ratingAt = now,
+            ratingHistory = {},
         },
         idols = {},
         staff = {},
@@ -690,6 +796,12 @@ function Schema.CreateEmptyState(options)
         tags = Schema.EmptyTagInventory(),
         releases = {},
         schedules = {},
+        -- 模拟微博社区：热搜榜（事件驱动竞争）+ 公司微博动态（含网友评论）
+        weibo = {
+            hot = {},
+            posts = {},
+            _seq = 0,
+        },
         audition = nil,
         rankings = {
             weeklyStage = 0,
@@ -701,8 +813,29 @@ function Schema.CreateEmptyState(options)
             debugSeed = options.debugSeed == true,
         },
         debugSpeed = 1,
-        notice = options.notice or "公司已开业。请先招募练习生、组建组合。",
     }
+end
+
+--- 公司粉丝 = 签约偶像个人粉之和：把目标开局粉丝摊给现有练习生，并同步 resources.fans。
+--- 同时按初始比例拆分路人/死忠（个人粉 = 路人粉 + 死忠粉）。
+local function DistributeStartFans(state, target)
+    target = math.max(0, tonumber(target) or 0)
+    local idolIds = {}
+    for id, idol in pairs(state.idols or {}) do
+        table.insert(idolIds, id)
+    end
+    local n = math.max(1, #idolIds)
+    local share = MathUtil.Round(target / n)
+    local split = Catalogs.FAN_SPLIT.initial
+    for _, id in ipairs(idolIds) do
+        local idol = state.idols[id]
+        local loyal = MathUtil.Round(share * split.loyal)
+        idol.loyalFans = loyal
+        idol.casualFans = share - loyal
+        idol.personalFans = share
+        idol.haters = 0
+    end
+    state.resources.fans = share * n
 end
 
 --- 正式开局：2 练习生 + 1 制作人，无赠曲，逼走主链路
@@ -710,10 +843,10 @@ function Schema.CreateOfficialStartState(options)
     options = options or {}
     options.debugSeed = false
     options.cash = options.cash or 120000
-    options.fans = options.fans or 80
-    options.reputation = options.reputation or 12
+    if options.fans == nil then options.fans = 0 end
     options.inspiration = options.inspiration or 2
-    options.notice = "正式开局：资金偏紧。招募 → 建团 → 制作 → 准备发行 → 手动公开。"
+    -- 初始星光：3，配合首日登录奖励共 4，可开 4 次普通试镜或攒二级试镜
+    options.starlight = options.starlight or 3
     local state = Schema.CreateEmptyState(options)
 
     for i = 1, 2 do
@@ -725,6 +858,8 @@ function Schema.CreateOfficialStartState(options)
         })
         state.idols[idol.id] = idol
     end
+    -- 公司粉丝 = 全员个人粉之和：开局目标粉丝摊给练习生
+    DistributeStartFans(state, options.fans)
     local producer = Schema.CreateStaff("producer", { boost = 0 })
     state.staff[producer.id] = producer
     -- 少量普通词条起步；情绪只解锁，不养成
@@ -737,8 +872,12 @@ function Schema.CreateOfficialStartState(options)
     for _, tag in ipairs({ Catalogs.TEXTURE_TAGS[1] }) do
         Schema.AddConsumableTag(state.tags, "texture", tag)
     end
-    Schema.EnsureMoodTag(state.tags, Catalogs.MOOD_TAGS[1])
-    Schema.EnsureMoodTag(state.tags, Catalogs.MOOD_TAGS[2])
+    -- 情绪：免费（unlockFee=0）自动解锁，其余靠公司等级 + 资金解锁
+    for _, def in ipairs(Catalogs.MOOD_TAGS) do
+        if (def.unlockFee or 0) <= 0 then
+            Schema.EnsureMoodTag(state.tags, def)
+        end
+    end
     return state
 end
 
@@ -747,8 +886,9 @@ function Schema.CreateDebugSeedState(options)
     options.debugSeed = true
     options.cash = options.cash or 280000
     options.fans = options.fans or 1200
-    options.reputation = options.reputation or 35
     options.inspiration = options.inspiration or 5
+    -- 调试种子：给足星光方便测试各档试镜
+    options.starlight = options.starlight or 30
     local state = Schema.CreateEmptyState(options)
 
     for i = 1, 6 do
@@ -760,6 +900,8 @@ function Schema.CreateDebugSeedState(options)
         })
         state.idols[idol.id] = idol
     end
+    -- 公司粉丝 = 全员个人粉之和：开局目标粉丝摊给练习生
+    DistributeStartFans(state, options.fans)
 
     local jobs = { "producer", "composer", "lyricist" }
     for _, job in ipairs(jobs) do
@@ -793,8 +935,8 @@ function Schema.CreateDebugSeedState(options)
         Schema.EnsureMoodTag(state.tags, tag)
     end
 
-    state.studio = { level = 3 }
-    state.notice = "调试种子已加载：6 名练习生、3 名制作员工、8 首空闲已录曲、词条库存。可制作新曲或制作专辑。"
+    state.rooms.office = state.rooms.office or { id = "office" }
+    state.rooms.office.level = 3
     return state
 end
 

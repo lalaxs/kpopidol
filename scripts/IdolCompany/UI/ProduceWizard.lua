@@ -66,6 +66,9 @@ local function ModalBodyHeight()
     return math.max(380, math.min(560, math.floor(ModalScreenHeight() * 0.64)))
 end
 
+-- 当前向导的滚动区域实例，用于点击词条刷新内容后恢复滚动位置
+local currentScroll_ = nil
+
 local function EnableDragScroll(scroll)
     if not scroll then return scroll end
     function scroll:OnPanStart(event)
@@ -83,6 +86,16 @@ local function EnableDragScroll(scroll)
         self.state.velocityY = 0
         print("[PRODUCE] scroll drag start", event.pointerType, self.state.scrollY)
         return true
+    end
+    -- RefreshModal 会重建滚动区域，等布局完成后（contentHeight_ 有值）再恢复刷新前的滚动位置
+    local origUpdate = scroll.Update
+    function scroll:Update(dt)
+        if origUpdate then origUpdate(self, dt) end
+        if self.pendingRestoreY_ ~= nil and (self.contentHeight_ or 0) > 0 then
+            local y = self.pendingRestoreY_
+            self.pendingRestoreY_ = nil
+            self:SetScroll(0, y)
+        end
     end
     return scroll
 end
@@ -329,11 +342,18 @@ local function AxisSection(UI, COLORS, sim, axis, ctx)
                 name = def.name,
                 count = item.count,
                 rarity = def.rarity or item.rarity,
+                tip = def.tip,
             }, {
                 selected = selected,
-                onClick = function()
+                onClick = function(widget)
                     ui[AXIS_STATE[axis]] = def.id
                     ui.prodJump = axis
+                    local l = widget and widget:GetAbsoluteLayoutForHitTest()
+                    Shared.ShowTagTip(def, l or nil)
+                    -- 刷新会重建滚动区域，先记录当前位置，刷新后恢复
+                    if currentScroll_ and currentScroll_.state then
+                        ui.prodScrollY = currentScroll_.state.scrollY or 0
+                    end
                     if ctx and ctx.RefreshModal then ctx.RefreshModal() end
                 end,
             })
@@ -378,6 +398,11 @@ local function AxisSection(UI, COLORS, sim, axis, ctx)
             children = current,
         })
     end
+    -- 选中词条不再在面板下方展示说明，点击词条会弹出 tips
+    local kids = {
+        UI.Label { text = AXIS_TITLE[axis], fontSize = 14, fontWeight = "bold", fontColor = COLORS.text },
+        UI.Panel { gap = CHIP_GAP, children = rows },
+    }
     return UI.Panel {
         padding = 12,
         gap = 8,
@@ -385,10 +410,7 @@ local function AxisSection(UI, COLORS, sim, axis, ctx)
         backgroundColor = COLORS.surface,
         borderColor = COLORS.line,
         borderWidth = 1,
-        children = {
-            UI.Label { text = AXIS_TITLE[axis], fontSize = 14, fontWeight = "bold", fontColor = COLORS.text },
-            UI.Panel { gap = CHIP_GAP, children = rows },
-        },
+        children = kids,
     }
 end
 
@@ -1050,23 +1072,30 @@ function Wizard.Open(ctx)
             end
             local viewport = math.max(280, ModalBodyHeight() - 118)
             print("[PRODUCE] wizard viewport", viewport, "step", ui.prodStep)
+            local scroll = EnableDragScroll(UI.ScrollView {
+                height = viewport,
+                flexGrow = 1,
+                flexBasis = 0,
+                scrollY = true,
+                scrollX = false,
+                showScrollbar = true,
+                bounces = true,
+                gap = 10,
+                padding = { 0, 0, 16, 0 },
+                children = stepKids,
+            })
+            currentScroll_ = scroll
+            -- 词条选择后刷新会重建滚动区域，把之前记录的滚动位置带到新实例上
+            if ui.prodScrollY ~= nil then
+                scroll.pendingRestoreY_ = ui.prodScrollY
+                ui.prodScrollY = nil
+            end
             return UI.Panel {
                 gap = 10,
                 children = {
                     WizardHeader(UI, COLORS, ui.prodStep or 1, ctx),
                     SummaryBar(UI, COLORS, sim),
-                    EnableDragScroll(UI.ScrollView {
-                        height = viewport,
-                        flexGrow = 1,
-                        flexBasis = 0,
-                        scrollY = true,
-                        scrollX = false,
-                        showScrollbar = true,
-                        bounces = true,
-                        gap = 10,
-                        padding = { 0, 0, 16, 0 },
-                        children = stepKids,
-                    }),
+                    scroll,
                 },
             }
         end,

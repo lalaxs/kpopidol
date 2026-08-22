@@ -5,6 +5,7 @@
 
 local Shared = require("IdolCompany.UI.Shared")
 
+---@type table<string, function>
 local M2Pages = {}
 
 -- 状态 API
@@ -17,11 +18,17 @@ M2Pages.ResetBookShowWizard = Shared.ResetBookShowWizard
 
 -- 注册各页
 require("IdolCompany.UI.GroupsPage")(M2Pages)
+require("IdolCompany.UI.TrophyRoom")(M2Pages)
 require("IdolCompany.UI.GroupWizards")(M2Pages)
 require("IdolCompany.UI.ProducePage")(M2Pages)
 require("IdolCompany.UI.RecruitPage")(M2Pages)
 require("IdolCompany.UI.RankPage")(M2Pages)
+require("IdolCompany.UI.ShowEventPage")(M2Pages)
 require("IdolCompany.UI.ReportPage")(M2Pages)
 require("IdolCompany.UI.RoomsPanel")(M2Pages)
+require("IdolCompany.UI.CompanyPanel")(M2Pages)
+require("IdolCompany.UI.RankingBoard")(M2Pages)
+require("IdolCompany.UI.MusicChartBoard")(M2Pages)
+require("IdolCompany.UI.WeiboPage")(M2Pages)
 
 return M2Pages

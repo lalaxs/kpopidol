@@ -7,6 +7,7 @@ local Shared = require("IdolCompany.UI.Shared")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Time = require("IdolCompany.Core.Time")
 local MathUtil = require("IdolCompany.Core.MathUtil")
+local ConditionService = require("IdolCompany.Domain.ConditionService")
 local UILib = require("urhox-libs/UI")
 local ui = Shared.ui
 local FormatNumber = Shared.FormatNumber
@@ -40,7 +41,7 @@ function M2Pages.GetRoomActions(ctx, roomId)
     local run = ctx.RunCommand
     if roomId == "office" then
         return {
-            { text = "公司概况", hint = "资金粉口碑日薪", onClick = function()
+            { text = "公司概况", hint = "资金粉丝灵感日薪", onClick = function()
                 local f = sim:GetFinancialSummary()
                 ctx.OpenModal({
                     key = "company_overview",
@@ -51,7 +52,7 @@ function M2Pages.GetRoomActions(ctx, roomId)
                             gap = 8,
                             children = {
                                 ctx.UI.Label { text = "资金 " .. FormatNumber(f.cash), fontSize = 14, fontWeight = "bold", fontColor = ctx.COLORS.text },
-                                ctx.UI.Label { text = "粉丝 " .. FormatNumber(f.fans) .. " · 口碑 " .. FormatNumber(f.reputation), fontSize = 12, fontColor = ctx.COLORS.mintText },
+                                ctx.UI.Label { text = "粉丝 " .. FormatNumber(f.fans), fontSize = 12, fontColor = ctx.COLORS.mintText },
                                 ctx.UI.Label { text = "灵感 " .. FormatNumber(f.inspiration) .. " · 日薪合计 " .. FormatNumber(f.dailyPayroll), fontSize = 12, fontColor = ctx.COLORS.caption, whiteSpace = "normal" },
                                 ctx.UI.Label { text = sim:GetTimeText(), fontSize = 11, fontColor = ctx.COLORS.caption },
                             },
@@ -60,11 +61,16 @@ function M2Pages.GetRoomActions(ctx, roomId)
                     footer = nil,
                 })
             end },
-            { text = "活动", hint = "打歌 / 综艺 / 电台", full = true, onClick = function()
-                M2Pages.OpenActivityHub(ctx)
+            { text = "音源", hint = "实时 / 日 / 周榜", full = true, onClick = function()
+                M2Pages.OpenMusicChart(ctx)
             end },
-            { text = "打开组合页", hint = "主经营路径", onClick = function()
-                if ctx.SelectPage then ctx.SelectPage("groups") end
+            { text = "排行榜", hint = "三轨榜 · 排名", onClick = function()
+                if M2Pages.OpenRankingBoard then
+                    M2Pages.OpenRankingBoard(ctx)
+                end
+            end },
+            { text = "网络社区", hint = "热搜 / 公司微博", onClick = function()
+                if ctx.SelectPage then ctx.SelectPage("weibo") end
             end },
         }
     elseif roomId == "practice" then
@@ -78,11 +84,11 @@ function M2Pages.GetRoomActions(ctx, roomId)
             end },
         }
     elseif roomId == "studio" then
-        -- 制作室：按子页签分流（录音棚 / 摄影棚），成员占用共用同一个房间
+        -- 制作室：按子页签分流（录音棚 / 摄影棚），成员分棚独立占用
         local subTab = ui.studioSubTab or "record"
         if subTab == "mv" then
             return {
-                { text = "安排成员", hint = "放入制作室", onClick = function()
+                { text = "安排成员", hint = "放入摄影棚", onClick = function()
                     M2Pages.OpenRoomMemberPicker(ctx, "studio")
                 end },
                 { text = "拍摄 MV", hint = "主打曲必拍", onClick = function()
@@ -91,7 +97,7 @@ function M2Pages.GetRoomActions(ctx, roomId)
             }
         end
         return {
-            { text = "安排成员", hint = "放入制作室", onClick = function()
+            { text = "安排成员", hint = "放入录音棚", onClick = function()
                 M2Pages.OpenRoomMemberPicker(ctx, "studio")
             end },
             { text = "录音", hint = "录专辑曲目", onClick = function()
@@ -153,7 +159,8 @@ function M2Pages.GetRoomActions(ctx, roomId)
 end
 
 local function AssignCapacity()
-    return 6
+    -- 房间容量随房间等级提升（OpenRoomMemberPicker 打开时写入 ui.assignCapacity）
+    return ui.assignCapacity or 6
 end
 
 local function ResolveAssignGroup(sim)
@@ -198,8 +205,8 @@ local function GoalModalBodyHeight()
     if type(screenH) ~= "number" or screenH < 200 then
         screenH = 800
     end
-    -- 去掉页头/页脚后占大部分屏幕，保证能滚到预估卡片
-    return math.max(480, math.floor(screenH * 0.70))
+    -- 内容区撑满竖屏弹窗：去掉页头/页脚后仍占大部分屏幕
+    return math.max(640, math.floor(screenH * 0.90) - 110)
 end
 
 local function EnableGoalDragScroll(scroll)
@@ -222,33 +229,76 @@ local function EnableGoalDragScroll(scroll)
     return scroll
 end
 
-local function OptionChipRow(UI, COLORS, items, current, onPick)
+local GOAL_CHIP_IDLE = { 236, 232, 236, 255 }
+local GOAL_CHIP_IDLE_TEXT = { 72, 64, 76, 255 }
+local GOAL_SECTION_BG = { 246, 244, 247, 255 }
+
+local function ApplyGoalChipLook(btn, selected, locked)
+    if not btn or not btn.props then return end
+    btn.props.disabled = locked
+    if locked then
+        btn.props.variant = "secondary"
+        btn.props.backgroundColor = { 232, 228, 232, 255 }
+        btn.props.textColor = { 158, 150, 158, 255 }
+        btn.props.hoverBackgroundColor = { 232, 228, 232, 255 }
+        btn.props.pressedBackgroundColor = { 232, 228, 232, 255 }
+        return
+    end
+    if selected then
+        btn.props.variant = "primary"
+        btn.props.backgroundColor = nil
+        btn.props.textColor = nil
+        btn.props.hoverBackgroundColor = nil
+        btn.props.pressedBackgroundColor = nil
+        return
+    end
+    btn.props.variant = "secondary"
+    btn.props.backgroundColor = GOAL_CHIP_IDLE
+    btn.props.textColor = GOAL_CHIP_IDLE_TEXT
+    btn.props.hoverBackgroundColor = { 226, 222, 228, 255 }
+    btn.props.pressedBackgroundColor = { 214, 210, 216, 255 }
+end
+
+local function OptionChipRow(UI, COLORS, items, current, onPick, opts)
+    opts = opts or {}
+    local locked = opts.disabled == true
     local btns = {}
     for _, item in ipairs(items) do
         local id, text = item.id, item.label
-        local selected = current == id
+        local selected = (not locked) and current == id
         local btn = UI.Button {
             text = text,
-            variant = selected and "primary" or "secondary",
-            height = 40, fontSize = 13, flexGrow = 1, borderWidth = 0, borderRadius = 16,
+            height = 40,
+            fontSize = 13,
+            flexGrow = 1,
+            flexShrink = 0,
+            minWidth = 0,
+            paddingHorizontal = 8,
+            borderWidth = 0,
+            borderRadius = 20,
             onClick = function()
+                if locked then return end
                 onPick(id)
             end,
         }
+        ApplyGoalChipLook(btn, selected, locked)
         table.insert(btns, { id = id, widget = btn })
     end
     local function apply(selectedId)
         for _, entry in ipairs(btns) do
-            if entry.widget.props then
-                entry.widget.props.variant = entry.id == selectedId and "primary" or "secondary"
-            end
+            ApplyGoalChipLook(entry.widget, (not locked) and entry.id == selectedId, locked)
         end
     end
     local kids = {}
     for _, entry in ipairs(btns) do
         table.insert(kids, entry.widget)
     end
-    local row = UI.Panel { flexDirection = "row", gap = 8, children = kids }
+    local row = UI.Panel {
+        flexDirection = "row",
+        gap = 8,
+        width = "100%",
+        children = kids,
+    }
     row.ApplySelected = apply
     return row
 end
@@ -263,65 +313,6 @@ local STAT_LABELS = {
     iq = "文化",
     creative = "创作",
 }
-
-local INTENSITY_HINTS = {
-    easy = "收益低 · 耗体少",
-    normal = "均衡提升",
-    hard = "收益高 · 更耗体",
-}
-
-local function TargetHint(target, isClassroom)
-    if not target then return "选择一项训练目标" end
-    local stat = STAT_LABELS[target.stat] or target.label
-    if target.kind == "prep" then
-        return "推进专辑筹备，并小幅提升" .. stat
-    end
-    if isClassroom then
-        return "提升" .. stat .. "，不推进专辑筹备"
-    end
-    return "提升" .. stat .. "，不推进专辑筹备"
-end
-
-local function OccupantMiniRow(ctx, occupants)
-    local UI, COLORS = ctx.UI, ctx.COLORS
-    local chips = {}
-    for index, idol in ipairs(occupants or {}) do
-        if index > 4 then break end
-        table.insert(chips, UI.Panel {
-            padding = { 4, 0, 4, 0 },
-            children = {
-                UI.Label {
-                    text = idol.name or "成员",
-                    fontSize = 14,
-                    fontWeight = "bold",
-                    fontColor = COLORS.text,
-                    maxLines = 1,
-                },
-            },
-        })
-        if index < math.min(4, #(occupants or {})) then
-            table.insert(chips, UI.Label {
-                text = "·",
-                fontSize = 14,
-                fontColor = COLORS.caption,
-            })
-        end
-    end
-    if #(occupants or {}) > 4 then
-        table.insert(chips, UI.Label {
-            text = " 等" .. tostring(#occupants) .. "人",
-            fontSize = 12,
-            fontColor = COLORS.caption,
-        })
-    end
-    return UI.Panel {
-        flexDirection = "row",
-        flexWrap = "wrap",
-        alignItems = "center",
-        gap = 6,
-        children = chips,
-    }
-end
 
 local function FormatDelta(minV, maxV, digits)
     digits = digits or 1
@@ -342,7 +333,7 @@ local function BuildEstimateText(sim, roomId)
         hours = ui.assignHours,
     }) or nil
     if not estimate then
-        return "练唱 · 标准 · 2 小时", "预估暂不可用", "体力 / 心情暂无变化"
+        return "练唱 · 标准 · 2 小时", "预估暂不可用", "体力 暂无变化", "心情 暂无变化"
     end
     local target = estimate.target
     local intensity = estimate.intensity
@@ -351,15 +342,14 @@ local function BuildEstimateText(sim, roomId)
         intensity and intensity.label or "标准",
         estimate.hours or 2)
     local stat = STAT_LABELS[target and target.stat] or "属性"
+    -- 属性收益按心情 + IQ 结算，带 ±10% 波动区间
     local ups = { string.format("%s +%s", stat, FormatDelta(estimate.gainMin, estimate.gainMax)) }
     if estimate.prepMin then
         table.insert(ups, string.format("专辑筹备 +%s", FormatDelta(estimate.prepMin, estimate.prepMax)))
     end
-    local downs = {
-        string.format("体力 -%s", FormatDelta(estimate.staminaMin, estimate.staminaMax)),
-        string.format("心情 -%s", FormatDelta(estimate.moodMin, estimate.moodMax)),
-    }
-    return title, table.concat(ups, "  ·  "), table.concat(downs, "  ·  ")
+    local staminaText = string.format("体力 -%s", FormatDelta(estimate.staminaMin, estimate.staminaMax))
+    local moodText = string.format("心情 -%s", FormatDelta(estimate.moodMin, estimate.moodMax))
+    return title, table.concat(ups, "  ·  "), staminaText, moodText
 end
 
 local function ResolvePrepRelease(sim, preparing)
@@ -381,50 +371,39 @@ local function PrepProgressValue(item, targetId)
     return MathUtil.Clamp(tonumber(item.release.prep[key]) or 0, 0, 100)
 end
 
-local function PrepProgressLabel(targetId)
-    return targetId == "prep_dance" and "编舞筹备" or "声乐筹备"
-end
-
 local function BuildPrepProgressRow(UI, COLORS, item, targetId)
     local value = PrepProgressValue(item, targetId)
-    local title = UI.Label {
-        text = PrepProgressLabel(targetId),
-        fontSize = 12,
-        fontWeight = "bold",
-        fontColor = COLORS.text,
-        flexGrow = 1,
-    }
     local percent = UI.Label {
         text = string.format("%.0f%%", value),
         fontSize = 12,
         fontWeight = "bold",
-        fontColor = COLORS.primary,
+        fontColor = COLORS.lavenderText,
+        width = 44,
+        textAlign = "right",
+        flexShrink = 0,
     }
     local fill = UI.ProgressBar {
         value = value / 100,
         max = 1,
-        height = 14,
+        height = 12,
+        flexGrow = 1,
+        minWidth = 0,
         variant = "primary",
         showLabel = false,
-        fillColor = COLORS.primary,
-        backgroundColor = { 210, 196, 204, 255 },
+        fillColor = COLORS.lavender,
+        backgroundColor = { 168, 160, 176, 255 },
         borderWidth = 0,
-        borderRadius = 8,
+        borderRadius = 6,
     }
     local row = UI.Panel {
-        gap = 6,
-        children = {
-            UI.Panel {
-                flexDirection = "row",
-                alignItems = "center",
-                children = { title, percent },
-            },
-            fill,
-        },
+        flexDirection = "row",
+        alignItems = "center",
+        gap = 10,
+        width = "100%",
+        children = { fill, percent },
     }
     function row:ApplyPrep(nextItem, nextTargetId)
         local nextValue = PrepProgressValue(nextItem, nextTargetId)
-        if title.SetText then title:SetText(PrepProgressLabel(nextTargetId)) end
         if percent.SetText then percent:SetText(string.format("%.0f%%", nextValue)) end
         if fill.SetValue then
             fill:SetValue(nextValue / 100)
@@ -497,9 +476,12 @@ function M2Pages.BuildRoomProgress(ctx, roomKey)
     local UI, COLORS = ctx.UI, ctx.COLORS
     local info = M2Pages.GetRoomTrainingInfo(ctx, roomKey)
     if not info then return nil end
+    -- 样式参考「专辑封套制作」进度条：淡紫卡片 + 紫色胶囊进度条
     return UI.Panel {
-        gap = 6,
-        padding = { 2, 0, 2, 0 },
+        gap = 8,
+        padding = 12,
+        borderRadius = 16,
+        backgroundColor = { 232, 226, 255, 255 },
         children = {
             UI.Panel {
                 flexDirection = "row",
@@ -515,13 +497,13 @@ function M2Pages.BuildRoomProgress(ctx, roomKey)
                                 text = info.title,
                                 fontSize = 13,
                                 fontWeight = "bold",
-                                fontColor = COLORS.text,
+                                fontColor = COLORS.lavenderText,
                                 maxLines = 1,
                             },
                             UI.Label {
                                 text = info.people .. " · " .. info.detail,
                                 fontSize = 10,
-                                fontColor = COLORS.caption,
+                                fontColor = COLORS.lavenderText,
                                 maxLines = 1,
                             },
                         },
@@ -530,11 +512,13 @@ function M2Pages.BuildRoomProgress(ctx, roomKey)
                         text = info.cancelText,
                         variant = "secondary",
                         width = 84,
-                        height = 32,
+                        height = 30,
                         fontSize = 11,
-                        borderRadius = 16,
-                        borderWidth = 0,
-                        backgroundColor = COLORS.surfacePink,
+                        borderRadius = 15,
+                        borderWidth = 1,
+                        borderColor = COLORS.lavender,
+                        backgroundColor = COLORS.surface,
+                        textColor = COLORS.lavenderText,
                         onClick = function()
                             ctx.RunCommand("CancelSchedule", { scheduleId = info.schedule.id })
                             if ctx.Rebuild then ctx.Rebuild() end
@@ -542,22 +526,113 @@ function M2Pages.BuildRoomProgress(ctx, roomKey)
                     },
                 },
             },
+            -- 胶囊进度条（参考专辑封套制作样式）：白色轨道底，紫色填充
             UI.Panel {
-                height = 18,
-                padding = 2,
-                borderRadius = 10,
-                backgroundColor = { 255, 232, 236, 255 },
+                height = 10,
+                borderRadius = 5,
+                backgroundColor = COLORS.surface,
                 borderWidth = 0,
+                overflow = "hidden",
                 children = {
-                    UI.ProgressBar {
-                        value = info.progress,
-                        max = 1,
-                        height = 14,
-                        variant = "primary",
-                        showLabel = false,
-                        fillColor = COLORS.primary,
+                    UI.Panel {
+                        width = string.format("%.0f%%", MathUtil.Clamp((info.progress or 0) * 100, 0, 100)),
+                        height = 10,
+                        borderRadius = 5,
+                        backgroundColor = COLORS.lavender,
                         borderWidth = 0,
-                        borderRadius = 7,
+                    },
+                },
+            },
+        },
+    }
+end
+
+--- 当前进行中的休息日程信息（休息室挂机进度展示）
+function M2Pages.GetRoomRestInfo(ctx)
+    local sim = ctx.simulation
+    local now = sim.state.now or 0
+    local best
+    for _, schedule in ipairs(sim.state.schedules or {}) do
+        if schedule.kind == "rest" and (tonumber(schedule.endsAt) or 0) > now then
+            if not best or (tonumber(schedule.startedAt) or 0) > (tonumber(best.startedAt) or 0) then
+                best = schedule
+            end
+        end
+    end
+    if not best then return nil end
+    local startedAt = tonumber(best.startedAt) or now
+    local endsAt = tonumber(best.endsAt) or now
+    local span = math.max(1, endsAt - startedAt)
+    local remain = math.max(0, endsAt - now)
+    local progress = MathUtil.Clamp((now - startedAt) / span, 0, 1)
+    local remainText
+    local remainHours = remain / Time.HOUR
+    if remainHours >= 1 then
+        remainText = string.format("剩余 %.1f 小时", remainHours)
+    else
+        remainText = string.format("剩余 %d 分钟", math.max(1, math.ceil(remain / 60)))
+    end
+    return {
+        schedule = best,
+        progress = progress,
+        title = string.format("休息中 · %g 小时", span / Time.HOUR),
+        people = tostring(#(best.idolIds or {})) .. " 人恢复中",
+        detail = remainText,
+    }
+end
+
+--- 休息室进度条：样式参考「专辑封套制作」进度条
+function M2Pages.BuildLoungeProgress(ctx)
+    local UI, COLORS = ctx.UI, ctx.COLORS
+    local info = M2Pages.GetRoomRestInfo(ctx)
+    if not info then return nil end
+    return UI.Panel {
+        gap = 8,
+        padding = 12,
+        borderRadius = 16,
+        backgroundColor = { 232, 226, 255, 255 },
+        children = {
+            UI.Panel {
+                flexDirection = "row",
+                alignItems = "center",
+                gap = 8,
+                children = {
+                    UI.Panel {
+                        flexGrow = 1,
+                        flexBasis = 0,
+                        gap = 2,
+                        children = {
+                            UI.Label {
+                                text = info.title,
+                                fontSize = 13,
+                                fontWeight = "bold",
+                                fontColor = COLORS.lavenderText,
+                                maxLines = 1,
+                            },
+                            UI.Label {
+                                text = info.people .. " · " .. info.detail,
+                                fontSize = 10,
+                                fontColor = COLORS.lavenderText,
+                                maxLines = 1,
+                            },
+                        },
+                    },
+                },
+            },
+            -- 胶囊进度条（参考专辑封套制作样式）：白色轨道底，紫色填充
+            UI.Panel {
+                height = 10,
+                borderRadius = 5,
+                backgroundColor = COLORS.surface,
+                borderWidth = 0,
+                overflow = "hidden",
+                children = {
+                    UI.Panel {
+                        width = string.format("%.0f%%", MathUtil.Clamp((info.progress or 0) * 100, 0, 100)),
+                        height = 10,
+                        borderRadius = 5,
+                        backgroundColor = COLORS.lavender,
+                        borderWidth = 0,
                     },
                 },
             },
@@ -615,6 +690,21 @@ local function OccupantNames(sim, roomId)
     return table.concat(names, "、")
 end
 
+-- 组合当前正在进行的制作室工作（"录音"/"拍MV"，nil=未占用）：
+-- 仅「安排了事情」（开始录音/拍MV）才算忙碌；放置到棚内不算占用。
+local function StudioBusyLabelOfGroup(sim, group)
+    if not group then return nil end
+    local idols = sim.state and sim.state.idols or {}
+    local now = sim.state and sim.state.now or 0
+    for _, idolId in ipairs(group.memberIds or {}) do
+        local idol = idols[idolId]
+        if idol and idol.studioBusyUntil and idol.studioBusyUntil > now then
+            return idol.studioBusyLabel or "录音"
+        end
+    end
+    return nil
+end
+
 function M2Pages.OpenRoomMemberPicker(ctx, roomId)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local IdolWidgets = require("IdolCompany.UI.IdolWidgets")
@@ -622,6 +712,12 @@ function M2Pages.OpenRoomMemberPicker(ctx, roomId)
     roomId = roomId or ui.selectedPracticeRoomId or "practice_1"
     local isClassroom = roomId == "classroom"
     local isStudio = roomId == "studio"
+    -- 制作室按当前子页签确定放入哪个棚（录音棚 record / 摄影棚 mv）
+    if isStudio then
+        ui.assignStudioZone = ui.studioSubTab == "mv" and "mv" or "record"
+    else
+        ui.assignStudioZone = nil
+    end
     Shared.ResetAssignWizard({
         mode = isStudio and "group" or (ui.assignMode or "member"),
         roomId = roomId,
@@ -629,8 +725,18 @@ function M2Pages.OpenRoomMemberPicker(ctx, roomId)
         defaultTarget = isClassroom and "iq" or "vocal",
         focus = "people",
     })
-    ui.assignIdolIds = sim.GetRoomOccupantIds and sim:GetRoomOccupantIds(roomId) or {}
+    -- 若当前选中的组合正在录音/拍MV（忙碌占用），清掉选择（该组合当前不可再安排）
+    if isStudio and ui.assignGroupId then
+        local selected = sim.state.groups[ui.assignGroupId]
+        if StudioBusyLabelOfGroup(sim, selected) then
+            ui.assignGroupId = nil
+        end
+    end
+    ui.assignIdolIds = sim.GetRoomOccupantIds and sim:GetRoomOccupantIds(roomId, ui.assignStudioZone) or {}
     ui.assignError = nil
+    -- 房间容量随房间等级提升（练习室/教学室/制作室共用等级容量）
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    ui.assignCapacity = RoomService.GetRoomCapacity(sim.state, roomId)
 
     local function ModeTabs()
         return Shared.SegmentedTabs(UI, COLORS, {
@@ -650,7 +756,8 @@ function M2Pages.OpenRoomMemberPicker(ctx, roomId)
 
     ctx.OpenModal({
         key = "room_members",
-        title = isStudio and "安排制作成员" or (isClassroom and "安排上课成员" or "安排练习成员"),
+        title = isStudio and ("安排" .. (ui.assignStudioZone == "mv" and "摄影棚" or "录音棚") .. "成员")
+            or (isClassroom and "安排上课成员" or "安排练习成员"),
         subtitle = (not isStudio) and "只把人选进房间，不会开始训练。" or nil,
         modalSize = "fullscreen",
         body = function()
@@ -683,11 +790,24 @@ function M2Pages.OpenRoomMemberPicker(ctx, roomId)
                     local rows = {}
                     for _, group in ipairs(groups) do
                         local gid = group.id
+                        -- 制作室：组合成员正在录音/拍MV（已安排事情）时显示为忙碌（不可选）
+                        local busyText = nil
+                        if isStudio then
+                            local busyLabel = StudioBusyLabelOfGroup(sim, group)
+                            if busyLabel then
+                                busyText = "该团正在" .. busyLabel
+                            end
+                        end
                         table.insert(rows, IdolWidgets.GroupCard(ctx, {
                             group = group,
                             sim = sim,
                             selected = (ui.assignGroupId or "") == gid,
+                            busyText = busyText,
                             onClick = function()
+                                if busyText then
+                                    ctx.SetNotice(busyText .. "，请先移出制作室再安排")
+                                    return
+                                end
                                 ui.assignGroupId = gid
                                 if ctx.RefreshModal then ctx.RefreshModal() end
                             end,
@@ -767,6 +887,7 @@ function M2Pages.OpenRoomMemberPicker(ctx, roomId)
                     variant = "primary",
                     onClick = function()
                         local payload = { roomId = roomId }
+                        if isStudio then payload.studioZone = ui.assignStudioZone end
                         if ui.assignMode == "group" then
                             local group = ResolveAssignGroup(sim)
                             if not group then
@@ -822,26 +943,50 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
         ui.assignTarget = "vocal"
     end
 
-    local function section(title, hint, content)
+    local function ChoiceCard(title, content, extra)
+        extra = extra or {}
         local kids = {
-            UI.Label { text = title, fontSize = 13, fontWeight = "bold", fontColor = COLORS.text },
+            UI.Label {
+                text = title,
+                fontSize = 13,
+                fontWeight = "bold",
+                fontColor = extra.titleColor or COLORS.text,
+                textAlign = "center",
+                width = "100%",
+            },
         }
-        if hint and hint ~= "" then
+        if extra.hint and extra.hint ~= "" then
             table.insert(kids, UI.Label {
-                text = hint,
+                text = extra.hint,
                 fontSize = 11,
-                fontColor = COLORS.caption,
-                whiteSpace = "normal",
+                fontColor = extra.hintColor or COLORS.caption,
+                textAlign = "center",
+                width = "100%",
+                maxLines = 1,
             })
         end
         table.insert(kids, content)
-        return UI.Panel { gap = 8, children = kids }
+        if extra.footer then
+            table.insert(kids, extra.footer)
+        end
+        return UI.Panel {
+            width = "100%",
+            gap = 8,
+            padding = { 12, 12 },
+            borderRadius = 18,
+            backgroundColor = extra.backgroundColor or GOAL_SECTION_BG,
+            alignItems = "center",
+            children = kids,
+        }
     end
 
     ctx.OpenModal({
         key = "room_goal",
         title = isClassroom and "设定课程" or "设定训练目标",
+        -- fullscreen 预设 = 宽度 90% 屏宽 / 高度上限 90% 屏高；
+        -- body 内容固定高度后弹窗撑到 90% 屏高（引擎内置 Modal 仅支持预设，不支持自定义 height）
         modalSize = "fullscreen",
+        showCloseButton = false,
         body = function()
             local idolIds = sim.GetRoomOccupantIds and sim:GetRoomOccupantIds(roomId) or {}
             local preparing = (not isClassroom and sim.GetPreparingReleasesForIdols)
@@ -851,61 +996,48 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                 ui.assignTarget = "vocal"
                 ui.assignReleaseId = nil
             end
-            local purpose = Catalogs.PRACTICE_TARGETS[ui.assignTarget]
-            local intensity = Catalogs.INTENSITY[ui.assignIntensity]
-            local targetHint = UI.Label {
-                text = TargetHint(purpose, isClassroom),
-                fontSize = 11,
-                fontColor = COLORS.caption,
-                whiteSpace = "normal",
-            }
-            local intensityHint = UI.Label {
-                text = INTENSITY_HINTS[ui.assignIntensity] or "",
-                fontSize = 11,
-                fontColor = COLORS.caption,
-                whiteSpace = "normal",
-            }
-            local summaryTitle, summaryUp, summaryDown = BuildEstimateText(sim, roomId)
+            if hasPrep and not ui.assignReleaseId then
+                ui.assignReleaseId = preparing[1] and preparing[1].release.id or nil
+            end
+            local summaryTitle, summaryUp, summaryStamina, summaryMood = BuildEstimateText(sim, roomId)
             local summaryLabel = UI.Label {
                 text = summaryTitle,
                 fontSize = 14,
                 fontWeight = "bold",
                 fontColor = COLORS.dark,
-                whiteSpace = "normal",
             }
             local summaryGain = UI.Label {
                 text = summaryUp,
                 fontSize = 13,
                 fontWeight = "bold",
                 fontColor = COLORS.mintText,
-                whiteSpace = "normal",
             }
-            local summaryCost = UI.Label {
-                text = summaryDown,
+            local summaryStaminaLabel = UI.Label {
+                text = summaryStamina,
                 fontSize = 13,
                 fontWeight = "bold",
                 fontColor = COLORS.coral,
-                whiteSpace = "normal",
+            }
+            local summaryMoodLabel = UI.Label {
+                text = summaryMood,
+                fontSize = 13,
+                fontWeight = "bold",
+                fontColor = COLORS.coral,
             }
             local basicRow, prepRow, releaseRow, intensityRow, hoursRow, prepProgress
             local function refreshSummary()
-                local nextPurpose = Catalogs.PRACTICE_TARGETS[ui.assignTarget]
-                local nextIntensity = Catalogs.INTENSITY[ui.assignIntensity]
-                if targetHint.SetText then
-                    targetHint:SetText(TargetHint(nextPurpose, isClassroom) or "")
-                end
-                if intensityHint.SetText then
-                    intensityHint:SetText(INTENSITY_HINTS[ui.assignIntensity] or "")
-                end
-                local nextTitle, nextUp, nextDown = BuildEstimateText(sim, roomId)
+                local nextTitle, nextUp, nextStamina, nextMood = BuildEstimateText(sim, roomId)
                 if summaryLabel and summaryLabel.SetText then
                     summaryLabel:SetText(nextTitle)
                 end
                 if summaryGain and summaryGain.SetText then
                     summaryGain:SetText(nextUp)
                 end
-                if summaryCost and summaryCost.SetText then
-                    summaryCost:SetText(nextDown)
+                if summaryStaminaLabel and summaryStaminaLabel.SetText then
+                    summaryStaminaLabel:SetText(nextStamina)
+                end
+                if summaryMoodLabel and summaryMoodLabel.SetText then
+                    summaryMoodLabel:SetText(nextMood)
                 end
                 if basicRow and basicRow.ApplySelected then basicRow.ApplySelected(ui.assignTarget) end
                 if prepRow and prepRow.ApplySelected then prepRow.ApplySelected(ui.assignTarget) end
@@ -932,61 +1064,52 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                     refreshSummary()
                 end
             )
-            local kids = {
-                section(
-                    string.format("训练对象 · %d 人", #occupants),
-                    nil,
-                    OccupantMiniRow(ctx, occupants)
-                ),
-                section(
-                    isClassroom and "课程" or "训练目标",
-                    nil,
-                    UI.Panel { gap = 8, children = { targetHint, basicRow } }
-                ),
-            }
-            if hasPrep then
+            local kids = {}
+            if isClassroom then
+                table.insert(kids, ChoiceCard("课程", basicRow))
+            else
+                table.insert(kids, ChoiceCard("训练目标", basicRow))
                 local currentPrep = ResolvePrepRelease(sim, preparing)
-                local prepHint = currentPrep and string.format("%s · %s", currentPrep.group.name, currentPrep.release.title or "筹备中") or "当前组合正在筹备专辑"
                 local shownPrepTarget = (Catalogs.PRACTICE_TARGETS[ui.assignTarget] and Catalogs.PRACTICE_TARGETS[ui.assignTarget].kind == "prep") and ui.assignTarget or "prep_vocal"
+                local prepHint = hasPrep
+                    and (currentPrep and string.format("%s · %s", currentPrep.group.name, currentPrep.release.title or "筹备中") or "当前组合正在筹备专辑")
+                    or "暂无筹备中的专辑"
                 prepRow = OptionChipRow(
                     UI, COLORS,
                     Catalogs.PracticeTargetList(Catalogs.PRACTICE_PREP_ORDER),
                     ui.assignTarget,
                     function(id)
+                        if not hasPrep then return end
                         ui.assignTarget = id
-                        ui.assignReleaseId = preparing[1] and preparing[1].release.id or nil
+                        ui.assignReleaseId = (ResolvePrepRelease(sim, preparing) or preparing[1]).release.id
                         refreshSummary()
-                    end
+                    end,
+                    { disabled = not hasPrep }
                 )
-                prepProgress = BuildPrepProgressRow(UI, COLORS, currentPrep, shownPrepTarget)
-                table.insert(kids, section(
-                    "专辑筹备",
-                    prepHint,
-                    UI.Panel { gap = 10, children = { prepProgress, prepRow } }
-                ))
-                if #preparing > 1 then
-                    local releaseChoices = {}
-                    for _, item in ipairs(preparing) do
-                        table.insert(releaseChoices, {
-                            id = item.release.id,
-                            label = item.release.title or item.group.name,
-                        })
+                local prepFooter
+                if hasPrep then
+                    prepProgress = BuildPrepProgressRow(UI, COLORS, currentPrep, shownPrepTarget)
+                    prepFooter = prepProgress
+                    if #preparing > 1 then
+                        local releaseChoices = {}
+                        for _, item in ipairs(preparing) do
+                            table.insert(releaseChoices, {
+                                id = item.release.id,
+                                label = item.release.title or item.group.name,
+                            })
+                        end
+                        releaseRow = OptionChipRow(UI, COLORS, releaseChoices, ui.assignReleaseId, function(id)
+                            ui.assignReleaseId = id
+                            refreshSummary()
+                        end)
+                        prepFooter = UI.Panel { gap = 8, width = "100%", children = { prepProgress, releaseRow } }
                     end
-                    if not ui.assignReleaseId then
-                        ui.assignReleaseId = preparing[1].release.id
-                    end
-                    releaseRow = OptionChipRow(UI, COLORS, releaseChoices, ui.assignReleaseId, function(id)
-                        ui.assignReleaseId = id
-                        refreshSummary()
-                    end)
-                    table.insert(kids, section(
-                        "筹备对象",
-                        nil,
-                        releaseRow
-                    ))
-                elseif preparing[1] then
-                    ui.assignReleaseId = preparing[1].release.id
                 end
+                table.insert(kids, ChoiceCard("专辑筹备", prepRow, {
+                    hint = prepHint,
+                    footer = prepFooter,
+                    titleColor = hasPrep and COLORS.text or COLORS.muted,
+                }))
             end
             intensityRow = OptionChipRow(UI, COLORS, {
                 { id = "easy", label = "轻松" },
@@ -996,59 +1119,59 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                 ui.assignIntensity = id
                 refreshSummary()
             end)
-            hoursRow = OptionChipRow(UI, COLORS, {
-                { id = 1, label = "1 小时" },
-                { id = 2, label = "2 小时" },
-                { id = 4, label = "4 小时" },
-            }, ui.assignHours, function(id)
+            -- 可训练时长随房间等级提升：只展示当前等级已解锁的时长
+            local RoomService = require("IdolCompany.Domain.RoomService")
+            local allowedHours = RoomService.GetAllowedHours(sim.state, roomId)
+            local hoursValid = false
+            for _, h in ipairs(allowedHours) do
+                if h == ui.assignHours then hoursValid = true break end
+            end
+            if not hoursValid then ui.assignHours = 2 end
+            local hourChoices = {}
+            for _, h in ipairs(allowedHours) do
+                table.insert(hourChoices, { id = h, label = tostring(h) .. " 小时" })
+            end
+            hoursRow = OptionChipRow(UI, COLORS, hourChoices, ui.assignHours, function(id)
                 ui.assignHours = id
                 refreshSummary()
             end)
-            table.insert(kids, section("强度", nil, UI.Panel { gap = 8, children = { intensityHint, intensityRow } }))
-            table.insert(kids, section("时长", nil, hoursRow))
-            table.insert(kids, UI.Panel {
-                padding = { 12, 14 },
+            table.insert(kids, ChoiceCard("强度", intensityRow))
+            table.insert(kids, ChoiceCard("时长", hoursRow))
+            -- 训练预估卡：标题 + 收益 + 消耗（体力/心情分开居中）
+            table.insert(kids, ChoiceCard("训练预估", UI.Panel {
+                width = "100%",
                 gap = 6,
-                borderRadius = 16,
-                backgroundColor = { 246, 248, 250, 255 },
-                borderWidth = 1,
-                borderColor = COLORS.line,
+                alignItems = "center",
                 children = {
-                    UI.Label {
-                        text = "训练预估",
-                        fontSize = 11,
-                        fontColor = COLORS.muted,
-                    },
                     summaryLabel,
                     summaryGain,
-                    summaryCost,
+                    UI.Panel {
+                        flexDirection = "row",
+                        alignItems = "center",
+                        justifyContent = "center",
+                        gap = 14,
+                        children = {
+                            summaryStaminaLabel,
+                            summaryMoodLabel,
+                        },
+                    },
                 },
-            })
-            table.insert(kids, UI.Panel { height = 96, flexShrink = 0 })
-            return UI.Panel {
+            }))
+            return EnableGoalDragScroll(UI.ScrollView {
                 flexGrow = 1,
-                flexBasis = 0,
-                minHeight = 0,
-                height = "100%",
-                children = {
-                    EnableGoalDragScroll(UI.ScrollView {
-                        flexGrow = 1,
-                        flexBasis = 0,
-                        minHeight = 0,
-                        height = "100%",
-                        scrollY = true,
-                        scrollX = false,
-                        showScrollbar = true,
-                        bounces = true,
-                        gap = 16,
-                        padding = { 2, 0, 24, 0 },
-                        children = kids,
-                    }),
-                },
-            }
+                minHeight = 616,
+                scrollY = true,
+                scrollX = false,
+                showScrollbar = true,
+                bounces = true,
+                gap = 12,
+                padding = { 2, 0, 8, 0 },
+                children = kids,
+            })
         end,
         footer = function(close)
             return UI_Footer(ctx, {
+                { text = "取消", variant = "secondary", onClick = close },
                 {
                     text = "开始训练",
                     variant = "primary",
@@ -1078,8 +1201,287 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                         if purpose.kind == "prep" then
                             payload.releaseId = ui.assignReleaseId
                         end
-                        local ok = run("StartPractice", payload)
-                        if ok ~= false then
+                        local function doStart()
+                            local ok = run("StartPractice", payload)
+                            if ok ~= false then
+                                close()
+                                if ctx.Rebuild then ctx.Rebuild() end
+                            end
+                        end
+                        -- 状态警告弹窗：体力/心情低仅提示，不强制拒绝，确认后照常开始
+                        local occupantIds = sim.GetRoomOccupantIds and sim:GetRoomOccupantIds(roomId) or {}
+                        local warnings = ConditionService.CollectWarnings(sim.state, occupantIds)
+                        if #warnings > 0 then
+                            local lines = {}
+                            for _, w in ipairs(warnings) do
+                                table.insert(lines, w.name .. "（" .. table.concat(w.reasons, " / ") .. "）")
+                            end
+                            local IdolWidgets = require("IdolCompany.UI.IdolWidgets")
+                            IdolWidgets.Confirm(ctx,
+                                "成员状态不佳",
+                                "以下成员状态不佳，本次训练收益将下降：\n" .. table.concat(lines, "、")
+                                    .. "\n\n是否仍继续？",
+                                "仍继续", doStart)
+                            return
+                        end
+                        doStart()
+                    end,
+                },
+            })
+        end,
+    })
+end
+
+--- 房间升级行：房间名 + 等级胶囊 + 金色升级按钮，居中并放大展示。
+--- 放在房间底部白卡动作格上方。
+function M2Pages.BuildRoomUpgradeRow(ctx, roomId)
+    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
+    local info = sim.GetRoomInfo and sim:GetRoomInfo(roomId)
+    if not info then return nil end
+    -- 等级胶囊：实心主色（无描边）；满级置灰
+    local chip = UI.Panel {
+        flexDirection = "row", alignItems = "center",
+        height = 32, padding = { 0, 14 },
+        borderRadius = 999, flexShrink = 0,
+        backgroundColor = info.isMax and COLORS.disabled or COLORS.primary,
+        boxShadow = { { x = 0, y = 3, blur = 8, color = { 255, 90, 122, 60 } } },
+        children = {
+            UI.Label {
+                text = "Lv." .. tostring(info.level),
+                fontSize = 13, fontWeight = "bold",
+                fontColor = info.isMax and COLORS.caption or COLORS.white,
+                maxLines = 1,
+            },
+        },
+    }
+    local action
+    if info.isMax then
+        action = UI.Panel {
+            flexDirection = "row", alignItems = "center",
+            height = 42, padding = { 0, 20 },
+            borderRadius = 999,
+            backgroundColor = COLORS.disabled,
+            children = {
+                UI.Label {
+                    text = "已满级",
+                    fontSize = 13, fontWeight = "bold",
+                    fontColor = COLORS.caption, maxLines = 1,
+                },
+            },
+        }
+    else
+        -- 金色实心胶囊：升级是「消费」动作，用金色与主色粉区分开
+        action = UI.Button {
+            text = "升级",
+            variant = "secondary",
+            height = 42,
+            width = 108,
+            fontSize = 15,
+            fontWeight = "bold",
+            borderRadius = 999,
+            borderWidth = 0,
+            backgroundColor = COLORS.lemon,
+            hoverBackgroundColor = { 250, 190, 72, 255 },
+            pressedBackgroundColor = { 235, 172, 55, 255 },
+            textColor = COLORS.lemonText,
+            boxShadow = { { x = 0, y = 3, blur = 8, color = { 117, 81, 29, 55 } } },
+            onClick = function()
+                M2Pages.OpenRoomUpgradeModal(ctx, roomId)
+            end,
+        }
+    end
+    -- 装修入口：描边次按钮，放在升级按钮左侧
+    local decorBtn = UI.Button {
+        text = "装修",
+        variant = "secondary",
+        height = 42,
+        width = 88,
+        fontSize = 14,
+        fontWeight = "bold",
+        borderRadius = 999,
+        borderWidth = 1,
+        borderColor = COLORS.line,
+        backgroundColor = COLORS.surface,
+        textColor = COLORS.text,
+        onClick = function()
+            if ctx.EnterDecorMode then ctx.EnterDecorMode() end
+        end,
+    }
+    -- 两端布局：左侧房间名 + 等级胶囊，右侧装修 + 升级按钮
+    return UI.Panel {
+        flexDirection = "row", alignItems = "center", gap = 10,
+        padding = { 4, 0 },
+        children = {
+            UI.Panel {
+                flexDirection = "row", alignItems = "center", gap = 10, flexGrow = 1,
+                children = {
+                    UI.Label {
+                        text = info.label,
+                        fontSize = 17, fontWeight = "bold",
+                        fontColor = COLORS.text, flexShrink = 0, maxLines = 1,
+                    },
+                    chip,
+                },
+            },
+            decorBtn,
+            action,
+        },
+    }
+end
+
+--- 房间升级弹窗：升级条件（公司等级 + 资金）+ 升级后效果对比
+function M2Pages.OpenRoomUpgradeModal(ctx, roomId)
+    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
+    local run = ctx.RunCommand
+    local info = sim.GetRoomUpgradeInfo and sim:GetRoomUpgradeInfo(roomId)
+    if not info then
+        ctx.SetNotice("该房间暂不支持升级")
+        return
+    end
+    ctx.OpenModal({
+        key = "room_upgrade_" .. tostring(roomId),
+        title = info.label .. "升级",
+        -- 与安排成员/设定目标弹窗一致的版式：fullscreen 尺寸、浅紫圆角卡片、居中标标题
+        modalSize = "fullscreen",
+        -- 右上角 × 作为唯一关闭手段，底部只留「升级」操作按钮
+        showCloseButton = true,
+        -- 等级变化行改在 body 内自定义居中展示（subtitle 全局字号偏小，不使用）
+        body = function()
+            if info.isMax then
+                return UI.Panel {
+                    gap = 12,
+                    children = {
+                        UI.Label {
+                            text = string.format("等级%d（已满级）", info.level),
+                            fontSize = 14, fontWeight = "bold", fontColor = COLORS.text,
+                            textAlign = "center", width = "100%",
+                        },
+                        UI.Label {
+                            text = "全部效果已解锁。",
+                            fontSize = 13, fontWeight = "bold", fontColor = COLORS.muted,
+                            textAlign = "center", width = "100%", whiteSpace = "normal",
+                        },
+                    },
+                }
+            end
+            local levelOk, moneyOk = info.levelOk, info.canAfford
+            -- 条件汇总：全达标给绿色确认，否则列出未达标项
+            local condText, condColor
+            if levelOk and moneyOk then
+                condText, condColor = "条件已满足", COLORS.mintText
+            else
+                local fails = {}
+                if not levelOk then table.insert(fails, "公司等级未达标") end
+                if not moneyOk then table.insert(fails, "资金不足") end
+                condText, condColor = table.concat(fails, " · "), COLORS.coral
+            end
+            return UI.Panel {
+                gap = 12,
+                children = {
+                    -- 等级变化行：居中放大展示
+                    UI.Label {
+                        text = string.format("等级%d → 等级%d", info.level, info.nextLevel),
+                        fontSize = 14, fontWeight = "bold", fontColor = COLORS.text,
+                        textAlign = "center", width = "100%",
+                    },
+                    -- 升级条件卡：两栏信息行（标签左、数值右）
+                    UI.Panel {
+                        width = "100%", gap = 8, padding = { 14, 14 },
+                        borderRadius = 18,
+                        backgroundColor = GOAL_SECTION_BG,
+                        children = {
+                            UI.Label {
+                                text = "升级条件",
+                                fontSize = 13, fontWeight = "bold", fontColor = COLORS.text,
+                                textAlign = "center", width = "100%",
+                            },
+                            UI.Panel {
+                                flexDirection = "row", alignItems = "center", justifyContent = "space-between",
+                                width = "100%", gap = 8,
+                                children = {
+                                    UI.Label { text = "公司等级", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, flexShrink = 0, maxLines = 1 },
+                                    UI.Label {
+                                        text = string.format("当前 Lv.%d ／ 需 Lv.%d", info.companyLevel, info.needCompanyLevel),
+                                        fontSize = 13, fontWeight = "bold",
+                                        fontColor = levelOk and COLORS.mintText or COLORS.coral,
+                                        flexShrink = 0, maxLines = 1,
+                                    },
+                                },
+                            },
+                            UI.Panel {
+                                flexDirection = "row", alignItems = "center", justifyContent = "space-between",
+                                width = "100%", gap = 8,
+                                children = {
+                                    UI.Label { text = "升级费用", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, flexShrink = 0, maxLines = 1 },
+                                    UI.Label {
+                                        text = string.format("%s ／ 持有 %s", FormatNumber(info.fee), FormatNumber(info.cash)),
+                                        fontSize = 13, fontWeight = "bold",
+                                        fontColor = moneyOk and COLORS.mintText or COLORS.coral,
+                                        flexShrink = 0, maxLines = 1,
+                                    },
+                                },
+                            },
+                            UI.Label {
+                                text = condText,
+                                fontSize = 11, fontWeight = "bold",
+                                fontColor = condColor,
+                                textAlign = "center", width = "100%",
+                            },
+                        },
+                    },
+                    -- 升级效果对比卡：每行 名称 + 分隔线 + 当前值 → 新值
+                    UI.Panel {
+                        width = "100%", gap = 8, padding = { 14, 14 },
+                        borderRadius = 18,
+                        backgroundColor = GOAL_SECTION_BG,
+                        children = (function()
+                            local rows = {
+                                UI.Label {
+                                    text = "升级后效果",
+                                    fontSize = 13, fontWeight = "bold", fontColor = COLORS.text,
+                                    textAlign = "center", width = "100%",
+                                },
+                            }
+                            for _, row in ipairs(info.effects or {}) do
+                                table.insert(rows, UI.Panel {
+                                    flexDirection = "row", alignItems = "center", gap = 8,
+                                    width = "100%",
+                                    children = {
+                                        UI.Label { text = row.label, fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, flexShrink = 0, maxLines = 1 },
+                                        UI.Panel { flexGrow = 1, flexBasis = 0, height = 1, backgroundColor = COLORS.line },
+                                        UI.Label { text = row.current, fontSize = 12, fontColor = COLORS.muted, flexShrink = 0, maxLines = 1 },
+                                        UI.Label { text = "→", fontSize = 12, fontColor = COLORS.muted, flexShrink = 0 },
+                                        UI.Label { text = row.next, fontSize = 12, fontWeight = "bold", fontColor = COLORS.primary, flexShrink = 0, maxLines = 1 },
+                                    },
+                                })
+                            end
+                            return rows
+                        end)(),
+                    },
+                },
+            }
+        end,
+        footer = function(close)
+            -- 满级无操作，仅靠右上角 × 关闭
+            if info.isMax then
+                return nil
+            end
+            return UI_Footer(ctx, {
+                {
+                    text = "升级",
+                    variant = "primary",
+                    disabled = not (info.levelOk and info.canAfford),
+                    onClick = function()
+                        if not info.levelOk then
+                            ctx.SetNotice("公司等级不足：需 Lv." .. tostring(info.needCompanyLevel))
+                            return
+                        end
+                        if not info.canAfford then
+                            ctx.SetNotice("资金不足：升级需 " .. FormatNumber(info.fee))
+                            return
+                        end
+                        local ok = run("UpgradeRoom", { roomId = roomId })
+                        if ok then
                             close()
                             if ctx.Rebuild then ctx.Rebuild() end
                         end
@@ -1125,15 +1527,23 @@ function M2Pages.BuildRoomActionGrid(ctx, roomId)
         })
     end
 
-    local row1, row2 = {}, {}
+    local rows = {}
     for index, btn in ipairs(styled) do
-        if index <= 2 then table.insert(row1, btn) else table.insert(row2, btn) end
+        local rowIndex = math.ceil(index / 2)
+        rows[rowIndex] = rows[rowIndex] or {}
+        table.insert(rows[rowIndex], btn)
     end
     local gridChildren = {}
-    if #row1 > 0 then table.insert(gridChildren, UI.Panel { flexDirection = "row", gap = 10, children = row1 }) end
-    if #row2 > 0 then table.insert(gridChildren, UI.Panel { flexDirection = "row", gap = 10, children = row2 }) end
+    for _, row in ipairs(rows) do
+        table.insert(gridChildren, UI.Panel { flexDirection = "row", gap = 10, children = row })
+    end
 
     local kids = {}
+    -- 房间升级行：等级胶囊 + 升级按钮（点击打开升级弹窗）
+    local upgradeRow = M2Pages.BuildRoomUpgradeRow(ctx, roomId)
+    if upgradeRow then
+        table.insert(kids, upgradeRow)
+    end
     if roomId == "practice" or roomId == "classroom" then
         local progress = M2Pages.BuildRoomProgress(ctx, roomId)
         if progress then
@@ -1141,6 +1551,11 @@ function M2Pages.BuildRoomActionGrid(ctx, roomId)
         end
     elseif roomId == "studio" then
         local progress = M2Pages.BuildStudioProgress(ctx, ui.studioSubTab or "record")
+        if progress then
+            table.insert(kids, progress)
+        end
+    elseif roomId == "lounge" then
+        local progress = M2Pages.BuildLoungeProgress(ctx)
         if progress then
             table.insert(kids, progress)
         end
@@ -1160,8 +1575,8 @@ function M2Pages.BuildRoomsHint(ctx)
     }
 end
 
-local function StudioGroupFromRoom(sim)
-    local occupants = sim.GetRoomOccupants and sim:GetRoomOccupants("studio") or {}
+local function StudioGroupFromRoom(sim, zone)
+    local occupants = sim.GetRoomOccupants and sim:GetRoomOccupants("studio", zone) or {}
     local groupCounts = {}
     for _, idol in ipairs(occupants) do
         if idol.groupId then
@@ -1180,7 +1595,7 @@ end
 function M2Pages.OpenStudioRecording(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local run = ctx.RunCommand
-    ui.studioRecordGroupId = ui.studioRecordGroupId or (StudioGroupFromRoom(sim) and StudioGroupFromRoom(sim).id)
+    ui.studioRecordGroupId = ui.studioRecordGroupId or (StudioGroupFromRoom(sim, "record") and StudioGroupFromRoom(sim, "record").id)
     ui.studioRecordSongId = nil
     ctx.OpenModal({
         key = "studio_record",
@@ -1267,7 +1682,7 @@ function M2Pages.OpenStudioRecording(ctx)
                             ctx.SetNotice("请选择未录音曲目")
                             return
                         end
-                        local occupants = sim.GetRoomOccupantIds and sim:GetRoomOccupantIds("studio") or {}
+                        local occupants = sim.GetRoomOccupantIds and sim:GetRoomOccupantIds("studio", "record") or {}
                         local group = sim.state.groups[ui.studioRecordGroupId]
                         local inRoom = false
                         if group then
@@ -1278,14 +1693,32 @@ function M2Pages.OpenStudioRecording(ctx)
                             end
                         end
                         if not inRoom then
-                            ctx.SetNotice("先把这个团的成员安排进制作室")
+                            ctx.SetNotice("先把这个团的成员安排进录音棚")
                             return
                         end
-                        local ok = run("StartRecording", { songId = ui.studioRecordSongId })
-                        if ok then
-                            close()
-                            if ctx.Rebuild then ctx.Rebuild() end
+                        local function doRecord()
+                            local ok = run("StartRecording", { songId = ui.studioRecordSongId })
+                            if ok then
+                                close()
+                                if ctx.Rebuild then ctx.Rebuild() end
+                            end
                         end
+                        -- 状态警告弹窗：体力/心情低仅提示，不强制拒绝，确认后照常录音
+                        local warnings = ConditionService.CollectWarnings(sim.state, occupants)
+                        if #warnings > 0 then
+                            local lines = {}
+                            for _, w in ipairs(warnings) do
+                                table.insert(lines, w.name .. "（" .. table.concat(w.reasons, " / ") .. "）")
+                            end
+                            local IdolWidgets = require("IdolCompany.UI.IdolWidgets")
+                            IdolWidgets.Confirm(ctx,
+                                "成员状态不佳",
+                                "制作室成员状态不佳，录音品质将下降：\n" .. table.concat(lines, "、")
+                                    .. "\n\n是否仍继续？",
+                                "仍继续", doRecord)
+                            return
+                        end
+                        doRecord()
                     end,
                 },
             })
@@ -1306,7 +1739,9 @@ function M2Pages.BuildStudioProgress(ctx, subTab)
             if s.mvState == "shooting" and s.mvEndsAt then
                 song = s
                 endsAt = s.mvEndsAt
-                totalHours = (Catalogs.MV and Catalogs.MV.hours) or 6
+                -- 实际拍摄时长（升级后缩短）；旧档无 mvStartedAt 时回退默认档
+                totalHours = s.mvStartedAt and math.max(1, (s.mvEndsAt - s.mvStartedAt) / Time.HOUR)
+                    or (Catalogs.MV and Catalogs.MV.hours) or 6
                 break
             end
         end
@@ -1316,7 +1751,9 @@ function M2Pages.BuildStudioProgress(ctx, subTab)
             if s.state == "recording" and s.recordEndsAt then
                 song = s
                 endsAt = s.recordEndsAt
-                totalHours = Catalogs.RECORDING.hours
+                -- 实际录音时长（升级后缩短）；旧档无 recordStartedAt 时回退默认档
+                totalHours = s.recordStartedAt and math.max(1, (s.recordEndsAt - s.recordStartedAt) / Time.HOUR)
+                    or Catalogs.RECORDING.hours
                 break
             end
         end
@@ -1326,9 +1763,12 @@ function M2Pages.BuildStudioProgress(ctx, subTab)
     local remain = math.max(0, endsAt - now)
     local progress = MathUtil.Clamp(total > 0 and (1 - remain / total) or 1, 0, 1)
     local remainText = Time.FormatDuration(remain)
+    -- 样式参考「专辑封套制作」进度条：淡紫卡片 + 紫色胶囊进度条
     return UI.Panel {
-        gap = 6,
-        padding = { 2, 0, 2, 0 },
+        gap = 8,
+        padding = 12,
+        borderRadius = 16,
+        backgroundColor = { 232, 226, 255, 255 },
         children = {
             UI.Panel {
                 flexDirection = "row",
@@ -1344,39 +1784,32 @@ function M2Pages.BuildStudioProgress(ctx, subTab)
                                 text = verb .. " · " .. (song.title or "未命名"),
                                 fontSize = 13,
                                 fontWeight = "bold",
-                                fontColor = COLORS.text,
+                                fontColor = COLORS.lavenderText,
                                 maxLines = 1,
                             },
                             UI.Label {
                                 id = "studio_task_remain",
                                 text = "剩余 " .. remainText,
                                 fontSize = 10,
-                                fontColor = COLORS.caption,
+                                fontColor = COLORS.lavenderText,
                                 maxLines = 1,
                             },
                         },
                     },
                 },
             },
-            UI.Panel {
-                height = 18,
-                padding = 2,
-                borderRadius = 10,
-                backgroundColor = { 255, 232, 236, 255 },
+            -- 胶囊进度条（参考专辑封套制作样式）：白色轨道底，紫色填充
+            UI.ProgressBar {
+                id = "studio_task_bar",
+                value = progress,
+                max = 1,
+                height = 10,
+                variant = "primary",
+                showLabel = false,
+                fillColor = COLORS.lavender,
+                backgroundColor = COLORS.surface,
                 borderWidth = 0,
-                children = {
-                    UI.ProgressBar {
-                        id = "studio_task_bar",
-                        value = progress,
-                        max = 1,
-                        height = 14,
-                        variant = "primary",
-                        showLabel = false,
-                        fillColor = COLORS.primary,
-                        borderWidth = 0,
-                        borderRadius = 7,
-                    },
-                },
+                borderRadius = 5,
             },
         },
     }
@@ -1386,7 +1819,7 @@ end
 function M2Pages.OpenStudioMvShooting(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local run = ctx.RunCommand
-    ui.studioMvGroupId = ui.studioMvGroupId or (StudioGroupFromRoom(sim) and StudioGroupFromRoom(sim).id)
+    ui.studioMvGroupId = ui.studioMvGroupId or (StudioGroupFromRoom(sim, "mv") and StudioGroupFromRoom(sim, "mv").id)
     ui.studioMvSongId = nil
     ctx.OpenModal({
         key = "studio_mv",
@@ -1427,11 +1860,11 @@ function M2Pages.OpenStudioMvShooting(ctx)
             if ui.studioMvGroupId and sim.GetMvCandidateSongs then
                 songs = sim:GetMvCandidateSongs(ui.studioMvGroupId)
             end
-            table.insert(kids, UI.Label { text = "可拍摄曲目（已录音未拍 MV）", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
+            table.insert(kids, UI.Label { text = "可拍摄曲目（未拍 MV）", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
             if not ui.studioMvGroupId then
                 table.insert(kids, UI.Label { text = "先选组合", fontSize = 12, fontColor = COLORS.caption })
             elseif #songs == 0 then
-                table.insert(kids, UI.Label { text = "这个团没有可拍摄 MV 的曲目，先去录音棚录音", fontSize = 12, fontColor = COLORS.caption })
+                table.insert(kids, UI.Label { text = "这个团没有可拍摄 MV 的曲目", fontSize = 12, fontColor = COLORS.caption })
             end
             for _, song in ipairs(songs) do
                 local sid = song.id
@@ -1486,7 +1919,7 @@ function M2Pages.OpenStudioMvShooting(ctx)
                             ctx.SetNotice("请选择可拍摄的曲目")
                             return
                         end
-                        local occupants = sim.GetRoomOccupantIds and sim:GetRoomOccupantIds("studio") or {}
+                        local occupants = sim.GetRoomOccupantIds and sim:GetRoomOccupantIds("studio", "mv") or {}
                         local group = sim.state.groups[ui.studioMvGroupId]
                         local inRoom = false
                         if group then
@@ -1497,7 +1930,7 @@ function M2Pages.OpenStudioMvShooting(ctx)
                             end
                         end
                         if not inRoom then
-                            ctx.SetNotice("先把这个团的成员安排进制作室")
+                            ctx.SetNotice("先把这个团的成员安排进摄影棚")
                             return
                         end
                         local ok = run("StartMusicVideo", { songId = ui.studioMvSongId })

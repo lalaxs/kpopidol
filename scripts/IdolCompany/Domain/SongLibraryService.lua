@@ -7,14 +7,15 @@ local Schema = require("IdolCompany.Data.Schema")
 local MathUtil = require("IdolCompany.Core.MathUtil")
 local Time = require("IdolCompany.Core.Time")
 local Shared = require("IdolCompany.Domain.Shared")
+local ConditionService = require("IdolCompany.Domain.ConditionService")
 
 local SongLibraryService = {}
 
+-- 已录音 = 存在 recordedAt；library_idle 是已录音空闲状态的唯一载体，兼容旧档缺失 recordedAt
 local function SongRecorded(song)
     if not song then return false end
     if song.recordedAt then return true end
-    local state = song.state
-    return state == "library_idle" or state == "locked_in_album" or state == "locked_in_release"
+    return song.state == "library_idle"
 end
 
 local function CanRecordSong(song)
@@ -25,7 +26,26 @@ local function CanRecordSong(song)
     return true
 end
 
--- 录音棚同时只能录 1 首：找出当前正在录制的歌
+-- 制作室成员归属：旧档无 studioZone 时默认录音棚 record
+local function StudioZoneOf(idol)
+    if type(idol) ~= "table" then return "record" end
+    if idol.studioZone == "mv" then return "mv" end
+    return "record"
+end
+
+-- 制作室指定棚成员：录音结算用录音棚（zone="record"），MV 用摄影棚（zone="mv"）
+local function GetStudioMembers(state, zone)
+    zone = zone or "record"
+    local list = {}
+    for _, idol in pairs((state and state.idols) or {}) do
+        if idol.roomId == "studio" and idol.status ~= "retired" and StudioZoneOf(idol) == zone then
+            table.insert(list, idol)
+        end
+    end
+    return list
+end
+
+-- 录音棚正在录制的歌（第一首，用于提示）
 local function GetRecordingSong(sim)
     for _, song in pairs((sim.state and sim.state.songs) or {}) do
         if song.state == "recording" then
@@ -33,6 +53,24 @@ local function GetRecordingSong(sim)
         end
     end
     return nil
+end
+
+-- 录音棚正在录制的歌数量（受制作室等级 recordTracks 限制）
+local function CountRecordingSongs(state)
+    local count = 0
+    for _, song in pairs((state and state.songs) or {}) do
+        if song.state == "recording" then count = count + 1 end
+    end
+    return count
+end
+
+-- 摄影棚正在拍摄的 MV 数量（受制作室等级 mvSlots 限制）
+local function CountShootingMvs(state)
+    local count = 0
+    for _, song in pairs((state and state.songs) or {}) do
+        if song.mvState == "shooting" then count = count + 1 end
+    end
+    return count
 end
 
 local function IsAlbumTitleSong(state, song)
@@ -69,9 +107,15 @@ function SongLibraryService.StartRecording(sim, payload)
     local song = sim.state.songs[payload.songId]
     local ok, message = CanRecordSong(song)
     if not ok then return Shared.Fail(message) end
-    local busySong = GetRecordingSong(sim)
-    if busySong then
-        return Shared.Fail("录音棚正在录《" .. (busySong.title or "未命名") .. "》，一次只能录一首")
+    -- 同时录音数受制作室等级限制
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    local tracks = RoomService.RecordTracks(sim.state)
+    if CountRecordingSongs(sim.state) >= tracks then
+        local busySong = GetRecordingSong(sim)
+        if busySong then
+            return Shared.Fail("录音棚正在录《" .. (busySong.title or "未命名") .. "》，同时最多录 " .. tostring(tracks) .. " 首")
+        end
+        return Shared.Fail("同时最多录 " .. tostring(tracks) .. " 首")
     end
     local fee = Catalogs.RECORDING.fee
     if sim.state.resources.cash < fee then return Shared.Fail("资金不足，录音费 " .. fee) end
@@ -79,13 +123,22 @@ function SongLibraryService.StartRecording(sim, payload)
     local previousState = song.state
     song.state = "recording"
     song.recordResumeState = previousState
-    song.recordEndsAt = sim.state.now + Catalogs.RECORDING.hours * Time.HOUR
+    song.recordStartedAt = sim.state.now
+    song.recordEndsAt = sim.state.now + RoomService.RecordHours(sim.state) * Time.HOUR
+    -- 标记录音棚成员为忙碌占用（录音期间不可跨棚/移出制作室）
+    local members = GetStudioMembers(sim.state, "record")
+    for _, idol in ipairs(members) do
+        idol.studioBusySongId = song.id
+        idol.studioBusyUntil = song.recordEndsAt
+        idol.studioBusyLabel = "录音"
+    end
     Shared.PushNotice(sim.state, "开始录音：" .. song.title)
     sim:_SyncLegacyViews()
     return Shared.Ok("录音已开始", song)
 end
 
--- 摄影棚候选曲：该团专辑内已录音但未拍 MV 的曲目（主打置顶）
+-- 摄影棚候选曲：该团专辑内未拍 MV 的曲目（主打置顶）。
+-- 不要求先录音：录音与 MV 是并行筹备，公开门槛（曲目已录音 + 主打已拍 MV）另行把关。
 function SongLibraryService.GetMvCandidateSongs(sim, groupId)
     local list = {}
     for _, album in pairs((sim.state and sim.state.albums) or {}) do
@@ -97,7 +150,7 @@ function SongLibraryService.GetMvCandidateSongs(sim, groupId)
             end
             for _, songId in ipairs(ids) do
                 local song = sim.state.songs[songId]
-                if song and SongRecorded(song) and song.mvState ~= "shooting"
+                if song and song.mvState ~= "shooting"
                     and not (song.hasMv == true or song.mvState == "ready") then
                     table.insert(list, song)
                 end
@@ -116,12 +169,33 @@ end
 
 function SongLibraryService.AdvanceRecording(sim)
     local state = sim.state
+    -- 录音品质加成（制作室等级）
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    local qualityMul = RoomService.RecordQuality(state)
     for _, song in pairs(state.songs) do
         if song.state == "recording" and song.recordEndsAt and state.now >= song.recordEndsAt then
-            song.dims.arrange = MathUtil.Clamp((song.dims.arrange or 50) + 6, 1, 99)
-            song.dims.melody = MathUtil.Clamp((song.dims.melody or 50) + 2, 1, 99)
-            song.dims.lyric = MathUtil.Clamp((song.dims.lyric or 50) + 2, 1, 99)
-            song.dims.hook = MathUtil.Clamp((song.dims.hook or 50) + 3, 1, 99)
+            -- 录音时长（旧档无 recordStartedAt 时回退到默认档）
+            local startedAt = song.recordStartedAt or (song.recordEndsAt - Catalogs.RECORDING.hours * Time.HOUR)
+            local hours = math.max(1, (song.recordEndsAt - startedAt) / Time.HOUR)
+            -- 制作室成员：录音期间消耗体力/心情；心情越高录音品质越高
+            local members = GetStudioMembers(state)
+            local moodSum, moodCount = 0, 0
+            for _, idol in ipairs(members) do
+                idol.condition = idol.condition or {}
+                idol.condition.stamina = MathUtil.Clamp((idol.condition.stamina or 100) - 2 * hours, 0, 100)
+                idol.condition.mood = MathUtil.Clamp((idol.condition.mood or 80) - 1 * hours, 0, 100)
+                local moodVal = tonumber(idol.condition.mood)
+                moodSum = moodSum + (moodVal or 80)
+                moodCount = moodCount + 1
+            end
+            local moodMul = 1
+            if moodCount > 0 then
+                moodMul = ConditionService.MoodEfficiency(moodSum / moodCount)
+            end
+            song.dims.arrange = MathUtil.Clamp((song.dims.arrange or 50) + 6 * moodMul * qualityMul, 1, 99)
+            song.dims.melody = MathUtil.Clamp((song.dims.melody or 50) + 2 * moodMul * qualityMul, 1, 99)
+            song.dims.lyric = MathUtil.Clamp((song.dims.lyric or 50) + 2 * moodMul * qualityMul, 1, 99)
+            song.dims.hook = MathUtil.Clamp((song.dims.hook or 50) + 3 * moodMul * qualityMul, 1, 99)
             song.quality = (song.dims.melody + song.dims.lyric + song.dims.arrange + song.dims.hook) / 4
             song.grade = Schema.GradeFromQuality(song.quality)
             song.internalClass = Schema.ClassifySong(song.dims)
@@ -136,6 +210,14 @@ function SongLibraryService.AdvanceRecording(sim)
             song.recordedAt = state.now
             song.recordEndsAt = nil
             song.recordResumeState = nil
+            -- 释放绑定该曲目的棚内成员（录音结束）
+            for _, idol in pairs(state.idols or {}) do
+                if idol.studioBusySongId == song.id then
+                    idol.studioBusySongId = nil
+                    idol.studioBusyUntil = nil
+                    idol.studioBusyLabel = nil
+                end
+            end
             Shared.PushNotice(state, "录音完成：" .. song.title)
         end
     end
@@ -149,10 +231,7 @@ local function CanShootMv(song)
     if song.mvState == "shooting" then
         return false, "这首歌正在拍摄 MV"
     end
-    local state = song.state
-    if state ~= "library_idle" and state ~= "locked_in_album" and state ~= "locked_in_release" then
-        return false, "只有已录音的曲目才能拍 MV"
-    end
+    -- 录音与 MV 并行筹备：不要求先录音，公开门槛（曲目已录音 + 主打已拍 MV）另行把关
     return true
 end
 
@@ -161,16 +240,30 @@ function SongLibraryService.StartMusicVideo(sim, payload)
     local song = sim.state.songs[payload.songId]
     local ok, message = CanShootMv(song)
     if not ok then return Shared.Fail(message) end
+    -- 同时拍摄数受制作室等级限制
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    local slots = RoomService.MvSlots(sim.state)
+    if CountShootingMvs(sim.state) >= slots then
+        return Shared.Fail("摄影棚正在拍摄其他 MV，同时最多拍 " .. tostring(slots) .. " 首")
+    end
     local fee = (Catalogs.MV and Catalogs.MV.fee) or 22000
-    local hours = (Catalogs.MV and Catalogs.MV.hours) or 6
+    local hours = RoomService.MvHours(sim.state)
     if sim.state.resources.cash < fee then
         return Shared.Fail("资金不足，拍摄 MV 需要 " .. fee)
     end
     sim.state.resources.cash = sim.state.resources.cash - fee
     song.hasMv = false
     song.mvState = "shooting"
+    song.mvStartedAt = sim.state.now
     song.mvEndsAt = sim.state.now + hours * Time.HOUR
-    Shared.PushNotice(sim.state, string.format("开始拍摄 MV：《%s》· %d 小时", song.title or "未命名", hours))
+    -- 标记摄影棚成员为忙碌占用（拍摄期间不可跨棚/移出制作室）
+    local members = GetStudioMembers(sim.state, "mv")
+    for _, idol in ipairs(members) do
+        idol.studioBusySongId = song.id
+        idol.studioBusyUntil = song.mvEndsAt
+        idol.studioBusyLabel = "拍MV"
+    end
+    Shared.PushNotice(sim.state, string.format("开始拍摄 MV：《%s》· %d 小时", song.title or "未命名", math.floor(hours + 0.5)))
     sim:_SyncLegacyViews()
     return Shared.Ok("MV 拍摄已开始", song)
 end
@@ -183,6 +276,14 @@ function SongLibraryService.AdvanceMusicVideo(sim)
             song.mvState = "ready"
             song.mvShotAt = state.now
             song.mvEndsAt = nil
+            -- 释放绑定该曲目的棚内成员（拍摄结束）
+            for _, idol in pairs(state.idols or {}) do
+                if idol.studioBusySongId == song.id then
+                    idol.studioBusySongId = nil
+                    idol.studioBusyUntil = nil
+                    idol.studioBusyLabel = nil
+                end
+            end
             Shared.PushNotice(state, "MV 拍摄完成：" .. (song.title or "未命名"))
         end
     end

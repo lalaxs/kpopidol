@@ -12,13 +12,15 @@ function Start()
             return result
         end
 
-        -- 试镜：普通档 9 卡
+        -- 试镜：普通档 9 卡（开场费收星光，签约费仍为资金）
+        sim.state.resources.starlight = 100 -- 测试用：直接给星光
         local cashBefore = sim.state.resources.cash
         exec("StartAudition", { tier = "normal" })
         local audition = sim:GetAudition()
         assert(audition and audition.active, "audition active")
         assert(#audition.cards == 9, "9 cards")
-        assert(sim.state.resources.cash == cashBefore - 18000, "fee deducted")
+        assert(sim.state.resources.starlight == 100 - 1, "star fee deducted")
+        assert(sim.state.resources.cash == cashBefore, "opening fee not charged in cash")
 
         -- 签约第 1 张
         local fee1 = audition.cards[1].signingFee

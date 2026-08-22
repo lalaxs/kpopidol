@@ -32,6 +32,10 @@ function M2Pages.BuildReport(ctx)
     local summary = report.summary or {}
     local badges = sim:GetHudBadges()
     local contention = sim:GetContentionStatus()
+    -- 公司等级 / 本周评级摘要
+    local growth = sim.GetCompanyGrowth and sim:GetCompanyGrowth() or nil
+    local rating = sim.GetCompanyRating and sim:GetCompanyRating() or nil
+    local ratingDef = rating and rating.ratingDef or nil
 
     local children = {
         UI.Panel {
@@ -51,6 +55,16 @@ function M2Pages.BuildReport(ctx)
                         FormatNumber(summary.cash or 0)),
                     fontSize = 11, fontColor = COLORS.heroSub, whiteSpace = "normal",
                 },
+                growth and UI.Label {
+                    text = string.format("公司 Lv.%d · 本周评级【%s】%s",
+                        growth.level or 1,
+                        ratingDef and ratingDef.label or "铜牌公司",
+                        (rating and rating.history and #rating.history > 0)
+                            and string.format(" · 周评分 %s", FormatNumber(rating.weeklyScore or 0)) or ""),
+                    fontSize = 11, fontWeight = "bold",
+                    fontColor = ratingDef and ratingDef.color or COLORS.heroSub,
+                    whiteSpace = "normal",
+                } or nil,
                 UI.Label {
                     text = contention.message or "",
                     fontSize = 11, fontColor = (contention.pressure or 0) >= 2 and COLORS.primary or COLORS.mint,
@@ -118,6 +132,47 @@ function M2Pages.BuildReport(ctx)
         end
     end
 
+    -- 回归档案：已结算的历次发行
+    table.insert(children, UI.Label { text = "回归档案", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text })
+    local archive = sim.GetReleaseArchive and sim:GetReleaseArchive() or {}
+    if #archive == 0 then
+        table.insert(children, UI.Label {
+            text = "还没有结束的回归。完成一轮发行并结算后，成绩会记在这里。",
+            fontSize = 11, fontColor = COLORS.caption, whiteSpace = "normal",
+        })
+    else
+        for _, rel in ipairs(archive) do
+            local s = rel.summary or {}
+            local kindLabel = s.kind == "debut" and "出道" or (s.kind == "comeback" and "回归" or "回归期")
+            local title = "《" .. rel.title .. "》"
+            if s.groupName and s.groupName ~= "" then
+                title = title .. " · " .. s.groupName
+            end
+            table.insert(children, UI.Panel {
+                padding = 12, gap = 6,
+                backgroundColor = COLORS.surface, borderColor = COLORS.line, borderWidth = 1, borderRadius = 14,
+                onClick = function()
+                    if M2Pages.OpenSummary then M2Pages.OpenSummary(ctx, rel) end
+                end,
+                children = {
+                    UI.Label {
+                        text = title,
+                        fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, whiteSpace = "normal",
+                    },
+                    UI.Label {
+                        text = string.format("%s · 评级 %s · 销量 %s · 一位 %d · %s",
+                            kindLabel,
+                            (s.grade ~= nil and s.grade ~= "") and s.grade or "—",
+                            FormatNumber(s.sales or 0),
+                            s.numberOnes or 0,
+                            Time.FormatClock(s.endedAt or s.publishedAt or 0)),
+                        fontSize = 11, fontColor = COLORS.caption, whiteSpace = "normal",
+                    },
+                },
+            })
+        end
+    end
+
     -- 开局模式和调试入口仅在本地会话可见；服务端协议仍会独立拒绝这些命令。
     local canRun = ctx.CanRunCommand or function() return true end
     if canRun("SwitchStartMode") then
@@ -150,9 +205,9 @@ function M2Pages.BuildReport(ctx)
             },
         })
 
-        if sim.state.flags.debugSeed and canRun("DebugEnsureGroup") then
+        if canRun("DebugEnsureGroup") then
             table.insert(children, UI.Label { text = " ", fontSize = 8 })
-            table.insert(children, GhostButton(UI, ui.debugOpen and "收起调试" or "调试入口（种子）", function()
+            table.insert(children, GhostButton(UI, ui.debugOpen and "收起调试" or "调试入口", function()
                 ui.debugOpen = not ui.debugOpen
                 if ctx.Rebuild then ctx.Rebuild() end
             end))
@@ -162,9 +217,14 @@ function M2Pages.BuildReport(ctx)
                     backgroundColor = { 40, 40, 40, 255 },
                     borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
                     children = {
-                        UI.Label { text = "DEBUG · 仅本地 debugSeed", fontSize = 10, fontColor = COLORS.primary },
+                        UI.Label { text = "DEBUG · 仅本地可用", fontSize = 10, fontColor = COLORS.primary },
                         UI.Button { text = "一键建团", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugEnsureGroup", {}) end },
                         UI.Button { text = "筹备 +40", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugAddPrep", { amount = 40 }) end },
+                        UI.Button { text = "完成专辑制作", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugFinishAlbum", {}) end },
+                        UI.Button { text = "完成MV拍摄", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugFinishMusicVideo", {}) end },
+                        UI.Button { text = "跳过歌曲制作", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugFinishSongProduction", {}) end },
+                        UI.Button { text = "跳过训练", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugSkipTraining", {}) end },
+                        UI.Button { text = "资金 +100万", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugAddCash", { amount = 1000000 }) end },
                         UI.Button { text = "倍速 ×60", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("SetDebugSpeed", { mul = 60 }) end },
                         UI.Button { text = "恢复 1×", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("SetDebugSpeed", { mul = 1 }) end },
                     },

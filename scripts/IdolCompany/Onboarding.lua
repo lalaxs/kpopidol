@@ -203,8 +203,9 @@ function Onboarding:Commit()
     local appearance = CharacterEditor.NormalizeAppearance(self.characterEditor:GetCurrentCopy())
     appearance.name = managerName
     local profile = {
-        version = 1,
+        version = 2,
         onboardingCompleted = true,
+        profileId = PlayerProfile.GenerateProfileId(),
         manager = { name = managerName, appearance = appearance },
         company = { name = companyName },
     }

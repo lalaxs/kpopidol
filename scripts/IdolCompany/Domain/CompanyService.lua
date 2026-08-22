@@ -5,14 +5,15 @@
 local Schema = require("IdolCompany.Data.Schema")
 local MathUtil = require("IdolCompany.Core.MathUtil")
 local Time = require("IdolCompany.Core.Time")
+local Catalogs = require("IdolCompany.Data.Catalogs")
 local Shared = require("IdolCompany.Domain.Shared")
 
 local CompanyService = {}
 
 function CompanyService.BootstrapNewGame(sim, payload)
     payload = payload or {}
-    local debugSeed = payload.debugSeed
-    if debugSeed == nil then debugSeed = true end
+    -- 新档默认正式开局（情绪按等级解锁）；调试种子需显式传入 debugSeed = true
+    local debugSeed = payload.debugSeed == true
     local name = sim.state and sim.state.name or "LUMEN 方块娱乐"
     if sim.playerProfile and sim.playerProfile.company and sim.playerProfile.company.name then
         name = sim.playerProfile.company.name
@@ -48,9 +49,6 @@ end
 
 function CompanyService.DebugEnsureGroup(sim, payload)
     payload = payload or {}
-    if not sim.state.flags.debugSeed and not payload.force then
-        return Shared.Fail("仅调试种子可用 DebugEnsureGroup")
-    end
     local existing = Shared.GetGroupList(sim.state)
     if #existing > 0 then
         return Shared.Ok("已有组合：" .. existing[1].name, existing[1])
@@ -73,11 +71,23 @@ function CompanyService.DebugEnsureGroup(sim, payload)
     })
 end
 
-function CompanyService.DebugAddPrep(sim, payload)
+function CompanyService.DebugSetCompanyLevel(sim, payload)
     payload = payload or {}
     if not sim.state.flags.debugSeed and not payload.force then
-        return Shared.Fail("仅调试种子可用 DebugAddPrep")
+        return Shared.Fail("仅调试种子可用 DebugSetCompanyLevel")
     end
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    local c = CompanyGrowthService.NormalizeState(sim)
+    local level = MathUtil.Clamp(tonumber(payload.level) or 1, 1, Catalogs.COMPANY_MAX_LEVEL)
+    c.level = level
+    c.exp = 0
+    Shared.PushNotice(sim.state, string.format("调试：公司等级设为 Lv.%d", level))
+    sim:_SyncLegacyViews()
+    return Shared.Ok("公司等级已设为 Lv." .. tostring(level), c)
+end
+
+function CompanyService.DebugAddPrep(sim, payload)
+    payload = payload or {}
     local release = payload.releaseId and sim.state.releases[payload.releaseId] or nil
     if not release then
         for _, item in pairs(sim.state.releases) do
@@ -103,21 +113,106 @@ function CompanyService.DebugAddPrep(sim, payload)
     return Shared.Ok("筹备已增加", release)
 end
 
+--- 调试：立即完成所有制作中的专辑（assembling → library）。
+function CompanyService.DebugFinishAlbum(sim, payload)
+    payload = payload or {}
+    local count = 0
+    for _, album in pairs(sim.state.albums or {}) do
+        if album.state == "assembling" then
+            album.assembleEndsAt = sim.state.now -- 立即到期
+            count = count + 1
+        end
+    end
+    if count > 0 then
+        local AlbumService = require("IdolCompany.Domain.AlbumService")
+        AlbumService.AdvanceAssembling(sim)
+    end
+    Shared.PushNotice(sim.state, count > 0
+        and ("调试：已完成 " .. count .. " 张专辑制作，入库。")
+        or "调试：没有制作中的专辑。")
+    sim:_SyncLegacyViews()
+    return Shared.Ok("专辑制作已跳过", { count = count })
+end
+
+--- 调试：立即完成所有拍摄中的 MV（shooting → ready）。
+function CompanyService.DebugFinishMusicVideo(sim, payload)
+    payload = payload or {}
+    local count = 0
+    for _, song in pairs(sim.state.songs or {}) do
+        if song.mvState == "shooting" then
+            song.mvEndsAt = sim.state.now -- 立即到期
+            count = count + 1
+        end
+    end
+    if count > 0 then
+        local SongLibraryService = require("IdolCompany.Domain.SongLibraryService")
+        SongLibraryService.AdvanceMusicVideo(sim)
+    end
+    Shared.PushNotice(sim.state, count > 0
+        and ("调试：已完成 " .. count .. " 首 MV 拍摄。")
+        or "调试：没有拍摄中的 MV。")
+    sim:_SyncLegacyViews()
+    return Shared.Ok("MV 拍摄已跳过", { count = count })
+end
+
+--- 调试：立即完成所有制作中的歌曲（producing → demo_ready）。
+function CompanyService.DebugFinishSongProduction(sim, payload)
+    payload = payload or {}
+    local count = 0
+    for _, song in pairs(sim.state.songs or {}) do
+        if song.state == "producing" then
+            song.produceEndsAt = sim.state.now -- 立即到期
+            count = count + 1
+        end
+    end
+    if count > 0 then
+        local ProductionService = require("IdolCompany.Domain.ProductionService")
+        ProductionService.AdvanceProducing(sim)
+    end
+    Shared.PushNotice(sim.state, count > 0
+        and ("调试：已完成 " .. count .. " 首歌曲制作，进入 demo 就绪。")
+        or "调试：没有制作中的歌曲。")
+    sim:_SyncLegacyViews()
+    return Shared.Ok("歌曲制作已跳过", { count = count })
+end
+
+--- 调试：一键增加大量资金。
+function CompanyService.DebugAddCash(sim, payload)
+    payload = payload or {}
+    local amount = tonumber(payload.amount) or 1000000
+    sim.state.resources.cash = sim.state.resources.cash + amount
+    Shared.PushNotice(sim.state, "调试：资金 +" .. tostring(amount) .. "（当前 " .. tostring(sim.state.resources.cash) .. "）")
+    sim:_SyncLegacyViews()
+    return Shared.Ok("资金已增加", { cash = sim.state.resources.cash })
+end
+
 function CompanyService.DayRollover(sim, dayKey)
     local state = sim.state
     local payroll = 0
-    for _, idol in pairs(state.idols) do payroll = payroll + (idol.dailySalary or 0) end
+    for _, idol in pairs(state.idols) do
+        -- 已退圈成员不再支付日薪
+        if idol.status ~= "retired" then payroll = payroll + (idol.dailySalary or 0) end
+    end
     for _, staff in pairs(state.staff) do payroll = payroll + (staff.dailySalary or 0) end
     for _, teacher in pairs(state.teachers) do payroll = payroll + (teacher.dailySalary or 0) end
     state.resources.cash = state.resources.cash - payroll
     for _, staff in pairs(state.staff) do
         staff.dailyTagUsed = 0
     end
+    -- 黑粉每日自然衰减（负面事件热度随时间消退，约 34 天减半）
+    local haterDecay = Catalogs.HATER.decayPerDay or 0.98
+    for _, idol in pairs(state.idols) do
+        if (idol.haters or 0) > 0 then
+            idol.haters = math.max(0, MathUtil.Round((idol.haters or 0) * haterDecay))
+        end
+    end
     state.dayKey = dayKey
-    -- 跨自然周时重置周舞台
+    -- 跨自然周时：先结算公司评级（用本周舞台分），再重置周舞台
     local weekKey = Time.WeekKey(state.now)
     state.rankings = state.rankings or { weeklyStage = 0, weekKey = weekKey, npc = {} }
     if state.rankings.weekKey ~= weekKey then
+        local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+        CompanyGrowthService.SettleWeekly(sim)
         state.rankings.weekKey = weekKey
         state.rankings.weeklyStage = 0
         for _, npc in ipairs(state.rankings.npc or {}) do
@@ -132,7 +227,9 @@ end
 
 function CompanyService.GetFinancialSummary(sim)
     local payroll = 0
-    for _, idol in pairs(sim.state.idols) do payroll = payroll + (idol.dailySalary or 0) end
+    for _, idol in pairs(sim.state.idols) do
+        if idol.status ~= "retired" then payroll = payroll + (idol.dailySalary or 0) end
+    end
     for _, staff in pairs(sim.state.staff) do payroll = payroll + (staff.dailySalary or 0) end
     for _, teacher in pairs(sim.state.teachers) do payroll = payroll + (teacher.dailySalary or 0) end
     local cash = sim.state.resources.cash
@@ -140,7 +237,6 @@ function CompanyService.GetFinancialSummary(sim)
     return {
         cash = cash,
         fans = sim.state.resources.fans,
-        reputation = sim.state.resources.reputation,
         inspiration = sim.state.resources.inspiration,
         dailyPayroll = payroll,
         payroll = payroll,
@@ -167,25 +263,27 @@ end
 
 
 function CompanyService.AdvanceIdleRecovery(sim, hours)
+    -- 设计规则：体力/心情唯一恢复途径是休息日程（见 PracticeService.AdvanceSchedules），
+    -- 空闲状态不自动恢复；健康只降不升，仅靠后期道具恢复。
+    -- 此处仅维护空闲状态标记与伤病到期清理。
     local state = sim.state
     for _, idol in pairs(state.idols) do
-        if idol.condition.injuryUntil and state.now >= idol.condition.injuryUntil then
-            idol.condition.injuryUntil = nil
-            idol.status = "idle"
-        end
-        local busy = false
-        for _, schedule in ipairs(state.schedules) do
-            if schedule.endsAt > state.now then
-                for _, idolId in ipairs(schedule.idolIds or {}) do
-                    if idolId == idol.id then busy = true end
+        if idol.status ~= "retired" then
+            if idol.condition.injuryUntil and state.now >= idol.condition.injuryUntil then
+                idol.condition.injuryUntil = nil
+                idol.status = "idle"
+            end
+            local busy = false
+            for _, schedule in ipairs(state.schedules) do
+                if schedule.endsAt > state.now then
+                    for _, idolId in ipairs(schedule.idolIds or {}) do
+                        if idolId == idol.id then busy = true end
+                    end
                 end
             end
-        end
-        if not busy and not idol.condition.injuryUntil then
-            idol.condition.stamina = MathUtil.Clamp(idol.condition.stamina + 6 * hours, 0, 100)
-            idol.condition.mood = MathUtil.Clamp(idol.condition.mood + 4 * hours, 0, 100)
-            idol.condition.health = MathUtil.Clamp(idol.condition.health + 1.5 * hours, 0, 100)
-            idol.status = "idle"
+            if not busy and not idol.condition.injuryUntil then
+                idol.status = "idle"
+            end
         end
     end
 end

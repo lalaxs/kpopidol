@@ -13,6 +13,17 @@ local Time = require("IdolCompany.Core.Time")
 local IdolWidgets = {}
 
 local FormatNumber = Shared.FormatNumber
+
+--- 偶像粉丝构成展示：路人/死忠；未同步拆分（候选阶段）时按初始比例估算
+local function FanBreakdown(person)
+    local casual, loyal = person.casualFans, person.loyalFans
+    if casual == nil and loyal == nil then
+        local total = math.max(0, tonumber(person.personalFans) or 0)
+        loyal = math.floor(total * 0.3 + 0.5)
+        casual = total - loyal
+    end
+    return casual or 0, loyal or 0
+end
 ---@type fun(ctx: table, buttons: table)
 local UI_Footer = Shared.UI_Footer
 ---@type fun(UI: table, COLORS: table, text: string, selected: boolean?)
@@ -242,14 +253,14 @@ end
 local Schema = require("IdolCompany.Data.Schema")
 
 local PROFILE_STATS = {
-    { id = "looks", label = "外貌" },
-    { id = "vocal", label = "演唱" },
-    { id = "dance", label = "舞蹈" },
-    { id = "stage", label = "台风" },
-    { id = "rap", label = "说唱" },
-    { id = "eq", label = "情商" },
-    { id = "iq", label = "智商" },
-    { id = "creative", label = "创作" },
+    { id = "looks", label = "外貌", desc = "造型与上镜表现。影响杂志拍摄等造型活动、综艺/电台表现，也影响舞台吸粉。" },
+    { id = "vocal", label = "演唱", desc = "唱功。打歌舞台的主唱表现核心，也占综艺/电台一定权重。" },
+    { id = "dance", label = "舞蹈", desc = "舞技。舞蹈曲目的完成度基础，综艺/电台占比较小。" },
+    { id = "stage", label = "台风", desc = "舞台气场。打歌完成度权重最高（45%），也影响预告片、见面会等活动检定。" },
+    { id = "rap", label = "说唱", desc = "说唱。嘻哈曲目与说唱向舞台的表现属性。" },
+    { id = "eq", label = "情商", desc = "情商。综艺/电台临场表现的重要属性，也影响社交更新等日常活动。" },
+    { id = "iq", label = "智商", desc = "文化知识。综艺/电台接梗、点歌知识的来源。" },
+    { id = "creative", label = "创作", desc = "创作力。综艺即兴与创作向表现的属性。" },
 }
 
 local PROFILE_CONDITIONS = {
@@ -283,6 +294,11 @@ local function ProfileStatTag(UI, COLORS, def, value)
         alignItems = "flex-start",
         backgroundColor = COLORS.surfacePink,
         borderRadius = 12,
+        onClick = def.desc and function(self)
+            -- 点击属性弹出说明 tips
+            local layout = self and self:GetAbsoluteLayoutForHitTest() or nil
+            Shared.ShowTagTip({ name = def.label, tip = def.desc }, layout or nil)
+        end or nil,
         children = {
             UI.Panel {
                 position = "relative",
@@ -313,8 +329,38 @@ local function ProfileStatTag(UI, COLORS, def, value)
     }
 end
 
-local function ProfileConditionSummary(UI, COLORS, def, value)
+local function ProfileConditionSummary(UI, COLORS, def, value, tipInfo)
     local progress = math.max(0, math.min(100, tonumber(value) or 0))
+    local kids = {
+        UI.Label { text = def.label, fontSize = 10, fontWeight = "bold", fontColor = COLORS.heroSub, maxLines = 1 },
+        UI.Label { text = string.format("%.0f", progress), fontSize = 14, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
+    }
+    -- 心情受在榜热搜影响时：右侧红点感叹号，点击弹出说明 tips
+    if tipInfo and tipInfo.tip and tipInfo.tip ~= "" then
+        table.insert(kids, UI.Panel {
+            width = 15,
+            height = 15,
+            borderRadius = 8,
+            flexShrink = 0,
+            alignItems = "center",
+            justifyContent = "center",
+            backgroundColor = COLORS.coral,
+            onClick = function(self)
+                local layout = self and self:GetAbsoluteLayoutForHitTest() or nil
+                Shared.ShowTagTip(tipInfo, layout or nil)
+            end,
+            children = {
+                UI.Label {
+                    text = "!",
+                    fontSize = 10,
+                    fontWeight = "bold",
+                    fontColor = COLORS.white,
+                    textAlign = "center",
+                    maxLines = 1,
+                },
+            },
+        })
+    end
     return UI.Panel {
         flexDirection = "row",
         alignItems = "center",
@@ -322,19 +368,21 @@ local function ProfileConditionSummary(UI, COLORS, def, value)
         padding = { 3, 6 },
         borderRadius = 10,
         backgroundColor = COLORS.topbar,
-        children = {
-            UI.Label { text = def.label, fontSize = 10, fontWeight = "bold", fontColor = COLORS.heroSub, maxLines = 1 },
-            UI.Label { text = string.format("%.0f", progress), fontSize = 14, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
-        },
+        children = kids,
     }
 end
 
-local function FeatureTag(UI, COLORS, text, kind)
+local function FeatureTag(UI, COLORS, text, kind, tipInfo)
     local isPersonality = kind == "personality"
     return UI.Panel {
         padding = { 6, 12 },
         borderRadius = 999,
         backgroundColor = isPersonality and { 220, 246, 240, 255 } or COLORS.chip,
+        onClick = tipInfo and function(self)
+            -- 点击性格/特性标签弹出说明 tips
+            local layout = self and self:GetAbsoluteLayoutForHitTest() or nil
+            Shared.ShowTagTip(tipInfo, layout or nil)
+        end or nil,
         children = {
             UI.Label {
                 text = text,
@@ -349,9 +397,20 @@ end
 
 local function TraitsBlock(UI, COLORS, person)
     local tags = {}
-    table.insert(tags, FeatureTag(UI, COLORS, Catalogs.PersonalityLabel(person.personality), "personality"))
+    local pDef = Catalogs.Personality(person.personality)
+    table.insert(tags, FeatureTag(UI, COLORS, Catalogs.PersonalityLabel(person.personality), "personality",
+        pDef and pDef.desc ~= "" and {
+            name = pDef.label,
+            tip = pDef.desc or "",
+        } or nil))
     for _, traitId in ipairs(person.traits or {}) do
-        table.insert(tags, FeatureTag(UI, COLORS, Catalogs.TraitLabel(traitId), "trait"))
+        local tDef = Catalogs.Trait(traitId)
+        table.insert(tags, FeatureTag(UI, COLORS, Catalogs.TraitLabel(traitId), "trait",
+            tDef and tDef.desc ~= "" and {
+                name = tDef.label,
+                tip = tDef.desc or "",
+                rarity = tDef.rare and "rare" or nil,
+            } or nil))
     end
     return UI.Panel {
         flexDirection = "row",
@@ -370,6 +429,31 @@ function IdolWidgets.BuildProfileBody(ctx, person, extra)
     local sim = ctx.simulation
     if not person then
         return UI.Label { text = "成员不存在", fontSize = 12, fontColor = COLORS.coral }
+    end
+
+    -- 在榜个人趋势（心情变化来源）：有趋势时心情右侧出现红点感叹号，点击弹出 tips
+    local trendTipInfo = nil
+    if not extra.isCandidate and person.id then
+        local trends = sim.GetIdolTrends and sim:GetIdolTrends(person.id) or {}
+        if #trends > 0 then
+            local lines = {}
+            local net = 0
+            for _, trend in ipairs(trends) do
+                local per = trend.moodPerTick or 0
+                net = net + per
+                local sign = per >= 0 and "+" or ""
+                lines[#lines + 1] = string.format("「%s」%s%.1f / 10分钟",
+                    tostring(trend.text or ""), sign, per)
+            end
+            if #trends > 1 then
+                local netSign = net >= 0 and "+" or ""
+                lines[#lines + 1] = string.format("合计 %s%.1f / 10分钟", netSign, net)
+            end
+            trendTipInfo = {
+                name = "心情变化",
+                tip = table.concat(lines, "\n"),
+            }
+        end
     end
 
     local appearance = IdolWidgets.EnsureAppearance(person)
@@ -423,7 +507,8 @@ function IdolWidgets.BuildProfileBody(ctx, person, extra)
                             children = (function()
                                 local result = {}
                                 for _, def in ipairs(PROFILE_CONDITIONS) do
-                                    table.insert(result, ProfileConditionSummary(UI, COLORS, def, person.condition and person.condition[def.id]))
+                                    local tipInfo = def.id == "mood" and trendTipInfo or nil
+                                    table.insert(result, ProfileConditionSummary(UI, COLORS, def, person.condition and person.condition[def.id], tipInfo))
                                 end
                                 return result
                             end)(),
@@ -463,6 +548,19 @@ function IdolWidgets.BuildProfileBody(ctx, person, extra)
                             fontWeight = "bold",
                             fontColor = COLORS.mintText,
                             textAlign = "center",
+                            pointerEvents = "auto", -- 标签默认不接收点击，粉丝数需可点
+                            onClick = function(self)
+                                -- 点击粉丝数弹出 tips：只显示粉丝构成数据（无标题、放大字号）
+                                local casual, loyal = FanBreakdown(person)
+                                local tipInfo = {
+                                    noTitle = true,
+                                    fontSize = 13,
+                                    tip = string.format("路人 %s · 死忠 %s · 黑粉 %s",
+                                        FormatNumber(casual), FormatNumber(loyal), FormatNumber(person.haters or 0)),
+                                }
+                                local layout = self and self:GetAbsoluteLayoutForHitTest() or nil
+                                Shared.ShowTagTip(tipInfo, layout or nil)
+                            end,
                         },
                         extra.isCandidate and UI.Panel { height = 0 } or UI.Label {
                             text = IdolWidgets.StatusLabel(person, sim),
@@ -729,7 +827,9 @@ function IdolWidgets.GroupCard(ctx, opts)
         release = sim:GetActiveRelease(group.id)
     end
     local selected = opts.selected == true
-    local statusText = IdolWidgets.GroupStatusText(sim, group, release)
+    -- 忙碌态（如成员已占用另一棚）：置灰、状态行显示 busyText、点击不响应
+    local busyText = opts.busyText
+    local statusText = busyText or IdolWidgets.GroupStatusText(sim, group, release)
     local statusActive = release ~= nil
     local centerIdol = IdolWidgets.GroupCenterIdol(sim, group)
     local figure = nil
@@ -747,12 +847,14 @@ function IdolWidgets.GroupCard(ctx, opts)
         alignItems = "center",
         padding = { 14, 16 },
         gap = 12,
-        backgroundColor = selected and (COLORS.chipSelected or { 255, 150, 172, 255 }) or COLORS.surface,
-        borderColor = selected and (COLORS.primaryPressed or COLORS.primary) or COLORS.line,
-        borderWidth = selected and 2 or 1,
+        backgroundColor = busyText and COLORS.disabled
+            or (selected and (COLORS.chipSelected or { 255, 150, 172, 255 }) or COLORS.surface),
+        borderColor = busyText and COLORS.coral
+            or (selected and (COLORS.primaryPressed or COLORS.primary) or COLORS.line),
+        borderWidth = (selected or busyText) and 2 or 1,
         borderRadius = 16,
         boxShadow = ctx.PANEL_SHADOW,
-        onClick = opts.onClick,
+        onClick = busyText and nil or opts.onClick,
         children = {
             UI.Panel {
                 flexGrow = 1,
@@ -775,7 +877,8 @@ function IdolWidgets.GroupCard(ctx, opts)
                                 text = statusText,
                                 fontSize = 11,
                                 fontWeight = "bold",
-                                fontColor = statusActive and COLORS.primaryPressed or COLORS.caption,
+                                fontColor = busyText and COLORS.coral
+                                    or (statusActive and COLORS.primaryPressed or COLORS.caption),
                             },
                         },
                     },

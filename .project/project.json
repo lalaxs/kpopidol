@@ -1,6 +1,6 @@
 {
   "$schema": "../schemas/project.schema.json",
-  "project_id": "m_f1j3",
+  "project_id": "p_fhtc",
   "author": {
     "id": "1136404017"
   },
@@ -13,7 +13,8 @@
     "screen_orientation": "portrait",
     "collection_type": "sce",
     "trial_note": "<developer's note>",
-    "app_platforms": "1,2"
+    "app_platforms": "1,2",
+    "developer_id": 101985
   },
   "assets": {
     "icon": "",
@@ -21,5 +22,8 @@
     "promotional_image": ""
   },
   "entry@client": "main.lua",
-  "entry@server": "server_main.lua"
+  "entry@server": "server_main.lua",
+  "metadata": {
+    "updated_at": "2026-08-19T15:01:04.170Z"
+  }
 }

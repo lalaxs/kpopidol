@@ -10,6 +10,7 @@ CompanyProtocol.EVENTS = {
     STATE_SNAPSHOT = "IdolCompanyStateSnapshot",
     LEADERBOARD_REQUEST = "IdolCompanyLeaderboardRequest",
     LEADERBOARD_RESPONSE = "IdolCompanyLeaderboardResponse",
+    SESSION_REPLACED = "IdolCompanySessionReplaced",
 }
 
 CompanyProtocol.SERVER_EVENTS = {
@@ -22,6 +23,7 @@ CompanyProtocol.CLIENT_EVENTS = {
     CompanyProtocol.EVENTS.COMMAND_RESPONSE,
     CompanyProtocol.EVENTS.STATE_SNAPSHOT,
     CompanyProtocol.EVENTS.LEADERBOARD_RESPONSE,
+    CompanyProtocol.EVENTS.SESSION_REPLACED,
 }
 
 local MAX_ID_LENGTH = 80
@@ -344,6 +346,11 @@ local function NormalizeBookShow(params)
         if not songOk then return false, songId end
         out.songId = songId
     end
+    if params.memberId ~= nil then
+        local memberOk, memberId = Id(params.memberId, "成员", true)
+        if not memberOk then return false, memberId end
+        out.memberId = memberId
+    end
     if not out.releaseId and not out.groupId then
         return false, "请选择组合"
     end
@@ -358,12 +365,17 @@ local function NormalizePlaceMembers(params)
     local roomOk, roomId = Id(params.roomId or "practice_1", "房间", true)
     if not roomOk then return false, roomId end
     local out = { roomId = roomId }
+    -- 制作室子区域：录音棚 record / 摄影棚 mv（仅 studio 房间使用，非法值回退 record）
+    if roomId == "studio" and params.studioZone ~= nil then
+        out.studioZone = params.studioZone == "mv" and "mv" or "record"
+    end
     if params.groupId ~= nil then
         local groupOk, groupId = Id(params.groupId, "组合", true)
         if not groupOk then return false, groupId end
         out.groupId = groupId
     elseif params.idolIds ~= nil then
-        local idolsOk, idolIds = StringArray(params.idolIds, "成员", 0, 6)
+        -- 上限 10 人：房间容量随等级提升（Lv.5 练习间 10 人）
+        local idolsOk, idolIds = StringArray(params.idolIds, "成员", 0, 10)
         if not idolsOk then return false, idolIds end
         out.idolIds = idolIds
     else
@@ -378,8 +390,10 @@ local function NormalizePractice(params)
     local intensity = BoundedString(params.intensity or "", 16)
     local roomOk, roomId = Id(params.roomId or "practice_1", "房间", true)
     if not roomOk then return false, roomId end
-    local hoursOk, hours = Number(params.hours, "时长", 1, 4, true)
-    if not hoursOk or (hours ~= 1 and hours ~= 2 and hours ~= 4) then return false, "练习时长须为 1/2/4 小时" end
+    local hoursOk, hours = Number(params.hours, "时长", 1, 8, true)
+    if not hoursOk or (hours ~= 1 and hours ~= 2 and hours ~= 4 and hours ~= 6 and hours ~= 8) then
+        return false, "练习时长须为 1/2/4/6/8 小时"
+    end
     if not target or target == "" or not intensity or intensity == "" then return false, "练习参数不完整" end
     local out = { target = target, intensity = intensity, roomId = roomId, hours = hours }
     if params.releaseId ~= nil then
@@ -404,8 +418,10 @@ local function NormalizeRest(params)
     end
     local roomOk, roomId = Id(params.roomId or "lounge", "房间", true)
     if not roomOk then return false, roomId end
-    local hoursOk, hours = Number(params.hours, "时长", 1, 4, true)
-    if not hoursOk or (hours ~= 1 and hours ~= 2 and hours ~= 4) then return false, "休息时长须为 1/2/4 小时" end
+    local hoursOk, hours = Number(params.hours, "时长", 1, 8, true)
+    if not hoursOk or (hours ~= 1 and hours ~= 2 and hours ~= 4 and hours ~= 6 and hours ~= 8) then
+        return false, "休息时长须为 1/2/4/6/8 小时"
+    end
     out.roomId = roomId
     out.hours = hours
     return true, out
@@ -441,6 +457,15 @@ local function NormalizeStaffTrain(params)
     return true, { staffId = staffId, kind = kind, attr = kind }
 end
 
+local function NormalizeHireChannel(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local channel = BoundedString(params.channel or "normal", 16)
+    if channel == "internal" then channel = "normal"
+    elseif channel == "magazine" or channel == "headhunt" then channel = "advanced" end
+    if channel ~= "normal" and channel ~= "advanced" then return false, "招聘渠道无效" end
+    return true, { channel = channel }
+end
+
 local function NormalizeHire(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
     local channel = BoundedString(params.channel or "normal", 16)
@@ -454,6 +479,11 @@ local function NormalizeHire(params)
             return false, "员工职位无效"
         end
         out.job = job
+    end
+    if params.candidateIndex ~= nil then
+        local indexOk, index = Number(params.candidateIndex, "候选人序号", 1, 9, true)
+        if not indexOk then return false, index end
+        out.candidateIndex = math.floor(index)
     end
     return true, out
 end
@@ -544,19 +574,91 @@ local function NormalizeDebugPrep(params)
     return true, { amount = amount }
 end
 
+local function NormalizeDebugCash(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local out = {}
+    if params.amount ~= nil then
+        local ok, amount = Number(params.amount, "资金增量", 1, 1000000000, true)
+        if not ok then return false, amount end
+        out.amount = math.floor(amount)
+    end
+    if params.force ~= nil then out.force = params.force == true end
+    return true, out
+end
+
+local function NormalizeDebugLevel(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local out = {}
+    if params.level ~= nil then
+        local ok, level = Number(params.level, "公司等级", 1, 30, true)
+        if not ok then return false, level end
+        out.level = math.floor(level)
+    end
+    if params.force ~= nil then out.force = params.force == true end
+    return true, out
+end
+
+local ROOM_IDS = { office = true, practice = true, studio = true, lounge = true, classroom = true }
+
+local function NormalizePlaceDecor(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local roomId = type(params.roomId) == "string" and params.roomId or nil
+    if not roomId or not ROOM_IDS[roomId] then return false, "房间无效" end
+    local slotOk, slotId = Id(params.slotId, "槽位", true)
+    if not slotOk then return false, slotId end
+    local itemOk, itemId = Id(params.itemId, "装饰", true)
+    if not itemOk then return false, itemId end
+    return true, { roomId = roomId, slotId = slotId, itemId = itemId }
+end
+
+local function NormalizeRemoveDecor(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local roomId = type(params.roomId) == "string" and params.roomId or nil
+    if not roomId or not ROOM_IDS[roomId] then return false, "房间无效" end
+    local slotOk, slotId = Id(params.slotId, "槽位", true)
+    if not slotOk then return false, slotId end
+    return true, { roomId = roomId, slotId = slotId }
+end
+
 local COMMANDS = {
-    BootstrapNewGame = { method = "BootstrapNewGame", localAllowed = true, remoteAllowed = false, normalize = NormalizeBootstrap },
-    SwitchStartMode = { method = "SwitchStartMode", localAllowed = true, remoteAllowed = false, normalize = function(params)
+    -- 调试命令允许提交服务器（权威模式）：服务器执行后快照回传，避免本地修改被服务器状态覆盖回退
+    BootstrapNewGame = { method = "BootstrapNewGame", localAllowed = true, remoteAllowed = true, normalize = NormalizeBootstrap },
+    SwitchStartMode = { method = "SwitchStartMode", localAllowed = true, remoteAllowed = true, normalize = function(params)
         if type(params) ~= "table" or type(params.debugSeed) ~= "boolean" then return false, "开局模式无效" end
         return true, { debugSeed = params.debugSeed }
     end },
-    SetDebugSpeed = { method = "SetDebugSpeed", localAllowed = true, remoteAllowed = false, normalize = NormalizeDebugSpeed },
-    DebugEnsureGroup = { method = "DebugEnsureGroup", localAllowed = true, remoteAllowed = false, normalize = NormalizeDebugGroup },
-    DebugAddPrep = { method = "DebugAddPrep", localAllowed = true, remoteAllowed = false, normalize = NormalizeDebugPrep },
+    SetDebugSpeed = { method = "SetDebugSpeed", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugSpeed },
+    DebugEnsureGroup = { method = "DebugEnsureGroup", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugGroup },
+    DebugAddPrep = { method = "DebugAddPrep", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugPrep },
+    DebugFinishAlbum = { method = "DebugFinishAlbum", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    DebugSkipTraining = { method = "DebugSkipTraining", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    DebugAddCash = { method = "DebugAddCash", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugCash },
+    DebugFinishMusicVideo = { method = "DebugFinishMusicVideo", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    DebugFinishSongProduction = { method = "DebugFinishSongProduction", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    DebugSetCompanyLevel = { method = "DebugSetCompanyLevel", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugLevel },
+    DebugSettleShow = { method = "DebugSettleShow", localAllowed = true, remoteAllowed = true, normalize = function(params)
+        if type(params) ~= "table" then return false, "参数格式错误" end
+        local out = {}
+        if params.programId ~= nil then
+            local program = BoundedString(params.programId, 32)
+            if not program or program == "" then return false, "节目无效" end
+            out.programId = program
+        end
+        if params.showId ~= nil then
+            local ok, showId = Id(params.showId, "舞台", true)
+            if not ok then return false, showId end
+            out.showId = showId
+        end
+        if not out.programId and not out.showId then
+            return false, "请选择舞台"
+        end
+        return true, out
+    end },
 
     StartAudition = { method = "StartAudition", localAllowed = true, remoteAllowed = true, normalize = NormalizeAudition },
     SignTrainee = { method = "SignTrainee", localAllowed = true, remoteAllowed = true, normalize = NormalizeCard },
     EndAudition = { method = "EndAudition", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    ExchangeStarlight = { method = "ExchangeStarlight", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
     UpdateIdolAppearance = { method = "UpdateIdolAppearance", localAllowed = true, remoteAllowed = true, normalize = function(params)
         if type(params) ~= "table" then return false, "参数格式错误" end
         local ok, idolId = Id(params.idolId, "成员", true)
@@ -601,6 +703,7 @@ local COMMANDS = {
         return true, { releaseId = releaseId, bookingId = bookingId }
     end },
     EndPromoWindow = { method = "EndPromoWindow", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
+    CloseRelease = { method = "CloseRelease", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
     BookActivity = { method = "BookActivity", localAllowed = true, remoteAllowed = true, normalize = function(params)
         if type(params) ~= "table" then return false, "参数格式错误" end
         local groupOk, groupId = Id(params.groupId, "组合", true)
@@ -643,9 +746,13 @@ local COMMANDS = {
     StartRest = { method = "StartRest", localAllowed = true, remoteAllowed = true, normalize = NormalizeRest },
     CancelSchedule = { method = "CancelSchedule", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("scheduleId", "日程") },
     ExpandPracticeRoom = { method = "ExpandPracticeRoom", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    UpgradeRoom = { method = "UpgradeRoom", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("roomId", "房间") },
+    PlaceDecor = { method = "PlaceDecor", localAllowed = true, remoteAllowed = true, normalize = NormalizePlaceDecor },
+    RemoveDecor = { method = "RemoveDecor", localAllowed = true, remoteAllowed = true, normalize = NormalizeRemoveDecor },
     HireTeacher = { method = "HireTeacher", localAllowed = true, remoteAllowed = true, normalize = NormalizeHireTeacher },
     AssignTeacher = { method = "AssignTeacher", localAllowed = true, remoteAllowed = true, normalize = NormalizeTeacherAssignment },
 
+    StartStaffRecruit = { method = "StartStaffRecruit", localAllowed = true, remoteAllowed = true, normalize = NormalizeHireChannel },
     HireStaff = { method = "HireStaff", localAllowed = true, remoteAllowed = true, normalize = NormalizeHire },
     FireStaff = { method = "FireStaff", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("staffId", "员工") },
     UpgradeStudio = { method = "UpgradeStudio", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
@@ -653,6 +760,7 @@ local COMMANDS = {
     TrainStaff = { method = "TrainStaff", localAllowed = true, remoteAllowed = true, normalize = NormalizeStaffTrain },
     TrainStaffAttr = { method = "TrainStaffAttr", localAllowed = true, remoteAllowed = true, normalize = NormalizeStaffTrain },
     ProduceDailyTag = { method = "ProduceDailyTag", localAllowed = true, remoteAllowed = true, normalize = NormalizeDailyTag },
+    UnlockMood = { method = "UnlockMood", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("moodId", "情绪") },
     StartSongProduction = { method = "StartSongProduction", localAllowed = true, remoteAllowed = true, normalize = NormalizeSongProduction },
     StartRecording = { method = "StartRecording", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
     StartMusicVideo = { method = "StartMusicVideo", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
@@ -741,6 +849,9 @@ function CompanyProtocol.SanitizeProfile(profile)
     local company = type(profile) == "table" and profile.company or nil
     local managerName = BoundedString(manager and manager.name, 12) or "经纪人"
     local companyName = BoundedString(company and company.name, 16) or "新星娱乐"
+    -- 档标识：识别「清除存档重新开始」，服务器据此重置权威经营状态
+    local rawProfileId = type(profile) == "table" and profile.profileId or nil
+    local profileId = type(rawProfileId) == "string" and rawProfileId:sub(1, 64) or ""
     local appearance = {}
     local allowedAppearance = {
         "gender", "skin", "bangs", "backHair", "eyes", "top", "bottom", "outfit", "hat", "accessory",
@@ -753,6 +864,7 @@ function CompanyProtocol.SanitizeProfile(profile)
     end
     appearance.name = managerName
     return {
+        profileId = profileId,
         manager = { name = managerName, appearance = appearance },
         company = { name = companyName },
         onboardingCompleted = true,

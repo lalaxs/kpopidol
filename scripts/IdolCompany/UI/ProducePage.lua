@@ -22,65 +22,49 @@ local UI_Footer = Shared.UI_Footer
 local TagChip = Shared.TagChip
 local TagChipRow = Shared.TagChipRow
 
+local ProduceSupport = require("IdolCompany.UI.ProducePageSupport")
+local ProduceQueueModal = require("IdolCompany.UI.ProduceQueueModal")
+local StaffModals = require("IdolCompany.UI.StaffModals")
+local StaffModalShell = require("IdolCompany.UI.StaffModalShell")
+local SupportFirstAvailableTagId = ProduceSupport.FirstAvailableTagId
+local SupportStaffByJob = ProduceSupport.StaffByJob
+local SupportStudioCap = ProduceSupport.StudioCap
+local SupportCountProducing = ProduceSupport.CountProducing
+local SupportProducingList = ProduceSupport.ProducingList
+local SupportStaffList = ProduceSupport.StaffList
+local SupportAttrGrade = ProduceSupport.AttrGrade
+local SupportStaffStatusLabel = ProduceSupport.StaffStatusLabel
+
 local function FirstAvailableTagId(tags, axis)
-    local bucket = tags and tags[axis]
-    if type(bucket) ~= "table" then return nil end
-    for _, item in ipairs(bucket) do
-        if axis == "mood" or (item.count or 0) > 0 then
-            return item.id
-        end
-    end
-    return nil
+    return SupportFirstAvailableTagId(tags, axis)
 end
 
 local function StaffByJob(sim, job)
-    local list = {}
-    for _, staff in pairs(sim.state.staff) do
-        if staff.job == job then table.insert(list, staff) end
-    end
-    table.sort(list, function(a, b) return a.name < b.name end)
-    return list
+    return SupportStaffByJob(sim, job)
 end
 
 local function StudioCap(sim)
-    return Schema.GetStudioCapacity(sim.state)
+    return SupportStudioCap(sim, Schema)
 end
 
 local function CountProducing(sim)
-    local n = 0
-    for _, song in pairs(sim.state.songs) do
-        if song.state == "producing" then n = n + 1 end
-    end
-    return n
+    return SupportCountProducing(sim)
 end
 
 local function ProducingList(sim)
-    local list = {}
-    for _, song in pairs(sim.state.songs) do
-        if song.state == "producing" then table.insert(list, song) end
-    end
-    table.sort(list, function(a, b)
-        return (a.produceEndsAt or 0) < (b.produceEndsAt or 0)
-    end)
-    return list
+    return SupportProducingList(sim)
 end
 
 local function StaffList(sim)
-    local list = {}
-    for _, staff in pairs(sim.state.staff) do table.insert(list, staff) end
-    table.sort(list, function(a, b) return a.name < b.name end)
-    return list
+    return SupportStaffList(sim)
 end
 
 local function AttrGrade(value)
-    return Schema.StatGrade(value)
+    return SupportAttrGrade(value, Schema)
 end
 
 local function StaffStatusLabel(staff, now)
-    local status = Schema.StaffStatus(staff, now)
-    if status == "producing" then return "制作中" end
-    if status == "training" then return "培训中" end
-    return "空闲"
+    return SupportStaffStatusLabel(staff, now, Schema)
 end
 
 local function StaffChip(UI, COLORS, text, tone)
@@ -182,6 +166,12 @@ local function SongLibraryTagChips(UI, COLORS, song)
                 id = def.id,
                 name = def.name,
                 rarity = def.rarity,
+                tip = def.tip,
+            }, {
+                onClick = function(widget)
+                    local l = widget and widget:GetAbsoluteLayoutForHitTest()
+                    Shared.ShowTagTip(def, l or nil)
+                end,
             }))
         end
     end
@@ -263,22 +253,6 @@ local function AttrBar(UI, COLORS, label, value, opts)
             },
         },
     }
-end
-
-local function StaffModalShell(ctx, extra)
-    extra = extra or {}
-    extra.modalSize = extra.modalSize or "fullscreen"
-    extra.contentPadding = extra.contentPadding or { 12, 16, 20, 16 }
-    extra.contentGap = extra.contentGap or 10
-    extra.footerPadding = extra.footerPadding or { 0, 16, 16, 16 }
-    extra.headerHeight = extra.headerHeight or 48
-    extra.titleTextColor = extra.titleTextColor or ctx.COLORS.text
-    extra.closeIconColor = extra.closeIconColor or ctx.COLORS.text
-    extra.headerBorderWidth = extra.headerBorderWidth or 0
-    extra.contentBgColor = extra.contentBgColor or ctx.COLORS.surface
-    extra.footerBorderWidth = extra.footerBorderWidth or 0
-    extra.footer = extra.footer or function() return nil end
-    return extra
 end
 
 local function ModalAction(UI, COLORS, label, detail, opts)
@@ -517,7 +491,7 @@ local function OpenAlbumWizard(ctx, presetGroupId)
     end
     local idle = sim:GetIdleSongs()
     if #idle == 0 then
-        ctx.SetNotice("没有空闲已录曲，无法制作专辑")
+        ctx.SetNotice("没有可组盘的歌曲，先去制作歌曲")
         ui.produceSeg = "library"
         if ctx.Rebuild then ctx.Rebuild() end
         return
@@ -902,7 +876,7 @@ function M2Pages.OpenAlbumSongPicker(ctx, slot)
                 end
             end
             if not any then
-                table.insert(kids, UI.Label { text = "没有可放入这个栏位的已录音歌曲。", fontSize = 12, fontColor = COLORS.coral })
+                table.insert(kids, UI.Label { text = "没有可放入这个栏位的空闲歌曲。", fontSize = 12, fontColor = COLORS.coral })
             end
             table.insert(kids, UI.Panel { height = 28 })
             return AlbumScrollBody(kids, { hasFooter = false, gap = 12 })
@@ -1406,17 +1380,26 @@ function M2Pages.OpenAlbumDetail(ctx, albumId)
             if #tracks == 0 then
                 table.insert(kids, UI.Label { text = "这张盘还没有曲目。", fontSize = 12, fontColor = COLORS.caption })
             end
+            -- 未录音/未拍MV → 小按钮跳转对应房间；录音中/拍摄中或已就绪 → 状态标签（id 供实时刷新）
+            local function goStudio(subTab, notice)
+                if ctx.CloseModal then ctx.CloseModal() end
+                Shared.ui.studioSubTab = subTab
+                if ctx.SelectPage then ctx.SelectPage("rooms") end
+                if ctx.SelectRoom then ctx.SelectRoom("studio") end
+                if ctx.SetNotice then ctx.SetNotice(notice) end
+            end
             for _, track in ipairs(tracks) do
                 local isTitle = track.kind == "title"
                 local now = sim.state.now or 0
                 local recordText, recordColor = Shared.SongRecordTag(track.song, now, COLORS)
                 local mvText, mvColor = Shared.SongMvTag(track.song, now, COLORS)
+                local song = track.song
                 local rowKids = {}
                 if isTitle then
                     table.insert(rowKids, Chip(UI, COLORS, "主打", true))
                 end
                 table.insert(rowKids, UI.Label {
-                    text = (track.song.title or "未命名") .. "  " .. (track.song.grade or "?"),
+                    text = (song.title or "未命名") .. "  " .. (song.grade or "?"),
                     fontSize = 14,
                     fontWeight = "bold",
                     fontColor = COLORS.text,
@@ -1424,23 +1407,54 @@ function M2Pages.OpenAlbumDetail(ctx, albumId)
                     flexShrink = 1,
                     maxLines = 1,
                 })
-                -- 录音/MV 双状态标签：id 供 main.RefreshLiveTexts 实时刷新倒计时与完成状态
-                table.insert(rowKids, UI.Label {
-                    id = "album_rec_" .. tostring(track.song.id),
-                    text = recordText,
-                    fontSize = 11,
-                    fontWeight = "bold",
-                    fontColor = recordColor,
-                    flexShrink = 0,
-                })
-                table.insert(rowKids, UI.Label {
-                    id = "album_mv_" .. tostring(track.song.id),
-                    text = mvText,
-                    fontSize = 11,
-                    fontWeight = "bold",
-                    fontColor = mvColor,
-                    flexShrink = 0,
-                })
+                if Shared.SongIsRecorded(song) or song.state == "recording" then
+                    -- 已录音 / 录音中：只显示状态标签（不显示按钮）
+                    table.insert(rowKids, UI.Label {
+                        id = "album_rec_" .. tostring(song.id),
+                        text = recordText,
+                        fontSize = 11,
+                        fontWeight = "bold",
+                        fontColor = recordColor,
+                        flexShrink = 0,
+                    })
+                else
+                    -- 未录音：显示「录音」按钮，点击跳转录音棚
+                    table.insert(rowKids, UI.Button {
+                        text = "录音",
+                        variant = "primary",
+                        height = 28,
+                        fontSize = 11,
+                        padding = { 0, 12 },
+                        flexShrink = 0,
+                        onClick = function()
+                            goStudio("record", "已前往「录音棚」，去录《" .. tostring(song.title or "") .. "》吧。")
+                        end,
+                    })
+                end
+                if Shared.SongHasMv(song) or song.mvState == "shooting" then
+                    -- MV 已拍 / 拍摄中：只显示状态标签（不显示按钮）
+                    table.insert(rowKids, UI.Label {
+                        id = "album_mv_" .. tostring(song.id),
+                        text = mvText,
+                        fontSize = 11,
+                        fontWeight = "bold",
+                        fontColor = mvColor,
+                        flexShrink = 0,
+                    })
+                else
+                    -- 未拍 MV：显示「拍MV」按钮，点击跳转摄影棚
+                    table.insert(rowKids, UI.Button {
+                        text = "拍MV",
+                        variant = "primary",
+                        height = 28,
+                        fontSize = 11,
+                        padding = { 0, 12 },
+                        flexShrink = 0,
+                        onClick = function()
+                            goStudio("mv", "已前往「摄影棚」，去拍《" .. tostring(song.title or "") .. "》的 MV 吧。")
+                        end,
+                    })
+                end
                 table.insert(kids, UI.Panel {
                     flexDirection = "row",
                     alignItems = "center",
@@ -1481,249 +1495,42 @@ function M2Pages.OpenAlbumDetail(ctx, albumId)
 end
 
 function M2Pages.OpenProduceQueue(ctx)
-    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
-    ctx.OpenModal({
-        key = "produce_queue",
-        title = "制作队列",
-        body = function()
-            local rows = {}
-            local list = ProducingList(sim)
-            if #list == 0 then
-                table.insert(rows, UI.Label { text = "当前没有进行中的歌曲。", fontSize = 12, fontColor = COLORS.caption })
-            end
-            for _, song in ipairs(list) do
-                local left = math.max(0, (song.produceEndsAt or sim.state.now) - sim.state.now)
-                local hours = Catalogs.PRODUCTION_TIERS[song.tier or 2]
-                local total = (hours and hours.hours or 3) * Time.HOUR
-                local progress = 1
-                if song.produceEndsAt and total > 0 then
-                    progress = MathUtil.Clamp(1 - left / total, 0, 1)
-                end
-                table.insert(rows, UI.Panel {
-                    padding = 10, gap = 6,
-                    backgroundColor = COLORS.surface, borderColor = COLORS.line, borderWidth = 1, borderRadius = 14,
-                    children = {
-                        UI.Panel {
-                            flexDirection = "row", alignItems = "center", gap = 8,
-                            children = {
-                                UI.Label { text = song.title, flexGrow = 1, fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, maxLines = 1 },
-                                UI.Label { id = "produce_remain", text = Time.FormatDuration(left), fontSize = 11, fontColor = COLORS.mintText },
-                            },
-                        },
-                        RatioBar(UI, COLORS, progress, {
-                            height = 10,
-                            fillColor = COLORS.teal,
-                            trackColor = { 210, 236, 230, 255 },
-                        }),
-                    },
-                })
-            end
-            return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = rows }
-        end,
-        footer = function(close)
-            return UI_Footer(ctx, { { text = "关闭", variant = "secondary", onClick = close } })
-        end,
+    ProduceQueueModal.Open(M2Pages, ctx, {
+        ProducingList = ProducingList,
+        Catalogs = Catalogs,
+        Time = Time,
+        MathUtil = MathUtil,
+        RatioBar = RatioBar,
+        UI_Footer = UI_Footer,
     })
 end
 
-function M2Pages.OpenStaffTrain(ctx, staffId)
-    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
-    local run = ctx.RunCommand
-    ctx.OpenModal(StaffModalShell(ctx, {
-        key = "staff_train",
-        title = "培训",
-        body = function()
-            local staff = sim.state.staff[staffId]
-            if not staff then
-                return UI.Label { text = "员工不存在", fontSize = 12, fontColor = COLORS.coral }
-            end
-            staff.attrs = Schema.NormalizeStaffAttrs(staff.attrs, staff.job)
-            local need = Schema.StaffExpToNext(staff.level or 1)
-            local boost = Catalogs.StaffBoostExp(staff.level or 1)
-            local busy = Schema.IsStaffBusy(staff, sim.state.now)
-            local trainBtns = {}
-            for _, kind in ipairs({ "melody", "lyric", "arrange" }) do
-                local def = Catalogs.STAFF_TRAINING[kind]
-                table.insert(trainBtns, ModalAction(UI, COLORS, def.label, {
-                    inner = { string.format("%.0fh", def.hours) },
-                    outer = { "花费" .. tostring(def.fee) },
-                }, {
-                    disabled = busy,
-                    onClick = function()
-                        if run("TrainStaff", { staffId = staffId, kind = kind }) then
-                            if ctx.RefreshModal then ctx.RefreshModal() end
-                        end
-                    end,
-                }))
-            end
-            return StaffModalBody(UI, COLORS, {
-                UI.Label {
-                    text = string.format("培训 | %s", staff.name),
-                    fontSize = 20, fontWeight = "bold", fontColor = COLORS.text,
-                },
-                UI.Panel {
-                    flexDirection = "row", alignItems = "center", gap = 10,
-                    children = {
-                        UI.Label { text = "等级" .. tostring(staff.level or 1), fontSize = 14, fontWeight = "bold", fontColor = COLORS.text },
-                        TrackBar(UI, COLORS, staff.exp or 0, need, { height = 16 }),
-                        UI.Label {
-                            text = string.format("%d/%d", MathUtil.Round(staff.exp or 0), need),
-                            fontSize = 12, fontColor = COLORS.caption,
-                        },
-                    },
-                },
-                AttrBar(UI, COLORS, "编曲", staff.attrs.arrange),
-                AttrBar(UI, COLORS, "旋律", staff.attrs.melody),
-                AttrBar(UI, COLORS, "歌词", staff.attrs.lyric),
-                ActionRow(UI, trainBtns),
-                ActionRow(UI, {
-                    ModalAction(UI, COLORS, "提升经验", {
-                        inner = { "+" .. tostring(boost) },
-                        outer = { "花费" .. Catalogs.STAFF_TRAINING.exp.fee },
-                    }, {
-                        disabled = busy,
-                        onClick = function()
-                            if run("TrainStaff", { staffId = staffId, kind = "exp" }) then
-                                if ctx.RefreshModal then ctx.RefreshModal() end
-                            end
-                        end,
-                    }),
-                    ModalAction(UI, COLORS, "改变风格", {
-                        outer = { "花费" .. Catalogs.STAFF_TRAINING.restyle.fee },
-                    }, {
-                        disabled = busy,
-                        onClick = function()
-                            if run("TrainStaff", { staffId = staffId, kind = "restyle" }) then
-                                if ctx.RefreshModal then ctx.RefreshModal() end
-                            end
-                        end,
-                    }),
-                }),
-            })
-        end,
-    }))
-end
-
-function M2Pages.OpenStaffProfile(ctx, staffId)
-    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
-    local run = ctx.RunCommand
-    ctx.OpenModal(StaffModalShell(ctx, {
-        key = "staff_profile",
-        title = "制作人",
-        body = function()
-            local staff = sim.state.staff[staffId]
-            if not staff then
-                return UI.Label { text = "员工不存在", fontSize = 12, fontColor = COLORS.coral }
-            end
-            staff.attrs = Schema.NormalizeStaffAttrs(staff.attrs, staff.job)
-            local job = Catalogs.STAFF_JOBS[staff.job]
-            local need = Schema.StaffExpToNext(staff.level or 1)
-            local rate = Schema.StaffInspirationPerHour(staff)
-            local limit = Schema.StaffDailyTagLimit(staff)
-            local fireFee = Schema.CalcFireFee(staff)
-            local busy = Schema.IsStaffBusy(staff, sim.state.now)
-            local function StatCard(title, value)
-                return UI.Panel {
-                    flexGrow = 1, padding = { 12, 10 }, gap = 4, borderRadius = 14,
-                    backgroundColor = COLORS.disabled,
-                    children = {
-                        UI.Label { text = title, fontSize = 11, fontColor = COLORS.caption },
-                        UI.Label { text = value, fontSize = 16, fontWeight = "bold", fontColor = COLORS.text },
-                    },
-                }
-            end
-            return StaffModalBody(UI, COLORS, {
-                UI.Panel {
-                    flexDirection = "row", alignItems = "center",
-                    children = {
-                        UI.Panel {
-                            flexGrow = 1, gap = 2,
-                            children = {
-                                UI.Label { text = staff.name, fontSize = 22, fontWeight = "bold", fontColor = COLORS.text },
-                                UI.Label { text = job and job.label or staff.job, fontSize = 13, fontColor = COLORS.caption },
-                            },
-                        },
-                        UI.Label {
-                            text = string.format("+%.1f灵感/h", rate),
-                            fontSize = 16, fontWeight = "bold", fontColor = COLORS.mintText,
-                        },
-                    },
-                },
-                UI.Panel {
-                    flexDirection = "row", alignItems = "center", gap = 10,
-                    children = {
-                        UI.Label { text = "等级" .. tostring(staff.level or 1), fontSize = 14, fontWeight = "bold", fontColor = COLORS.text },
-                        TrackBar(UI, COLORS, staff.exp or 0, need, { height = 16 }),
-                        UI.Label {
-                            text = string.format("%d/%d", MathUtil.Round(staff.exp or 0), need),
-                            fontSize = 12, fontColor = COLORS.caption,
-                        },
-                    },
-                },
-                UI.Panel {
-                    flexDirection = "row", gap = 8,
-                    children = {
-                        StatCard("灵感产出", string.format("+%.1f/h", rate)),
-                        StatCard("日薪", FormatNumber(staff.dailySalary)),
-                        StatCard("状态", StaffStatusLabel(staff, sim.state.now)),
-                    },
-                },
-                UI.Panel {
-                    padding = 12, borderRadius = 14, backgroundColor = COLORS.chip,
-                    alignItems = "center",
-                    children = {
-                        UI.Label {
-                            text = Catalogs.StyleLabel(staff.style) .. "风格加成",
-                            fontSize = 14, fontWeight = "bold", fontColor = COLORS.primaryPressed, textAlign = "center",
-                        },
-                    },
-                },
-                AttrBar(UI, COLORS, "编曲", staff.attrs.arrange),
-                AttrBar(UI, COLORS, "旋律", staff.attrs.melody),
-                AttrBar(UI, COLORS, "歌词", staff.attrs.lyric),
-                ActionRow(UI, {
-                    ModalAction(UI, COLORS, "解雇", { outer = { "花费" .. FormatNumber(fireFee) } }, {
-                        disabled = busy,
-                        onClick = function()
-                            if M2Pages.Confirm then
-                                M2Pages.Confirm(ctx, "解雇 " .. staff.name,
-                                    "将支付 7 日日薪补偿 " .. FormatNumber(fireFee),
-                                    "确认解雇", function()
-                                        if run("FireStaff", { staffId = staffId }) then
-                                            if ctx.CloseModal then ctx.CloseModal() end
-                                            if ctx.Rebuild then ctx.Rebuild() end
-                                        end
-                                    end)
-                            elseif run("FireStaff", { staffId = staffId }) then
-                                if ctx.CloseModal then ctx.CloseModal() end
-                                if ctx.Rebuild then ctx.Rebuild() end
-                            end
-                        end,
-                    }),
-                    ModalAction(UI, COLORS, "培训", nil, {
-                        onClick = function()
-                            M2Pages.OpenStaffTrain(ctx, staffId)
-                        end,
-                    }),
-                    ModalAction(UI, COLORS, "发现词条", {
-                        inner = { string.format("-%d灵感", Catalogs.STAFF_TAG_COST or 5) },
-                        outer = { string.format("今日%d/%d", staff.dailyTagUsed or 0, limit) },
-                    }, {
-                        disabled = busy or (staff.dailyTagUsed or 0) >= limit,
-                        onClick = function()
-                            if run("ProduceDailyTag", { staffId = staffId }) then
-                                if ctx.RefreshModal then ctx.RefreshModal() end
-                            end
-                        end,
-                    }),
-                }),
-            })
-        end,
-    }))
+local function StaffModalDeps()
+    return {
+        StaffModalShell = StaffModalShell,
+        ModalAction = ModalAction,
+        StaffModalBody = StaffModalBody,
+        TrackBar = TrackBar,
+        AttrBar = AttrBar,
+        ActionRow = ActionRow,
+        MathUtil = MathUtil,
+        Schema = Schema,
+        Catalogs = Catalogs,
+        FormatNumber = FormatNumber,
+        StaffStatusLabel = StaffStatusLabel,
+    }
 end
 
 function M2Pages.OpenProduceWizard(ctx)
     ProduceWizard.Open(ctx)
+end
+
+function M2Pages.OpenStaffTrain(ctx, staffId)
+    StaffModals.OpenTrain(M2Pages, ctx, StaffModalDeps(), staffId)
+end
+
+function M2Pages.OpenStaffProfile(ctx, staffId)
+    StaffModals.OpenProfile(M2Pages, ctx, StaffModalDeps(), staffId)
 end
 
 function M2Pages.OpenSongDetail(ctx, songId)
@@ -1800,7 +1607,7 @@ function M2Pages.OpenSongDetail(ctx, songId)
                         if Shared.SongHasMv and Shared.SongHasMv(song) then
                             return UI.Label { text = "MV 已就绪", fontSize = 12, fontColor = COLORS.mintText }
                         end
-                        if song.state == "library_idle" or song.state == "locked_in_album" or song.state == "locked_in_release" then
+                        if Shared.SongIsRecorded and Shared.SongIsRecorded(song) then
                             local fee = (Catalogs.MV and Catalogs.MV.fee) or 22000
                             local hours = (Catalogs.MV and Catalogs.MV.hours) or 6
                             return UI.Button {
@@ -1820,6 +1627,219 @@ function M2Pages.OpenSongDetail(ctx, songId)
     })
 end
 
+--[[
+  招聘制作班底：不再一键随机招人，而是先开一池候选人（3 人）弹窗挑选。
+  参考成员招募机制：先看候选人属性，点选后再确认录用。
+]]
+
+function M2Pages.OpenStaffRecruit(ctx, channelId)
+    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
+    local run = ctx.RunCommand
+    local channel = Catalogs.HireChannel(channelId)
+    if not channel then
+        if ctx.SetNotice then ctx.SetNotice("未知招聘渠道") end
+        return
+    end
+
+    -- 工位已满：直接飘字引导去「房间」页升级办公室，不打开招聘弹窗
+    local growth = sim.GetCompanyGrowthSummary and sim:GetCompanyGrowthSummary() or nil
+    if growth then
+        local slots = tonumber(growth.staffSlots) or 0
+        local count = tonumber(growth.staffCount) or 0
+        if slots > 0 and count >= slots then
+            if ctx.SetNotice then
+                ctx.SetNotice(string.format("工位已满（%d/%d），请到「房间」页升级办公室后再招聘", count, slots))
+            end
+            return
+        end
+    end
+
+    ui.staffRecruitIndex = nil
+    ui.staffRecruitError = nil
+    ui.staffRecruitPool = nil
+
+    -- 候选池请求（本地即时返回；联网模式等服务器回包）。
+    -- 候选数据取自命令响应而不是 sim.state：联网模式状态经快照异步到达，
+    -- 若等快照刷新弹窗会出现时序空洞（弹窗打开时快照不会触发页面重建）。
+    local function requestPool()
+        ui.staffRecruitPool = nil
+        ui.staffRecruitIndex = nil
+        ui.staffRecruitError = nil
+        if ctx.RefreshModal then ctx.RefreshModal() end
+        run("StartStaffRecruit", { channel = channelId }, function(ok, message, result)
+            if ok then
+                -- 本地返回 staffHire 表；联网返回 { ..., result = staffHire }
+                local pool = result
+                if type(pool) == "table" and type(pool.result) == "table" then
+                    pool = pool.result
+                end
+                if type(pool) ~= "table" or type(pool.candidates) ~= "table" or pool.channel ~= channelId then
+                    ui.staffRecruitError = "候选人数据异常，请重试"
+                else
+                    ui.staffRecruitPool = pool
+                end
+            else
+                -- 连接未就绪/服务不可达等：把原因留在弹窗里，附重试按钮
+                ui.staffRecruitError = message or "招聘失败"
+                if ctx.SetNotice then ctx.SetNotice(ui.staffRecruitError) end
+            end
+            if ctx.RefreshModal then ctx.RefreshModal() end
+        end)
+    end
+
+    ctx.OpenModal({
+        key = "staff_recruit",
+        title = channel.label,
+        subtitle = "从候选人中挑选一位录用，费用在确认时支付。",
+        modalSize = "md",
+        contentPadding = { 12, 16, 24, 16 },
+        contentGap = 10,
+        body = function()
+            local pool = ui.staffRecruitPool
+            local candidates = (pool and pool.channel == channelId and pool.candidates) or nil
+            local kids = {
+                UI.Label {
+                    text = string.format("以下 %d 位候选人可立即录用（%s）。点选后确认。",
+                        candidates and #candidates or 0, FormatNumber(channel.fee)),
+                    fontSize = 11,
+                    fontColor = COLORS.caption,
+                    whiteSpace = "normal",
+                },
+            }
+            if not candidates or #candidates == 0 then
+                if ui.staffRecruitError and ui.staffRecruitError ~= "" then
+                    table.insert(kids, UI.Label {
+                        text = ui.staffRecruitError,
+                        fontSize = 12,
+                        fontWeight = "bold",
+                        fontColor = COLORS.coral,
+                        whiteSpace = "normal",
+                    })
+                    table.insert(kids, UI.Button {
+                        text = "重试",
+                        variant = "primary",
+                        height = 40,
+                        fontSize = 12,
+                        borderWidth = 0,
+                        borderRadius = 12,
+                        onClick = function() requestPool() end,
+                    })
+                else
+                    table.insert(kids, UI.Label {
+                        text = "正在联系候选人…",
+                        fontSize = 12,
+                        fontColor = COLORS.caption,
+                    })
+                end
+                return UI.Panel { gap = 8, children = kids }
+            end
+            for index, candidate in ipairs(candidates) do
+                candidate.attrs = Schema.NormalizeStaffAttrs(candidate.attrs, candidate.job)
+                local job = Catalogs.STAFF_JOBS[candidate.job]
+                local selected = ui.staffRecruitIndex == index
+                local card = UI.Panel {
+                    width = "100%",
+                    padding = { 12, 14 },
+                    flexDirection = "row",
+                    alignItems = "center",
+                    gap = 12,
+                    borderRadius = 14,
+                    backgroundColor = selected and (COLORS.chipSelected or { 255, 150, 172, 255 }) or { 248, 244, 248, 255 },
+                    borderWidth = selected and 2 or 1,
+                    borderColor = selected and (COLORS.primaryPressed or COLORS.primary) or COLORS.line,
+                    onClick = function()
+                        ui.staffRecruitIndex = index
+                        if ctx.RefreshModal then ctx.RefreshModal() end
+                    end,
+                    children = {
+                        UI.Panel {
+                            flexGrow = 1,
+                            flexBasis = 0,
+                            gap = 6,
+                            children = {
+                                UI.Panel {
+                                    flexDirection = "row",
+                                    alignItems = "center",
+                                    gap = 6,
+                                    children = {
+                                        UI.Label {
+                                            text = candidate.name,
+                                            fontSize = 16,
+                                            fontWeight = "bold",
+                                            fontColor = COLORS.text,
+                                            maxLines = 1,
+                                        },
+                                        Chip(UI, COLORS, job and job.label or candidate.job, selected),
+                                        Chip(UI, COLORS, Catalogs.StyleLabel(candidate.style), false),
+                                    },
+                                },
+                                UI.Panel {
+                                    flexDirection = "row",
+                                    alignItems = "center",
+                                    gap = 6,
+                                    children = {
+                                        StaffChip(UI, COLORS, string.format("编曲 %s", AttrGrade(candidate.attrs.arrange)), "attr"),
+                                        StaffChip(UI, COLORS, string.format("旋律 %s", AttrGrade(candidate.attrs.melody)), "attr"),
+                                        StaffChip(UI, COLORS, string.format("歌词 %s", AttrGrade(candidate.attrs.lyric)), "attr"),
+                                    },
+                                },
+                            },
+                        },
+                        UI.Label {
+                            text = "日薪 " .. FormatNumber(candidate.dailySalary),
+                            fontSize = 12,
+                            fontWeight = "bold",
+                            fontColor = COLORS.mintText,
+                            flexShrink = 0,
+                            maxLines = 1,
+                        },
+                    },
+                }
+                table.insert(kids, card)
+            end
+            table.insert(kids, UI.Panel { height = 8 })
+            return UI.Panel { gap = 8, children = kids }
+        end,
+        footer = function(close)
+            return UI_Footer(ctx, {
+                {
+                    text = "取消",
+                    variant = "secondary",
+                    onClick = function() close() end,
+                },
+                {
+                    text = "确认录用",
+                    variant = "primary",
+                    disabled = ui.staffRecruitIndex == nil,
+                    onClick = function()
+                        local index = ui.staffRecruitIndex
+                        if not index then return end
+                        run("HireStaff", { channel = channelId, candidateIndex = index }, function(ok, message)
+                            if ok then
+                                ui.staffRecruitIndex = nil
+                                ui.staffRecruitPool = nil
+                                if ctx.CloseModal then ctx.CloseModal() end
+                                if ctx.Rebuild then ctx.Rebuild() end
+                            else
+                                if ctx.SetNotice then ctx.SetNotice(message or "招聘失败") end
+                                -- 候选池已在服务端失效（如服务器会话重建）：清掉本地展示，让玩家重新开池
+                                if message and string.find(message, "候选人已失效", 1, true) then
+                                    ui.staffRecruitPool = nil
+                                    ui.staffRecruitIndex = nil
+                                    ui.staffRecruitError = message
+                                    if ctx.RefreshModal then ctx.RefreshModal() end
+                                end
+                            end
+                        end)
+                    end,
+                },
+            })
+        end,
+    })
+
+    requestPool()
+end
+
 function M2Pages.BuildProduce(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local run = ctx.RunCommand
@@ -1831,7 +1851,6 @@ function M2Pages.BuildProduce(ctx)
     local producing = CountProducing(sim)
     local staffCount = 0
     for _ in pairs(sim.state.staff) do staffCount = staffCount + 1 end
-    local growth = sim.GetCompanyGrowthSummary and sim:GetCompanyGrowthSummary() or {}
 
     local segs = {
         { id = "team", label = "团队" },
@@ -1914,23 +1933,15 @@ function M2Pages.BuildProduce(ctx)
                 UI.Button {
                     text = "普通招聘\n花费2000", variant = "primary",
                     height = 56, fontSize = 12, flexGrow = 1, borderWidth = 0, borderRadius = 14,
-                    onClick = function() run("HireStaff", { channel = "normal" }) end,
+                    onClick = function() M2Pages.OpenStaffRecruit(ctx, "normal") end,
                 },
                 UI.Button {
                     text = "高级招聘\n花费5000", variant = "primary",
                     height = 56, fontSize = 12, flexGrow = 1, borderWidth = 0, borderRadius = 14,
-                    onClick = function() run("HireStaff", { channel = "advanced" }) end,
+                    onClick = function() M2Pages.OpenStaffRecruit(ctx, "advanced") end,
                 },
             },
         })
-        if not growth.isMaxLevel then
-            table.insert(children, UI.Button {
-                text = string.format("升级工作室 Lv%d → Lv%d · %s",
-                    cap.level or 1, (cap.level or 1) + 1, FormatNumber(growth.nextRequired or 0)),
-                variant = "secondary", height = 40, fontSize = 11, borderWidth = 0, borderRadius = 12,
-                onClick = function() run("UpgradeStudio", {}) end,
-            })
-        end
         local list = StaffList(sim)
         if #list == 0 then
             table.insert(children, UI.Label { text = "还没有制作员工，请先招聘。", fontSize = 11, fontColor = COLORS.caption })
@@ -2033,6 +2044,12 @@ function M2Pages.BuildProduce(ctx)
                         name = def.name,
                         count = item.count,
                         rarity = def.rarity or item.rarity,
+                        tip = def.tip,
+                    }, {
+                        onClick = function(widget)
+                            local l = widget and widget:GetAbsoluteLayoutForHitTest()
+                            Shared.ShowTagTip(def, l or nil)
+                        end,
                     }))
                 end
             end
@@ -2056,7 +2073,7 @@ function M2Pages.BuildProduce(ctx)
                 children = {
                     UI.Label { text = "还没有专辑", fontSize = 16, fontWeight = "bold", fontColor = COLORS.text },
                     UI.Label {
-                        text = "先选组合、把已录音歌曲组进一张盘，封面会在这里收藏。",
+                        text = "先选组合、把歌曲组进一张盘，封面会在这里收藏。",
                         fontSize = 12, fontColor = COLORS.caption, textAlign = "center", whiteSpace = "normal",
                     },
                 },
@@ -2216,18 +2233,7 @@ function M2Pages.BuildProduce(ctx)
                     },
                 },
             }
-            if song.state == "demo_ready" then
-                table.insert(cardKids, UI.Panel {
-                    padding = { 0, 12, 12, 12 },
-                    children = {
-                        UI.Button {
-                            text = "录音入库 · 1.5万 / 4h",
-                            variant = "primary", height = 32, fontSize = 11, borderWidth = 0, borderRadius = 14,
-                            onClick = function() run("StartRecording", { songId = sid }) end,
-                        },
-                    },
-                })
-            end
+            -- 录音入库不在曲库卡片提供：按流程在制作专辑并把歌曲绑定到组合后，去制作室录音棚执行
             table.insert(children, UI.Panel {
                 backgroundColor = COLORS.surface,
                 borderColor = COLORS.line,

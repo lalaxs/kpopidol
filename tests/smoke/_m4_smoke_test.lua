@@ -73,8 +73,8 @@ function Start()
         local mood = sim.state.tags.mood[1]
         assert(mood, "mood tag")
         assert(mood.level == nil and mood.exp == nil, "mood has no level")
-        assert(#Catalogs.GENRE_TAGS == 15 and #Catalogs.THEME_TAGS == 22, "tag pool size")
-        assert(#Catalogs.MOOD_TAGS == 15 and #Catalogs.TEXTURE_TAGS == 12, "mood/texture pool size")
+        assert(#Catalogs.GENRE_TAGS == 10 and #Catalogs.THEME_TAGS == 15, "tag pool size")
+        assert(#Catalogs.MOOD_TAGS == 14 and #Catalogs.TEXTURE_TAGS == 6, "mood/texture pool size")
         assert(#Catalogs.EMERGENCE_RECIPES == 59, "emergence recipe count")
         local desk = Catalogs.MatchEmergence("pop", "first_love", "sweet", "piano")
         assert(desk and desk.name == "课桌情书" and desk.bonus == 14, "desk letter recipe")
@@ -83,14 +83,14 @@ function Start()
         assert(campus and campus.name == "课桌情书", "wider desk letter net")
         local cheer = Catalogs.MatchEmergence("pop", "first_love", "sweet", "vocal_stack")
         assert(cheer and cheer.name == "应援色恋曲" and cheer.bonus == 15, "cheer recipe wins on texture")
-        local finale = Catalogs.MatchEmergence("anthem", "world_tour", "epic", "orchestra")
-        assert(finale and finale.name == "终章烟火" and finale.bonus == 19, "finale fireworks")
+        local finale = Catalogs.MatchEmergence("rock", "festival", "epic", "strings")
+        assert(finale and finale.name == "安可烟火" and finale.bonus == 19, "encore fireworks")
         local loveBias = Catalogs.TagDimBias(Catalogs.FindTagDef("theme", "first_love"))
         local breakupBias = Catalogs.TagDimBias(Catalogs.FindTagDef("theme", "breakup"))
         assert(loveBias.lyric == breakupBias.lyric, "themes differ by shape not power")
         assert(loveBias.hook > breakupBias.hook and breakupBias.arrange > loveBias.arrange, "first love vs breakup split")
-        local folkBias = Catalogs.TagDimBias(Catalogs.FindTagDef("genre", "folk"))
-        assert(folkBias.melody == 4 and folkBias.lyric == 3, "rare only nudges existing dims")
+        local jazzBias = Catalogs.TagDimBias(Catalogs.FindTagDef("genre", "jazz"))
+        assert(jazzBias.arrange == 4 and jazzBias.melody == 3, "rare only nudges existing dims")
         local scored = Catalogs.ScoreSongDims({
             genreId = "pop",
             themeId = "first_love",
@@ -114,10 +114,10 @@ function Start()
         local staffDelta = staffOnly.dims.lyric - scored.dims.lyric
         assert(staffDelta >= 10 and staffDelta <= 14, "staff is the competence floor")
         local noRecipe = Catalogs.ScoreSongDims({
-            genreId = "folk",
-            themeId = "club",
-            moodId = "sweet",
-            textureId = "glitch",
+            genreId = "hiphop",
+            themeId = "summer",
+            moodId = "melancholy",
+            textureId = "piano",
             tier = 2,
             staff = { melody = 60, lyric = 60, arrange = 60, hook = 60 },
             random = function() return 0 end,
@@ -126,7 +126,7 @@ function Start()
         assert(scored.dims.lyric > noRecipe.dims.lyric, "emergence is extra not required")
         assert(Schema.ClassifySong({ melody = 80, lyric = 80, arrange = 80, hook = 80 }) == "balanced", "balanced class")
         assert(Schema.ClassifySong({ melody = 40, lyric = 40, arrange = 40, hook = 40 }) == "filler", "filler class")
-        assert(Schema.ClassifySong({ melody = 50, lyric = 78, arrange = 50, hook = 50 }) == "lyricLead", "lyric lead class")
+        assert(Schema.ClassifySong({ melody = 60, lyric = 78, arrange = 60, hook = 60 }) == "lyricLead", "lyric lead class")
 
         -- 取可用词条
         local function pick(axis)

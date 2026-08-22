@@ -119,9 +119,27 @@ function GroupService.CreateGroup(sim, payload)
             return Shared.Fail("已有同名组合：" .. name)
         end
     end
+    -- 组合数量上限随办公室等级提升
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    local groupCapCount = RoomService.GetGroupCap(sim.state)
+    local groupCount = 0
+    for _ in pairs(sim.state.groups or {}) do groupCount = groupCount + 1 end
+    if groupCount >= groupCapCount then
+        return Shared.Fail(string.format("组合数量已达上限（%d 个），升级办公室可组建更多组合", groupCapCount))
+    end
     local memberIds = payload.memberIds or {}
     if #memberIds < 1 then return Shared.Fail("至少选择 1 名成员") end
-    if #memberIds > 5 then return Shared.Fail("人数上限 5") end
+    -- 组合规模上限随公司等级提升
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    local groupCap = CompanyGrowthService.GroupSizeCap(CompanyGrowthService.NormalizeState(sim).level)
+    if #memberIds > groupCap then
+        if groupCap == 5 then
+            return Shared.Fail("人数上限 5，公司 Lv.5 可扩至 6 人")
+        elseif groupCap == 6 then
+            return Shared.Fail("人数上限 6，公司 Lv.12 可扩至 7 人")
+        end
+        return Shared.Fail("人数上限 7，已达最大规模")
+    end
 
     local rawRoles = payload.roles or {}
     local roles = Schema.NormalizeGroupRoles and Schema.NormalizeGroupRoles(rawRoles) or rawRoles
@@ -150,6 +168,7 @@ function GroupService.CreateGroup(sim, payload)
         groupStyle = payload.groupStyle or "pure",
         roles = roles,
         groupFans = 0,
+        dedicatedFans = 0, -- 专属团粉盘：组合粉 = 成员个人粉之和 + 团粉盘
         fanHeat = 0,
         activityCooldown = {},
         debuted = false,
@@ -160,6 +179,7 @@ function GroupService.CreateGroup(sim, payload)
         local idol = sim.state.idols[idolId]
         idol.groupId = group.id
         idol.roomId = "practice_1"
+        idol.studioZone = nil
     end
     RecomputeChemistry(sim.state, group)
 
@@ -203,24 +223,34 @@ function GroupService.AddGroupMember(sim, payload)
             return Shared.Fail("进行中的发行计划期间不可加人")
         end
     end
-    if #(group.memberIds or {}) >= 5 then return Shared.Fail("人数上限 5") end
+    if #(group.memberIds or {}) >= 5 then
+        -- 组合规模上限随公司等级提升
+        local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+        local groupCap = CompanyGrowthService.GroupSizeCap(CompanyGrowthService.NormalizeState(sim).level)
+        if #(group.memberIds or {}) >= groupCap then
+            if groupCap == 5 then
+                return Shared.Fail("人数上限 5，公司 Lv.5 可扩至 6 人")
+            elseif groupCap == 6 then
+                return Shared.Fail("人数上限 6，公司 Lv.12 可扩至 7 人")
+            end
+            return Shared.Fail("人数上限 7，已达最大规模")
+        end
+    end
     local idol = sim.state.idols[payload.idolId]
     if not idol then return Shared.Fail("成员不存在") end
     if idol.groupId then return Shared.Fail(idol.name .. " 已在其他组合") end
 
     local fee = 0
-    local repLoss = 0
     if group.debuted then
         fee = 35000
-        repLoss = 2
         if sim.state.resources.cash < fee then return Shared.Fail("出道后加人需费用 " .. tostring(fee)) end
         sim.state.resources.cash = sim.state.resources.cash - fee
-        sim.state.resources.reputation = MathUtil.Clamp((sim.state.resources.reputation or 0) - repLoss, 0, 999)
     end
 
     table.insert(group.memberIds, idol.id)
     idol.groupId = group.id
     idol.roomId = "practice_1"
+    idol.studioZone = nil
     group.form = Schema.DetectForm(CollectGenders(sim.state, group.memberIds))
     RecomputeChemistry(sim.state, group)
     Shared.PushNotice(sim.state, string.format("%s 加入 %s%s", idol.name, group.name, fee > 0 and (" · 费用 " .. fee) or ""))
@@ -252,14 +282,15 @@ function GroupService.RemoveGroupMember(sim, payload)
         fee = 35000
         if sim.state.resources.cash < fee then return Shared.Fail("出道后换人需费用 " .. tostring(fee)) end
         sim.state.resources.cash = sim.state.resources.cash - fee
-        sim.state.resources.reputation = MathUtil.Clamp((sim.state.resources.reputation or 0) - 4, 0, 999)
-        group.groupFans = MathUtil.Round((group.groupFans or 0) * 0.92)
+        -- 专属团粉盘随成员离开缩水（组合粉 = 成员个人粉之和 + 团粉盘）
+        group.dedicatedFans = MathUtil.Round((group.dedicatedFans or 0) * 0.92)
     end
 
     local idol = sim.state.idols[idolId]
     if idol then
         idol.groupId = nil
         idol.roomId = "office"
+        idol.studioZone = nil
     end
     -- 清理担当
     if group.roles then group.roles[idolId] = nil end
@@ -291,13 +322,13 @@ function GroupService.DisbandGroup(sim, payload)
         fee = 35000
         if sim.state.resources.cash < fee then return Shared.Fail("出道后解散需费用 " .. tostring(fee)) end
         sim.state.resources.cash = sim.state.resources.cash - fee
-        sim.state.resources.reputation = MathUtil.Clamp((sim.state.resources.reputation or 0) - 4, 0, 999)
     end
     for _, idolId in ipairs(group.memberIds or {}) do
         local idol = sim.state.idols[idolId]
         if idol then
             idol.groupId = nil
             idol.roomId = "office"
+            idol.studioZone = nil
         end
     end
     local name = group.name

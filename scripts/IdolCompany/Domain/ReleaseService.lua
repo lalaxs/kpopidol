@@ -29,7 +29,8 @@ function ReleaseService.CancelReleasePlan(sim, payload)
         local song = sim.state.songs[songId]
         if song and song.ownerReleaseId == release.id then
             song.ownerReleaseId = nil
-            song.state = "library_idle"
+            -- 已录音的回到曲库空闲；未录音的（组盘后尚未录音）回到 demo 就绪等待录音
+            song.state = song.recordedAt and "library_idle" or "demo_ready"
         end
     end
     unlock(release.titleSongId)
@@ -102,6 +103,9 @@ function ReleaseService.PublishRelease(sim, payload)
     local label = kind == "debut" and "出道公开" or "回归公开"
     Shared.PushNotice(sim.state, string.format("%s成功：《%s》进入 %d 天回归期（粉丝激情 %d → 销量 +%d%%）",
         label, release.title, release.windowDays, heatBonus.heatSpent or 0, heatBonus.salesPct or 0))
+    -- 模拟微博社区：公开瞬间发公司微博 + 网友评论 + 热搜
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    WeiboService.OnReleasePublished(sim, release)
     sim:_SyncLegacyViews()
     return Shared.Ok(label .. "成功", release)
 end

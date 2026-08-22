@@ -17,6 +17,7 @@ function LocalCompanySession.New(simulation, profileStore, rankingOptions)
     self.saveDirty = false
     self.saveElapsed = 0
     self.saveInterval = 15
+    self.saveFailStreak = 0
     return self
 end
 
@@ -48,19 +49,22 @@ end
 function LocalCompanySession:LoadOrBootstrap()
     local data, errorCode = self.repository:Load()
     if not data then
-        self.simulation:BootstrapNewGame({ debugSeed = true })
+        self.simulation:BootstrapNewGame({ debugSeed = false })
+        self.simulation:MaybeDailyLogin()
         self.saveDirty = true
-        return false, "未恢复经营存档：" .. tostring(errorCode) .. "，已创建调试种子新档。"
+        return false, "未恢复经营存档：" .. tostring(errorCode) .. "，已创建正式新档。"
     end
     local ok, message = self.simulation:ImportSaveData(data)
     if ok then
+        self.simulation:MaybeDailyLogin()
         local groups = self.simulation.GetGroups and self.simulation:GetGroups() or {}
         print(string.format("[SAVE] 本地经营档已恢复 groups=%d", #groups))
         return true, message
     end
-    self.simulation:BootstrapNewGame({ debugSeed = true })
+    self.simulation:BootstrapNewGame({ debugSeed = false })
+    self.simulation:MaybeDailyLogin()
     self.saveDirty = true
-    return false, "经营存档恢复失败：" .. tostring(message) .. "，已重建调试种子。"
+    return false, "经营存档恢复失败：" .. tostring(message) .. "，已重建正式新档。"
 end
 
 local IMMEDIATE_SAVE_COMMANDS = {
@@ -91,7 +95,18 @@ function LocalCompanySession:Update(rawDelta)
     self.saveElapsed = self.saveElapsed + delta
     local saved = false
     if self.saveDirty and self.saveElapsed >= self.saveInterval then
+        -- 无论成败都重置计时器：失败时若继续累加，saveDirty 保持 true，下一帧就会再次保存，
+        -- 形成每帧重试热循环（存档文件被清除/损坏时每帧打开失败，刷爆引擎错误日志）。
+        self.saveElapsed = 0
         saved = self:Save(false)
+        if saved then
+            self.saveFailStreak = 0
+            self.saveInterval = 15
+        else
+            -- 连续失败按 15s→30s→60s…最长 10 分钟退避，避免反复打开存档文件刷错误
+            self.saveFailStreak = (self.saveFailStreak or 0) + 1
+            self.saveInterval = math.min(600, 15 * (2 ^ self.saveFailStreak))
+        end
     end
     return delta, changed, saved
 end

@@ -14,6 +14,12 @@ _uploads/
 *.crswap
 .DS_Store
 
+# Local scratch / debug artifacts
+screenshots/
+contact_sheet.png
+grid_ref.png
+idol_lab_save_v2.json
+
 # OSS util
 .ossutil_checkpoint/
 ossutil_output/

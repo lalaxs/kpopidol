@@ -1,6 +1,6 @@
 --[[
   IDOL LAB SimulationFacade — 编排入口
-  领域命令已下沉 Domain/*Service；本文件保留编排 / 只读 API / Legacy shim
+  领域命令已下沉 Domain/*Service；本文件保留编排与只读 API。
 ]]
 
 local Id = require("IdolCompany.Core.Id")
@@ -19,8 +19,11 @@ local RecruitService = require("IdolCompany.Domain.RecruitService")
 local GroupService = require("IdolCompany.Domain.GroupService")
 local PracticeService = require("IdolCompany.Domain.PracticeService")
 local CompanyService = require("IdolCompany.Domain.CompanyService")
+local ConditionService = require("IdolCompany.Domain.ConditionService")
 local RankingService = require("IdolCompany.Domain.RankingService")
 local ActivityService = require("IdolCompany.Domain.ActivityService")
+local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+local StarLightService = require("IdolCompany.Domain.StarLightService")
 
 local SimulationFacade = {}
 SimulationFacade.__index = SimulationFacade
@@ -60,12 +63,13 @@ function SimulationFacade:_SyncLegacyViews()
     -- 仅保留仍被入口/榜单兼容读取的轻量字段；场景小人请用 GetIdols()
     local state = self.state
     if not state then return end
+    -- 公司粉丝 = 全员个人粉之和；组合粉 = 成员个人粉之和 + 专属团粉盘（派生值）
+    Shared.SyncCompanyFans(self)
+    Shared.SyncGroupFans(self)
     self.companyName = state.name
-    self.notice = state.notice
     local res = state.resources or {}
     self.cash = res.cash
     self.fans = res.fans
-    self.reputation = res.reputation
     self.inspiration = res.inspiration
 end
 
@@ -121,35 +125,25 @@ function SimulationFacade:ImportSaveData(data)
         return false, "存档无效"
     end
     if data.version ~= Schema.STATE_VERSION then
-        return false, "旧存档已作废，请开新档（需要 version=2）"
+        return false, "存档版本不匹配，请开新档"
     end
     self.state = data
+    self.state.resources = self.state.resources or {}
+    self.state.resources.reputation = nil
+    for _, release in pairs(self.state.releases or {}) do
+        for _, show in ipairs((release.promo and release.promo.shows) or {}) do
+            show.reputation = nil
+        end
+    end
     if not self.state.lastTickAt then
         self.state.lastTickAt = self.state.now or Time.Now()
     end
-    self.state.albums = self.state.albums or {}
+    StarLightService.NormalizeState(self.state)
     if Schema.NormalizeKeyedCollections then
         Schema.NormalizeKeyedCollections(self.state)
-    elseif Schema.NormalizeGroups then
-        Schema.NormalizeGroups(self.state)
-    end
-    if Schema.NormalizeTagInventory then
-        self.state.tags = Schema.NormalizeTagInventory(self.state.tags)
-    end
-    for _, song in pairs(self.state.songs or {}) do
-        Schema.NormalizeSongRecord(song)
-    end
-    if StaffService.NormalizeState then
-        StaffService.NormalizeState(self)
-    end
-    if ActivityService.NormalizeState then
-        ActivityService.NormalizeState(self)
-    end
-    if PracticeService.NormalizeRoomOccupancy then
-        PracticeService.NormalizeRoomOccupancy(self.state)
     end
     self:_SyncLegacyViews()
-    return true, "已加载新规则存档"
+    return true, "已加载经营存档"
 end
 
 function SimulationFacade:GetState()
@@ -160,8 +154,19 @@ function SimulationFacade:GetResources()
     return self.state.resources
 end
 
-function SimulationFacade:GetNotice()
-    return self.state.notice
+--- 星光只读信息（余额/兑换状态/获取配置）
+function SimulationFacade:GetStarLightInfo()
+    return StarLightService.GetInfo(self)
+end
+
+--- 每日登录奖励（现实日期）：加载/引导时调用，跨天自动发放
+function SimulationFacade:MaybeDailyLogin()
+    return StarLightService.MaybeDailyLogin(self)
+end
+
+--- 资金兑换星光（每日限量）
+function SimulationFacade:ExchangeStarlight(payload)
+    return StarLightService.Exchange(self)
 end
 
 function SimulationFacade:GetIdols()
@@ -180,8 +185,16 @@ function SimulationFacade:GetReleases()
     return GetReleaseList(self.state)
 end
 
+-- 可组盘的空闲歌曲：已录音空闲曲 + 制作完待录音的 demo 曲（录音在组盘后于制作室进行）
 function SimulationFacade:GetIdleSongs()
-    return GetSongList(self.state, "library_idle")
+    local list = {}
+    for _, song in pairs(self.state.songs or {}) do
+        if song.state == "library_idle" or song.state == "demo_ready" then
+            table.insert(list, song)
+        end
+    end
+    table.sort(list, function(a, b) return tostring(a.title) < tostring(b.title) end)
+    return list
 end
 
 function SimulationFacade:GetAlbums(filterState)
@@ -349,6 +362,72 @@ function SimulationFacade:GetRankings()
     return RankingService.GetRankings(self)
 end
 
+--- 音源榜（实时/日/周）
+function SimulationFacade:GetMusicCharts()
+    local MusicChartService = require("IdolCompany.Domain.MusicChartService")
+    return MusicChartService.GetCharts(self)
+end
+
+--- 回归档案：已结算（ended）的历次发行，按结束时间倒序。
+function SimulationFacade:GetReleaseArchive()
+    local items = {}
+    for _, release in pairs(self.state.releases or {}) do
+        if release.state == "ended" and release.summary then
+            table.insert(items, release)
+        end
+    end
+    table.sort(items, function(a, b)
+        return (a.summary.endedAt or a.summary.publishedAt or 0) > (b.summary.endedAt or b.summary.publishedAt or 0)
+    end)
+    return items
+end
+
+--- 模拟微博社区：热搜榜（按热度降序，带 rank）
+function SimulationFacade:GetWeiboHot()
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    return WeiboService.GetHotSearch(self)
+end
+
+--- 模拟微博社区：公司微博流（新的在前）
+function SimulationFacade:GetWeiboPosts()
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    return WeiboService.GetPosts(self)
+end
+
+--- 模拟微博社区：按发行计划定位微博
+function SimulationFacade:GetWeiboPostByRelease(releaseId)
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    return WeiboService.FindPostByRelease(self, releaseId)
+end
+
+--- 模拟微博社区：热搜话题讨论（无关联微博的热搜点击后展示）
+function SimulationFacade:EnsureWeiboTopicThread(item)
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    return WeiboService.EnsureTopicThread(self, item)
+end
+
+--- 模拟微博社区：微博评论区补足到至少 minCount 条（打开弹窗时调用）
+function SimulationFacade:EnsureWeiboPostComments(post, minCount)
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    return WeiboService.EnsurePostComments(self, post, minCount)
+end
+
+--- 模拟微博社区：查询某偶像当前在榜的个人趋势（心情变化来源，供档案弹窗 tips）
+function SimulationFacade:GetIdolTrends(idolId)
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    return WeiboService.GetIdolTrends(self, idolId)
+end
+
+--- 挂载事件热搜提交器：多人服务端用它把事件热搜提交到全局共享榜；
+--- 未挂载时（单机）事件热搜落到本地榜。
+function SimulationFacade:SetHotSubmitter(submitFn)
+    self._hotSubmitter = submitFn
+end
+
+function SimulationFacade:GetHotSubmitter()
+    return self._hotSubmitter
+end
+
 
 function SimulationFacade:_EnsureRankingNpcs()
     return RankingService.EnsureRankingNpcs(self)
@@ -416,10 +495,13 @@ function SimulationFacade:_Advance(dt)
     local dayKey = Time.DayKey(state.now)
     if dayKey ~= state.dayKey then
         CompanyService.DayRollover(self, dayKey)
+        -- 连续在线跨天：按现实日期补发每日登录星光
+        StarLightService.MaybeDailyLogin(self)
     end
 
-    -- 自然恢复 / 伤病
+    -- 状态推进：空闲无自动恢复；体力/心情低 → 健康流失 → 退圈
     CompanyService.AdvanceIdleRecovery(self, hours)
+    ConditionService.AdvanceCondition(self, hours)
 
     -- 练习日程
     PracticeService.AdvanceSchedules(self, dt)
@@ -451,6 +533,21 @@ function SimulationFacade:_Advance(dt)
             end
         end
     end
+
+    -- 模拟微博社区：趋势效果结算（每 10 分钟）+ 热搜热度衰减 + 微博互动推进（评论/点赞/转发持续增长）
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    state.weibo = state.weibo or {}
+    state.weibo._trendAcc = (state.weibo._trendAcc or 0) + dt
+    if state.weibo._trendAcc >= 600 then
+        state.weibo._trendAcc = state.weibo._trendAcc - 600
+        WeiboService.SettleTrendEffects(self)
+    end
+    WeiboService.AdvancePosts(self, hours)
+    WeiboService.DecayHot(self, hours)
+
+    -- 公司粉丝 = 全员个人粉之和；组合粉 = 成员个人粉之和 + 专属团粉盘（派生值，变动后同步）
+    Shared.SyncCompanyFans(self)
+    Shared.SyncGroupFans(self)
 end
 
 
@@ -517,6 +614,71 @@ function SimulationFacade:DebugAddPrep(payload)
 end
 
 
+function SimulationFacade:DebugSetCompanyLevel(payload)
+    return CompanyService.DebugSetCompanyLevel(self, payload)
+end
+
+
+function SimulationFacade:DebugFinishAlbum(payload)
+    return CompanyService.DebugFinishAlbum(self, payload)
+end
+
+
+function SimulationFacade:DebugSkipTraining(payload)
+    payload = payload or {}
+    local count = PracticeService.SkipActiveSchedules(self)
+    Shared.PushNotice(self.state, count > 0
+        and ("调试：已完成 " .. count .. " 项练习/休息日程。")
+        or "调试：没有进行中的练习/休息日程。")
+    self:_SyncLegacyViews()
+    return Shared.Ok("训练已跳过", { count = count })
+end
+
+
+function SimulationFacade:DebugAddCash(payload)
+    return CompanyService.DebugAddCash(self, payload)
+end
+
+
+function SimulationFacade:DebugFinishMusicVideo(payload)
+    return CompanyService.DebugFinishMusicVideo(self, payload)
+end
+
+
+function SimulationFacade:DebugFinishSongProduction(payload)
+    return CompanyService.DebugFinishSongProduction(self, payload)
+end
+
+
+--- 调试：立即结算已报名或进行中的舞台（跳过等待），按 programId 或 showId 定位最早一场。
+function SimulationFacade:DebugSettleShow(payload)
+    payload = payload or {}
+    local programId = payload.programId
+    local showId = payload.showId
+    local target
+    for _, release in pairs(self.state.releases or {}) do
+        for _, show in ipairs((release.promo and release.promo.shows) or {}) do
+            if (show.status == "booked" or show.status == "live")
+                and (showId == nil or show.id == showId)
+                and (programId == nil or PromotionService.ProgramIdOf(show) == programId) then
+                if not target or (show.startAt or 0) < (target.show.startAt or 0) then
+                    target = { release = release, show = show }
+                end
+            end
+        end
+    end
+    if not target then
+        return Shared.Fail("没有找到已报名或进行中的舞台")
+    end
+    if target.show.status == "booked" then
+        PromotionService.StartShow(self, target.release, target.show)
+    end
+    local ShowEventService = require("IdolCompany.Domain.ShowEventService")
+    ShowEventService.Finish(self, target.show)
+    PromotionService.SettleShow(self, target.release, target.show)
+    self:_SyncLegacyViews()
+    return Shared.Ok("舞台已结算：" .. (target.show.name or "节目"), target.show.result)
+end
 
 
 function SimulationFacade:GetAudition()
@@ -614,6 +776,11 @@ end
 
 function SimulationFacade:EndPromoWindow(payload)
     return PromotionService.EndPromoWindow(self, payload)
+end
+
+
+function SimulationFacade:CloseRelease(payload)
+    return PromotionService.CloseRelease(self, payload)
 end
 
 
@@ -715,6 +882,40 @@ function SimulationFacade:GetEligibleShowAlbums(groupId)
 end
 
 
+--- 某节目（打歌/综艺/电台）下玩家已报名或进行中的场次，按开演时间升序。
+function SimulationFacade:GetProgramBookings(programId)
+    local items = {}
+    if not programId then return items end
+    for _, release in pairs(self.state.releases or {}) do
+        for _, show in ipairs((release.promo and release.promo.shows) or {}) do
+            if (show.status == "booked" or show.status == "live") and PromotionService.ProgramIdOf(show) == programId then
+                local group = (show.bookedGroupId and self.state.groups[show.bookedGroupId])
+                    or self.state.groups[release.groupId]
+                -- 单人参与：报名行展示成员名
+                local memberName = nil
+                if show.bookedMemberId then
+                    local idol = self.state.idols[show.bookedMemberId]
+                    memberName = idol and idol.name
+                end
+                table.insert(items, {
+                    showId = show.id,
+                    releaseId = release.id,
+                    startAt = show.startAt,
+                    slotLabel = show.slotLabel,
+                    weekday = show.weekday,
+                    groupName = group and group.name or "",
+                    memberName = memberName,
+                    fee = show.feePaid or show.fee,
+                    status = show.status,
+                })
+            end
+        end
+    end
+    table.sort(items, function(a, b) return (a.startAt or 0) < (b.startAt or 0) end)
+    return items
+end
+
+
 function SimulationFacade:StartPractice(payload)
     return PracticeService.StartPractice(self, payload)
 end
@@ -727,12 +928,12 @@ function SimulationFacade:GetActiveRoomSchedule(roomId)
     return PracticeService.GetActiveRoomSchedule(self.state, roomId)
 end
 
-function SimulationFacade:GetRoomOccupants(roomId)
-    return PracticeService.GetRoomOccupants(self.state, roomId)
+function SimulationFacade:GetRoomOccupants(roomId, studioZone)
+    return PracticeService.GetRoomOccupants(self.state, roomId, studioZone)
 end
 
-function SimulationFacade:GetRoomOccupantIds(roomId)
-    return PracticeService.GetRoomOccupantIds(self.state, roomId)
+function SimulationFacade:GetRoomOccupantIds(roomId, studioZone)
+    return PracticeService.GetRoomOccupantIds(self.state, roomId, studioZone)
 end
 
 function SimulationFacade:GetPreparingReleasesForIdols(idolIds)
@@ -778,6 +979,10 @@ end
 
 
 
+function SimulationFacade:StartStaffRecruit(payload)
+    return StaffService.StartStaffRecruit(self, payload)
+end
+
 function SimulationFacade:HireStaff(payload)
     return StaffService.HireStaff(self, payload)
 end
@@ -790,6 +995,47 @@ end
 
 function SimulationFacade:UpgradeStudio(payload)
     return StaffService.UpgradeStudio(self, payload)
+end
+
+
+-- ===== 房间升级体系 =====
+
+--- 升级房间（办公室/练习室/制作室/休息室/教学室）
+function SimulationFacade:UpgradeRoom(payload)
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    return RoomService.UpgradeRoom(self, payload)
+end
+
+-- ===== 房间装修系统 =====
+
+--- 摆放装饰（首次摆放自动购买，扣资金）
+function SimulationFacade:PlaceDecor(payload)
+    local DecorService = require("IdolCompany.Domain.DecorService")
+    return DecorService.PlaceDecor(self, payload)
+end
+
+--- 收起装饰（物品保留在仓库）
+function SimulationFacade:RemoveDecor(payload)
+    local DecorService = require("IdolCompany.Domain.DecorService")
+    return DecorService.RemoveDecor(self, payload)
+end
+
+--- 装修面板数据（槽位/仓库/商店/增益汇总）
+function SimulationFacade:GetDecorOverview(roomId)
+    local DecorService = require("IdolCompany.Domain.DecorService")
+    return DecorService.GetDecorOverview(self, roomId)
+end
+
+--- 房间等级概要（升级行展示）
+function SimulationFacade:GetRoomInfo(roomId)
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    return RoomService.GetRoomInfo(self, roomId)
+end
+
+--- 房间升级信息（升级弹窗：条件 + 效果对比）
+function SimulationFacade:GetRoomUpgradeInfo(roomId)
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    return RoomService.GetUpgradeInfo(self, roomId)
 end
 
 
@@ -888,13 +1134,41 @@ function SimulationFacade:GetCompanyGrowthSummary()
     return {
         level = cap.level or 1,
         name = "工作室",
-        reputation = self.state.resources.reputation,
         isMaxLevel = (cap.level or 1) >= (cap.maxLevel or 3),
         nextRequired = cap.nextFee or 0,
         staffSlots = cap.staffSlots,
+        baseStaffSlots = cap.baseStaffSlots,
+        staffSlotsFromLevel = cap.staffSlotsFromLevel,
         produceSlots = cap.produceSlots,
         staffCount = cap.staffCount,
+        companyLevel = cap.companyLevel,
     }
+end
+
+--- 公司等级/经验/评级完整信息（供 UI）
+function SimulationFacade:GetCompanyGrowth()
+    return CompanyGrowthService.GetInfo(self)
+end
+
+--- 公司等级解锁清单（供 UI）
+function SimulationFacade:GetCompanyUnlocks()
+    return CompanyGrowthService.GetUnlocks(self)
+end
+
+--- 单个情绪解锁信息（供词条页面弹窗展示）
+function SimulationFacade:GetMoodUnlockInfo(payload)
+    local moodId = payload and payload.moodId
+    return CompanyGrowthService.MoodUnlockInfo(self, moodId)
+end
+
+--- 花资金解锁情绪（公司等级达标 + 资金充足）
+function SimulationFacade:UnlockMood(payload)
+    return CompanyGrowthService.UnlockMood(self, payload)
+end
+
+--- 公司评级信息（供 UI）
+function SimulationFacade:GetCompanyRating()
+    return CompanyGrowthService.GetRating(self)
 end
 
 function SimulationFacade:GetDepartmentUpgradeOptions()
@@ -903,8 +1177,14 @@ end
 
 function SimulationFacade:GetMemberStatus(member)
     if not member then return "未知", "" end
-    if (member.fatigue or 0) >= 75 then return "疲劳", "建议休息" end
-    if (member.mood or 100) < 40 then return "情绪低落", "建议休息" end
+    if member.status == "retired" then return "已退圈", "健康崩溃退出团体" end
+    local cond = member.condition or {}
+    local health = tonumber(cond.health) or 100
+    local stamina = tonumber(cond.stamina) or 100
+    local mood = tonumber(cond.mood) or 100
+    if health <= 30 then return "健康告急", "尽快休息或用道具恢复，否则将退圈" end
+    if stamina <= 20 then return "透支", "建议安排休息" end
+    if mood < 40 then return "情绪低落", "建议安排休息" end
     return "状态良好", "可安排练习"
 end
 

@@ -7,7 +7,28 @@
 
   "groups": {
     "default": [
-      "**"
+      "scripts/*.lua",
+      "scripts/**/*.lua",
+      "scripts/*.xml",
+      "scripts/**/*.xml",
+      "scripts/*.json",
+      "scripts/**/*.json",
+      "scripts/*.png",
+      "scripts/**/*.png",
+      "scripts/*.jpg",
+      "scripts/**/*.jpg",
+      "scripts/*.jpeg",
+      "scripts/**/*.jpeg",
+      "scripts/*.ogg",
+      "scripts/**/*.ogg",
+      "scripts/*.wav",
+      "scripts/**/*.wav",
+      "scripts/*.mp3",
+      "scripts/**/*.mp3",
+      "scripts/*.ttf",
+      "scripts/**/*.ttf",
+      "image/decor/*.png",
+      "image/decor/**/*.png"
     ]
   }
 }

@@ -22,11 +22,21 @@ function RecruitService.StartAudition(sim, payload)
     local tierId = payload.tier or "normal"
     local tier = Catalogs.AUDITION[tierId]
     if not tier then return Shared.Fail("未知试镜档位") end
-    if sim.state.resources.cash < tier.fee then
-        return Shared.Fail("资金不足，开场费 " .. tostring(tier.fee))
+    -- 公司等级门槛：高级/星级试镜需先提升公司等级
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    local unlockLevel = CompanyGrowthService.AuditionUnlockLevel(tierId)
+    local companyLevel = CompanyGrowthService.NormalizeState(sim).level
+    if companyLevel < unlockLevel then
+        return Shared.Fail(string.format("%s需公司等级 Lv.%d（当前 Lv.%d），多做活动/回归提升公司等级",
+            tier.label, unlockLevel, companyLevel))
     end
-
-    sim.state.resources.cash = sim.state.resources.cash - tier.fee
+    -- 开场费改收星光（招募专用货币），签约费仍为资金
+    local starFee = tonumber(tier.starFee) or 0
+    local StarLightService = require("IdolCompany.Domain.StarLightService")
+    if StarLightService.GetBalance(sim.state) < starFee then
+        return Shared.Fail(string.format("星光不足，开场费 %d 星光（当前 %d）", starFee, StarLightService.GetBalance(sim.state)))
+    end
+    StarLightService.Spend(sim.state, starFee)
     local cards = {}
     for i = 1, 9 do
         local idol = Schema.CreateIdol({
@@ -47,12 +57,12 @@ function RecruitService.StartAudition(sim, payload)
     sim.state.audition = {
         active = true,
         tier = tierId,
-        feePaid = tier.fee,
+        feePaid = starFee,
         cards = cards,
         signedCount = 0,
         startedAt = sim.state.now,
     }
-    Shared.PushNotice(sim.state, string.format("开启%s：已付开场费 %d，9 张卡全开可见", tier.label, tier.fee))
+    Shared.PushNotice(sim.state, string.format("开启%s：已付开场费 %d 星光，9 张卡全开可见", tier.label, starFee))
     sim:_SyncLegacyViews()
     return Shared.Ok("试镜已开启", sim.state.audition)
 end
@@ -66,6 +76,15 @@ function RecruitService.SignTrainee(sim, payload)
     local card = audition.cards[index]
     if card.signed then return Shared.Fail("该候选人已签约") end
     if card.dismissed then return Shared.Fail("该候选人已离场") end
+
+    -- 偶像在册上限随办公室等级提升
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    local idolCap = RoomService.GetIdolCap(sim.state)
+    local idolCount = 0
+    for _ in pairs(sim.state.idols or {}) do idolCount = idolCount + 1 end
+    if idolCount >= idolCap then
+        return Shared.Fail(string.format("在册成员已达上限（%d 人），升级办公室可扩充上限", idolCap))
+    end
 
     local fee = card.signingFee or card.candidate.signingFeePaid or 0
     if sim.state.resources.cash < fee then

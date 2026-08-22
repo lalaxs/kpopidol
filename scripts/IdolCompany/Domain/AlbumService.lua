@@ -48,16 +48,25 @@ local function UnlockSongsToIdle(sim, album)
         if song and song.ownerAlbumId == album.id then
             song.ownerAlbumId = nil
             song.ownerReleaseId = nil
-            song.state = "library_idle"
+            -- 已录音的回到曲库空闲；未录音的（制作完未录音就组盘）回到 demo 就绪继续等待录音
+            song.state = song.recordedAt and "library_idle" or "demo_ready"
         end
     end
+end
+
+-- 组盘候选：已录音的空闲曲或制作完待录音的 demo 曲（录音在组盘后于制作室进行）
+local function SongAvailableForAlbum(song)
+    return song ~= nil
+        and (song.state == "library_idle" or song.state == "demo_ready")
+        and not song.ownerAlbumId
+        and not song.ownerReleaseId
 end
 
 local function ValidateTrackPicks(sim, typeDef, titleSongId, bsideSongIds)
     if not titleSongId then return Shared.Fail("必须指定主打") end
     local titleSong = sim.state.songs[titleSongId]
-    if not titleSong or titleSong.state ~= "library_idle" then
-        return Shared.Fail("主打必须是空闲已录曲")
+    if not SongAvailableForAlbum(titleSong) then
+        return Shared.Fail("主打必须为空闲曲目（可未录音，组盘后录音）")
     end
     if titleSong.ownerAlbumId or titleSong.ownerReleaseId then
         return Shared.Fail("主打已被占用")
@@ -71,7 +80,7 @@ local function ValidateTrackPicks(sim, typeDef, titleSongId, bsideSongIds)
     for _, songId in ipairs(bsideSongIds) do
         if songId == titleSongId then return Shared.Fail("主打不能同时作为 B-side") end
         local song = sim.state.songs[songId]
-        if not song or song.state ~= "library_idle" or song.ownerAlbumId or song.ownerReleaseId then
+        if not SongAvailableForAlbum(song) then
             return Shared.Fail("B-side 曲不可用")
         end
     end
@@ -184,6 +193,9 @@ function AlbumService.StartAlbumRelease(sim, payload)
         local current = sim.state.releases[group.currentReleaseId]
         if current.state == "preparing" or current.state == "published" then
             return Shared.Fail("该团已有进行中的发行计划")
+        end
+        if current.state == "ended" then
+            return Shared.Fail("请先查看报告并结束本轮回归结算")
         end
     end
 

@@ -15,22 +15,22 @@ Catalogs.STYLE_LABEL = {
 }
 
 Catalogs.TRAITS = {
-    stage_monster = { id = "stage_monster", label = "舞台怪物", rare = true },
-    fragile = { id = "fragile", label = "弱不禁风", rare = false },
-    everyman = { id = "everyman", label = "路人缘", rare = false },
-    diehard = { id = "diehard", label = "死忠磁铁", rare = true },
+    stage_monster = { id = "stage_monster", label = "舞台怪物", rare = true, desc = "天生的舞台王者，舞台完成度 +8%。" },
+    fragile = { id = "fragile", label = "弱不禁风", rare = false, desc = "体能偏弱，练习体力/心情损耗 +30%，负面关注度也更高。" },
+    everyman = { id = "everyman", label = "路人缘", rare = false, desc = "大众好感度高，吸粉量 +8%。" },
+    diehard = { id = "diehard", label = "死忠磁铁", rare = true, desc = "更容易沉淀忠实粉丝，吸粉量 +5%。" },
 }
 
 -- 性格：每人固定一枚，档案特性标签首位展示。
 -- 与风格（清纯/可爱/性感/帅气）和特质（舞台怪物等玩法钩子）互不重复。
 Catalogs.PERSONALITIES = {
-    { id = "airhead", label = "天然呆" },
-    { id = "diligent", label = "刻苦" },
-    { id = "gentle", label = "温柔" },
-    { id = "confident", label = "自信" },
-    { id = "steady", label = "稳重" },
-    { id = "energetic", label = "元气" },
-    { id = "reserved", label = "内敛" },
+    { id = "airhead", label = "天然呆", desc = "反应慢半拍，偶尔冒出让人意外的发言。" },
+    { id = "diligent", label = "刻苦", desc = "练习从不偷懒，深夜练习室常客。" },
+    { id = "gentle", label = "温柔", desc = "待人温和，是队里让人安心的存在。" },
+    { id = "confident", label = "自信", desc = "镜头前从不怯场，天生适合舞台。" },
+    { id = "steady", label = "稳重", desc = "情绪稳定，处理突发状况很可靠。" },
+    { id = "energetic", label = "元气", desc = "活力满满，一出现就能带动气氛。" },
+    { id = "reserved", label = "内敛", desc = "话不多，但行动力很强。" },
 }
 
 Catalogs.PERSONALITY_LABEL = {
@@ -144,11 +144,71 @@ Catalogs.HIRE_CHANNELS = {
     headhunt = { id = "advanced", label = "高级招聘", fee = 5000, boost = 2 },
 }
 
--- 工作室等级：初始工位 1 / 同时制作 1，最高升到 3。
+-- 工作室等级（旧版 3 级，已被 ROOM_LEVELS.office 取代，仅作旧档迁移对照）。
 Catalogs.STUDIO_LEVELS = {
     { level = 1, staffSlots = 1, produceSlots = 1, upgradeFee = 0 },
     { level = 2, staffSlots = 2, produceSlots = 2, upgradeFee = 28000 },
     { level = 3, staffSlots = 3, produceSlots = 3, upgradeFee = 68000 },
+}
+
+-- 房间等级体系：五个房间统一双门槛升级（公司等级 + 资金）。
+--   office    ：组合数量上限 / 员工工位 / 偶像在册上限 / 同时制作队列
+--   practice  ：训练收益 / 可训练时长 / 单间容量（全部练习间共享）
+--   studio    ：录音时长 / 录音品质 / MV 时长 / 同时录音 / 同时拍 MV（录音棚+摄影棚共享）
+--   lounge    ：恢复效率 / 可休息时长 / 容量
+--   classroom ：教学收益 / 可上课时长 / 班级容量
+-- 注：hoursMul 为 1.0 表示时长按原档位，0.9 表示缩至 90%（等级越高耗时越短）。
+Catalogs.ROOM_LEVELS = {
+    office = {
+        maxLevel = 5,
+        defs = {
+            { level = 1, companyLevel = 1,  fee = 0,        groupCap = 2, staffSlots = 1, idolCap = 6,  produceSlots = 1 },
+            { level = 2, companyLevel = 3,  fee = 30000,    groupCap = 3, staffSlots = 2, idolCap = 10, produceSlots = 2 },
+            { level = 3, companyLevel = 8,  fee = 80000,    groupCap = 4, staffSlots = 3, idolCap = 16, produceSlots = 3 },
+            { level = 4, companyLevel = 15, fee = 200000,   groupCap = 5, staffSlots = 4, idolCap = 24, produceSlots = 4 },
+            { level = 5, companyLevel = 22, fee = 500000,   groupCap = 6, staffSlots = 5, idolCap = 32, produceSlots = 5 },
+        },
+    },
+    practice = {
+        maxLevel = 5,
+        defs = {
+            { level = 1, companyLevel = 1,  fee = 0,      gainMul = 1.00, hours = { 1, 2, 4 },          capacity = 6 },
+            { level = 2, companyLevel = 4,  fee = 40000,  gainMul = 1.15, hours = { 1, 2, 4, 6 },       capacity = 6 },
+            { level = 3, companyLevel = 9,  fee = 100000, gainMul = 1.30, hours = { 1, 2, 4, 6 },       capacity = 8 },
+            { level = 4, companyLevel = 16, fee = 220000, gainMul = 1.45, hours = { 1, 2, 4, 6, 8 },    capacity = 8 },
+            { level = 5, companyLevel = 23, fee = 480000, gainMul = 1.60, hours = { 1, 2, 4, 6, 8 },    capacity = 10 },
+        },
+    },
+    studio = {
+        maxLevel = 5,
+        defs = {
+            { level = 1, companyLevel = 1,  fee = 0,       recordMul = 1.00, recordQuality = 1.00, mvMul = 1.00, recordTracks = 1, mvSlots = 1 },
+            { level = 2, companyLevel = 5,  fee = 60000,   recordMul = 0.90, recordQuality = 1.08, mvMul = 0.90, recordTracks = 1, mvSlots = 1 },
+            { level = 3, companyLevel = 10, fee = 150000,  recordMul = 0.80, recordQuality = 1.16, mvMul = 0.80, recordTracks = 2, mvSlots = 1 },
+            { level = 4, companyLevel = 17, fee = 320000,  recordMul = 0.70, recordQuality = 1.24, mvMul = 0.70, recordTracks = 2, mvSlots = 2 },
+            { level = 5, companyLevel = 24, fee = 600000,  recordMul = 0.60, recordQuality = 1.32, mvMul = 0.60, recordTracks = 3, mvSlots = 2 },
+        },
+    },
+    lounge = {
+        maxLevel = 5,
+        defs = {
+            { level = 1, companyLevel = 1,  fee = 0,      recoverMul = 1.00, hours = { 1, 2, 4 },       capacity = 6 },
+            { level = 2, companyLevel = 2,  fee = 20000,  recoverMul = 1.20, hours = { 1, 2, 4 },       capacity = 6 },
+            { level = 3, companyLevel = 6,  fee = 60000,  recoverMul = 1.40, hours = { 1, 2, 4, 6 },    capacity = 8 },
+            { level = 4, companyLevel = 12, fee = 150000, recoverMul = 1.60, hours = { 1, 2, 4, 6 },    capacity = 8 },
+            { level = 5, companyLevel = 20, fee = 360000, recoverMul = 1.80, hours = { 1, 2, 4, 6, 8 }, capacity = 10 },
+        },
+    },
+    classroom = {
+        maxLevel = 5,
+        defs = {
+            { level = 1, companyLevel = 1,  fee = 0,      gainMul = 1.00, hours = { 1, 2, 4 },       capacity = 6 },
+            { level = 2, companyLevel = 3,  fee = 35000,  gainMul = 1.15, hours = { 1, 2, 4 },       capacity = 6 },
+            { level = 3, companyLevel = 8,  fee = 90000,  gainMul = 1.30, hours = { 1, 2, 4, 6 },    capacity = 8 },
+            { level = 4, companyLevel = 14, fee = 200000, gainMul = 1.45, hours = { 1, 2, 4, 6 },    capacity = 8 },
+            { level = 5, companyLevel = 21, fee = 450000, gainMul = 1.60, hours = { 1, 2, 4, 6, 8 }, capacity = 10 },
+        },
+    },
 }
 
 Catalogs.STAFF_TRAINING = {
@@ -172,8 +232,23 @@ Catalogs.TEACHERS = {
 }
 
 Catalogs.AUDITION = {
-    normal = { id = "normal", label = "普通试镜", fee = 18000, boost = 0, rareChance = 0.12 },
-    high = { id = "high", label = "高潜试镜", fee = 42000, boost = 10, rareChance = 0.38 },
+    normal = { id = "normal", label = "普通试镜", fee = 18000, starFee = 1, boost = 0, rareChance = 0.12, unlockLevel = 1 },
+    high = { id = "high", label = "二级试镜", fee = 42000, starFee = 5, boost = 10, rareChance = 0.38, unlockLevel = 3 },
+    star = { id = "star", label = "高级试镜", fee = 88000, starFee = 10, boost = 22, rareChance = 0.6, unlockLevel = 8 },
+}
+
+-- 星光：招募专用货币，只用于试镜开场费。
+-- 获取：每日登录奖励 / 榜单奖励（公司周评级 + 打歌舞台上榜）/ 资金兑换（每日限量）。
+-- 经济平衡：普通试镜 1 星光，登录 1 + 兑换 2 = 3 星光/天，可支撑每日 3 次普通试镜或 2 天一次二级试镜。
+Catalogs.STARLIGHT = {
+    loginDaily = 1,                                              -- 每日登录奖励
+    exchange = { perUse = 1, cashCost = 10000, dailyLimit = 2 }, -- 资金兑换：每次 1 万资金 → 1 星光，每日 2 次
+    weeklyRating = { gold = 6, silver = 4, bronze = 2 },         -- 周评级结算奖励（前 10 名获奖）
+    showRank = {                                                 -- 打歌舞台上榜奖励（名次区间 → 星光）
+        { from = 1, to = 1, amount = 3 },
+        { from = 2, to = 3, amount = 2 },
+        { from = 4, to = 10, amount = 1 },
+    },
 }
 
 -- 固定世界时间：当天该节点开演前均可报名，到点自动出结果。
@@ -194,97 +269,96 @@ Catalogs.SCORE_AXES = {
     digital = { id = "digital", label = "音源" },
     vote = { id = "vote", label = "投票" },
     live = { id = "live", label = "现场" },
-    broadcast = { id = "broadcast", label = "放送" },
-    sns = { id = "sns", label = "SNS" },
+    sns = { id = "sns", label = "SNS 热度" },
+}
+
+-- 综艺/电台现场表现属性权重（无曲目时按「综艺向」属性计完成度；打歌按歌曲表现权重）。
+-- 综艺/电台都要看外貌（上镜/颜值），权重已含 looks。
+Catalogs.SHOW_PERFORMANCE = {
+    variety = { vocal = 0.15, dance = 0.05, rap = 0.05, stage = 0.25, looks = 0.15, eq = 0.20, iq = 0.05, creative = 0.10 },
+    radio = { vocal = 0.25, dance = 0.05, rap = 0.00, stage = 0.15, looks = 0.10, eq = 0.25, iq = 0.15, creative = 0.05 },
 }
 
 Catalogs.PROGRAMS = {
     {
         id = "more_show", name = "更秀", category = "music_show", weekdays = { 2, 5 },
-        fee = 10000, difficulty = 8, fans = 1.0, reputation = 0, art = "stage",
+        fee = 10000, difficulty = 8, fans = 1.0, minCompanyFans = 0, art = "stage", chart = "stark", chartTime = "realtime",
         desc = "周中热门打歌舞台。镜头更近、节奏更快，完成度高就能把热度顶上去。",
         scoring = {
-            { id = "live", label = "现场完成", weight = 40, hint = "编舞精度、镜头完成度" },
-            { id = "digital", label = "音源分数", weight = 30, hint = "数位下载与串流" },
-            { id = "sns", label = "SNS 热度", weight = 20, hint = "短视频切片与话题" },
-            { id = "broadcast", label = "放送点", weight = 10, hint = "台本镜头与重播" },
+            { id = "live", label = "现场完成", weight = 45, hint = "成员技能、心情与筹备完成度" },
+            { id = "digital", label = "音源分数", weight = 35, hint = "专辑在 Mellow 实时榜的名次折算" },
+            { id = "sns", label = "SNS 热度", weight = 20, hint = "组合与回归相关话题的微博热搜热度" },
         },
     },
     {
         id = "music_bank", name = "音乐银行", category = "music_show", weekdays = { 3, 6 },
-        fee = 14000, difficulty = 11, fans = 1.1, reputation = 1, art = "bank",
+        fee = 14000, difficulty = 11, fans = 1.1, minCompanyFans = 5000, art = "bank", chart = "wave", chartTime = "daily",
         desc = "经典银行式打歌。舞台完成度和记忆点会被放大检视，适合冲一波稳定曝光。",
         scoring = {
-            { id = "digital", label = "音源分数", weight = 50, hint = "数位销量与实时榜" },
-            { id = "live", label = "现场完成", weight = 25, hint = "舞台完成度与记忆点" },
-            { id = "broadcast", label = "放送点", weight = 15, hint = "银行式镜头与重播" },
-            { id = "sns", label = "SNS 热度", weight = 10, hint = "回归话题热度" },
+            { id = "digital", label = "音源分数", weight = 55, hint = "专辑在 Genius 日榜的名次折算" },
+            { id = "live", label = "现场完成", weight = 30, hint = "成员技能、心情与筹备完成度" },
+            { id = "sns", label = "SNS 热度", weight = 15, hint = "组合与回归相关话题的微博热搜热度" },
         },
     },
     {
         id = "pop_chart", name = "人气歌谣", category = "music_show", weekdays = { 0 },
-        fee = 16000, difficulty = 16, fans = 1.25, reputation = 2, art = "chart",
+        fee = 16000, difficulty = 16, fans = 1.25, minCompanyFans = 30000, art = "chart", chart = "echo", chartTime = "weekly",
         desc = "周末高规格音乐现场。一位含金量最高，竞争也更激烈。",
         scoring = {
-            { id = "digital", label = "音源分数", weight = 45, hint = "周间音源与实体销量" },
-            { id = "vote", label = "粉丝投票", weight = 30, hint = "事前票 + 直播票" },
-            { id = "live", label = "现场完成", weight = 15, hint = "周末大舞台完成度" },
-            { id = "broadcast", label = "放送点", weight = 10, hint = "一位舞台镜头" },
+            { id = "digital", label = "音源分数", weight = 50, hint = "专辑在 Buzz 周榜的名次折算" },
+            { id = "vote", label = "粉丝投票", weight = 35, hint = "组合粉丝规模折算" },
+            { id = "live", label = "现场完成", weight = 15, hint = "成员技能、心情与筹备完成度" },
         },
     },
     {
         id = "channel_live", name = "频道打歌", category = "music_show", weekdays = { 4 },
-        fee = 14000, difficulty = 12, fans = 1.15, reputation = 0, art = "channel",
+        fee = 14000, difficulty = 12, fans = 1.15, minCompanyFans = 500, art = "channel", chart = "stark", chartTime = "daily",
         desc = "频道自制打歌直播。传播快，临场完成度直接决定涨粉。",
         scoring = {
-            { id = "live", label = "直播完成", weight = 35, hint = "临场发挥与镜头" },
-            { id = "vote", label = "实时投票", weight = 30, hint = "直播间应援票" },
-            { id = "sns", label = "SNS 热度", weight = 20, hint = "切片传播速度" },
-            { id = "digital", label = "音源分数", weight = 15, hint = "实时音源拉动" },
+            { id = "live", label = "直播完成", weight = 35, hint = "成员技能、心情与临场完成度" },
+            { id = "vote", label = "实时投票", weight = 30, hint = "组合粉丝规模折算" },
+            { id = "sns", label = "SNS 热度", weight = 20, hint = "组合与回归相关话题的微博热搜热度" },
+            { id = "digital", label = "音源分数", weight = 15, hint = "专辑在 Mellow 日榜的名次折算" },
         },
     },
     {
         id = "classic_challenge", name = "名曲挑战", category = "variety", weekdays = { 2, 6 },
-        fee = 7000, difficulty = 8, fans = 0.75, reputation = 1, art = "variety",
-        desc = "翻唱与名曲对战综艺。临场反应和舞台魅力比纯打歌更重要。",
+        fee = 7000, difficulty = 8, fans = 0.75, minCompanyFans = 30000, art = "variety", solo = true, chart = "wave", chartTime = "realtime",
+        desc = "翻唱与名曲对战综艺。临场反应和舞台魅力比纯打歌更重要，可整团出战或单人挑战。",
         scoring = {
-            { id = "live", label = "舞台魅力", weight = 45, hint = "翻唱完成度与反应" },
-            { id = "broadcast", label = "综艺镜头", weight = 30, hint = "台本与名场面" },
-            { id = "sns", label = "SNS 热度", weight = 15, hint = "挑战切片传播" },
-            { id = "vote", label = "现场投票", weight = 10, hint = "观众即时票" },
+            { id = "live", label = "舞台表现", weight = 60, hint = "成员技能与心情的临场完成度" },
+            { id = "sns", label = "SNS 热度", weight = 25, hint = "组合与回归相关话题的微博热搜热度" },
+            { id = "vote", label = "粉丝投票", weight = 15, hint = "组合粉丝规模折算" },
         },
     },
     {
         id = "idol_week", name = "一周偶像秀", category = "variety", weekdays = { 4, 0 },
-        fee = 6500, difficulty = 6, fans = 0.8, reputation = 1, art = "talk",
-        desc = "访谈综艺。聊新曲、聊日常也能涨粉，门槛更低、更稳。",
+        fee = 6500, difficulty = 6, fans = 0.8, minCompanyFans = 10000, art = "talk", solo = true, chart = "echo", chartTime = "daily",
+        desc = "访谈综艺。聊新曲、聊日常也能涨粉，门槛更低、更稳，也可单人上通告。",
         scoring = {
-            { id = "broadcast", label = "综艺镜头", weight = 40, hint = "访谈名场面" },
-            { id = "sns", label = "SNS 热度", weight = 30, hint = "名场面切片" },
-            { id = "live", label = "临场魅力", weight = 20, hint = "说话与反应" },
-            { id = "digital", label = "新曲预热", weight = 10, hint = "聊新曲带动音源" },
+            { id = "sns", label = "SNS 热度", weight = 50, hint = "组合与回归相关话题的微博热搜热度" },
+            { id = "live", label = "临场表现", weight = 30, hint = "成员技能与心情的临场完成度" },
+            { id = "digital", label = "音源分数", weight = 20, hint = "专辑在 Buzz 日榜的名次折算" },
         },
     },
     {
         id = "idol_radio", name = "偶像电台", category = "radio", weekdays = { 1, 5 },
-        fee = 5000, difficulty = 5, fans = 0.65, reputation = 0, art = "radio",
-        desc = "声音向通告。点歌、聊天、预热新曲，不跟成员档期打架。",
+        fee = 5000, difficulty = 5, fans = 0.65, minCompanyFans = 2000, art = "radio", solo = true, chart = "stark", chartTime = "weekly",
+        desc = "声音向通告。点歌、聊天、预热新曲，单人主持或全员上阵都不跟成员档期打架。",
         scoring = {
-            { id = "broadcast", label = "声音完成", weight = 40, hint = "点歌与聊天完成度" },
-            { id = "digital", label = "新曲预热", weight = 30, hint = "电台点歌拉动音源" },
-            { id = "sns", label = "SNS 热度", weight = 20, hint = "电台名场面" },
-            { id = "live", label = "临场反应", weight = 10, hint = "即兴聊天" },
+            { id = "digital", label = "音源分数", weight = 50, hint = "专辑在 Mellow 周榜的名次折算" },
+            { id = "sns", label = "SNS 热度", weight = 30, hint = "组合与回归相关话题的微博热搜热度" },
+            { id = "live", label = "临场表现", weight = 20, hint = "成员技能与心情的临场完成度" },
         },
     },
     {
         id = "street_radio", name = "街头流行电台", category = "radio", weekdays = { 3 },
-        fee = 4500, difficulty = 5, fans = 0.6, reputation = 0, art = "street",
+        fee = 4500, difficulty = 5, fans = 0.6, minCompanyFans = 100, art = "street", chart = "wave", chartTime = "weekly",
         desc = "街头快闪电台。轻松露脸铺热度，适合回归期补一场低成本曝光。",
         scoring = {
-            { id = "sns", label = "SNS 热度", weight = 40, hint = "街头切片传播" },
-            { id = "live", label = "临场魅力", weight = 30, hint = "快闪完成度" },
-            { id = "broadcast", label = "放送点", weight = 20, hint = "电台收录" },
-            { id = "digital", label = "新曲预热", weight = 10, hint = "路过听众点歌" },
+            { id = "sns", label = "SNS 热度", weight = 55, hint = "组合与回归相关话题的微博热搜热度" },
+            { id = "live", label = "临场表现", weight = 30, hint = "成员技能与心情的临场完成度" },
+            { id = "digital", label = "音源分数", weight = 15, hint = "专辑在 Genius 周榜的名次折算" },
         },
     },
 }
@@ -304,7 +378,7 @@ for _, program in ipairs(Catalogs.PROGRAMS) do
             fee = program.fee,
             difficulty = program.difficulty,
             fans = program.fans,
-            reputation = program.reputation,
+            minCompanyFans = program.minCompanyFans,
             art = program.art,
             desc = program.desc,
             scoring = program.scoring,
@@ -321,7 +395,7 @@ for _, program in ipairs(Catalogs.PROGRAMS) do
                 fee = program.fee,
                 difficulty = program.difficulty,
                 fans = program.fans,
-                reputation = program.reputation,
+                minCompanyFans = program.minCompanyFans,
                 art = program.art,
                 desc = program.desc,
                 scoring = program.scoring,
@@ -371,11 +445,19 @@ function Catalogs.ProgramScoring(programOrId)
         return program.scoring
     end
     return {
-        { id = "live", label = "现场完成", weight = 40, hint = "舞台完成度" },
-        { id = "digital", label = "音源分数", weight = 30, hint = "数位与串流" },
-        { id = "sns", label = "SNS 热度", weight = 20, hint = "话题传播" },
-        { id = "broadcast", label = "放送点", weight = 10, hint = "镜头与重播" },
+        { id = "live", label = "现场完成", weight = 40, hint = "成员技能、心情与筹备完成度" },
+        { id = "digital", label = "音源分数", weight = 35, hint = "专辑当前音源榜名次折算" },
+        { id = "sns", label = "SNS 热度", weight = 25, hint = "组合与回归相关话题的微博热搜热度" },
     }
+end
+
+--- 该节目报名是否需要指定曲目：只有打歌舞台需要，综艺/电台无需选曲。
+function Catalogs.ProgramNeedsSong(programOrId)
+    local program = programOrId
+    if type(programOrId) == "string" then
+        program = Catalogs.Program(programOrId)
+    end
+    return type(program) == "table" and program.category == "music_show"
 end
 
 function Catalogs.AllDailyEvents()
@@ -411,49 +493,63 @@ Catalogs.ACTIVITIES = {
         label = "预告片",
         scope = "group",
         phases = { "prep" },
+        minCompanyFans = 0,
         durationHours = 4,
         fee = 8000,
         stamina = 8,
         heat = 16,
+        checks = { "stage", "looks" },
+        fans = 8,
         color = "lavender",
+        desc = "全员出镜拍回归预告片，为下一次回归攒话题与粉丝激情。",
     },
     magazine = {
         id = "magazine",
         label = "杂志拍摄",
         scope = "member",
         phases = { "prep", "promo" },
+        minCompanyFans = 500,
         durationHours = 6,
         fee = 6000,
         stamina = 10,
         heat = 8,
         personalFans = 18,
-        check = "looks",
+        fans = 10,
+        checks = { "looks" },
         color = "coral",
+        desc = "时尚杂志内页拍摄。造型与镜头感决定成片质量，个人粉与组合荣誉双收。",
     },
     social = {
         id = "social",
         label = "社交更新",
         scope = "both",
         phases = { "prep", "promo" },
+        minCompanyFans = 0,
         durationHours = 1,
         fee = 0,
         stamina = 3,
         heat = 4,
+        checks = { "eq", "looks" },
+        fans = 3,
         cooldownHours = 12,
         color = "lemon",
+        desc = "成员日常社交动态。免费、快、有冷却，适合穿插在忙碌日程里的低成本曝光。",
     },
     fansign = {
         id = "fansign",
         label = "粉丝见面会",
         scope = "group",
         phases = { "prep", "promo" },
+        minCompanyFans = 2000,
         durationHours = 6,
         fee = 12000,
         stamina = 14,
         heat = 6,
-        minGroupFans = 200,
         cashBase = 18000,
+        checks = { "stage", "looks" },
+        fans = 25,
         color = "primary",
+        desc = "线下粉丝见面会。公司粉丝达到门槛即可举办，人气越旺门票收入越高。",
     },
 }
 
@@ -486,156 +582,139 @@ function Catalogs.ActivityAllowedInPhase(def, phase)
     return false
 end
 
--- 职位默认/允许产出的轴。情绪无品质档，解锁后不耗次数。
+-- 职位默认/允许产出的轴。情绪不走发现词条，改由公司等级 + 资金解锁。
 Catalogs.JOB_TAG_AXES = {
     composer = { "genre" },
-    lyricist = { "theme", "mood", "texture" },
+    lyricist = { "theme", "texture" },
     producer = { "texture", "theme" },
 }
 
--- 曲风 15：普通 8 + 稀有 7。
+-- 曲风 10：普通 8 + 稀有 2。
 -- dims 是维向差异（总量约 6），不是强弱；稀有只在已有维向上微增。
 Catalogs.GENRE_TAGS = {
-    { id = "pop", name = "流行", rarity = "normal", styleBias = "pure", vocal = 55, dance = 30, rap = 15, dims = { melody = 2, lyric = 1, arrange = 1, hook = 2 } },
-    { id = "dance", name = "舞曲", rarity = "normal", styleBias = "cute", vocal = 30, dance = 55, rap = 15, dims = { melody = 1, lyric = 0, arrange = 3, hook = 2 } },
-    { id = "ballad", name = "抒情", rarity = "normal", styleBias = "pure", vocal = 75, dance = 15, rap = 10, dims = { melody = 2, lyric = 3, arrange = 0, hook = 1 } },
-    { id = "rnb", name = "R&B", rarity = "normal", styleBias = "sexy", vocal = 60, dance = 25, rap = 15, dims = { melody = 2, lyric = 2, arrange = 1, hook = 1 } },
-    { id = "rock", name = "摇滚", rarity = "normal", styleBias = "cool", vocal = 40, dance = 40, rap = 20, dims = { melody = 2, lyric = 0, arrange = 2, hook = 2 } },
-    { id = "hiphop", name = "嘻哈", rarity = "normal", styleBias = "cool", vocal = 20, dance = 30, rap = 50, dims = { melody = 0, lyric = 2, arrange = 3, hook = 1 } },
-    { id = "electronic", name = "电子", rarity = "normal", styleBias = "cool", vocal = 25, dance = 55, rap = 20, dims = { melody = 1, lyric = 0, arrange = 3, hook = 2 } },
-    { id = "disco", name = "迪斯科", rarity = "normal", styleBias = "cute", vocal = 35, dance = 50, rap = 15, dims = { melody = 1, lyric = 1, arrange = 2, hook = 2 } },
-    { id = "folk", name = "民谣", rarity = "rare", styleBias = "pure", vocal = 65, dance = 20, rap = 15, dims = { melody = 3, lyric = 2, arrange = 1, hook = 0 } },
-    { id = "jazz", name = "爵士", rarity = "rare", styleBias = "sexy", vocal = 60, dance = 20, rap = 20, dims = { melody = 2, lyric = 1, arrange = 3, hook = 0 } },
-    { id = "latin", name = "拉丁", rarity = "rare", styleBias = "sexy", vocal = 35, dance = 50, rap = 15, dims = { melody = 1, lyric = 0, arrange = 3, hook = 2 } },
-    { id = "trap", name = "Trap", rarity = "rare", styleBias = "cool", vocal = 20, dance = 35, rap = 45, dims = { melody = 0, lyric = 1, arrange = 3, hook = 2 } },
-    { id = "city_pop", name = "城市流行", rarity = "rare", styleBias = "cute", vocal = 50, dance = 35, rap = 15, dims = { melody = 2, lyric = 1, arrange = 1, hook = 2 } },
-    { id = "hyperpop", name = "超流行", rarity = "rare", styleBias = "cute", vocal = 30, dance = 50, rap = 20, dims = { melody = 1, lyric = 0, arrange = 2, hook = 3 } },
-    { id = "anthem", name = "国歌级大曲", rarity = "rare", styleBias = "cool", vocal = 50, dance = 35, rap = 15, dims = { melody = 2, lyric = 1, arrange = 1, hook = 2 } },
+    { id = "pop", name = "流行", rarity = "normal", styleBias = "pure", vocal = 55, dance = 30, rap = 15, dims = { melody = 2, lyric = 1, arrange = 1, hook = 2 }, tip = "K-pop 主流门面曲风，旋律记忆点优先，适合打开大众认知度。" },
+    { id = "dance", name = "舞曲", rarity = "normal", styleBias = "cute", vocal = 30, dance = 55, rap = 15, dims = { melody = 1, lyric = 0, arrange = 3, hook = 2 }, tip = "编舞驱动的强节奏曲风，副歌钩子和刀群舞是核心武器。" },
+    { id = "ballad", name = "抒情", rarity = "normal", styleBias = "pure", vocal = 75, dance = 15, rap = 10, dims = { melody = 2, lyric = 3, arrange = 0, hook = 1 }, tip = "情感浓度高，声乐表现优先，适合打动人心的主打或收录曲。" },
+    { id = "rnb", name = "R&B", rarity = "normal", styleBias = "sexy", vocal = 60, dance = 25, rap = 15, dims = { melody = 2, lyric = 2, arrange = 1, hook = 1 }, tip = "慵懒丝滑的律动感，中低音表现加分，适合氛围向概念。" },
+    { id = "rock", name = "摇滚", rarity = "normal", styleBias = "cool", vocal = 40, dance = 40, rap = 20, dims = { melody = 2, lyric = 0, arrange = 2, hook = 2 }, tip = "乐队感与爆发力，吉他失真和热血鼓点撑起舞台气场。" },
+    { id = "hiphop", name = "嘻哈", rarity = "normal", styleBias = "cool", vocal = 20, dance = 30, rap = 50, dims = { melody = 0, lyric = 2, arrange = 3, hook = 1 }, tip = "说唱与节拍为本，态度感拉满，黑泡路线的招牌曲风。" },
+    { id = "electronic", name = "电子", rarity = "normal", styleBias = "cool", vocal = 25, dance = 55, rap = 20, dims = { melody = 1, lyric = 0, arrange = 3, hook = 2 }, tip = "合成器与电子节拍主导，科技感强，适合酷炫概念。" },
+    { id = "disco", name = "迪斯科", rarity = "normal", styleBias = "cute", vocal = 35, dance = 50, rap = 15, dims = { melody = 1, lyric = 1, arrange = 2, hook = 2 }, tip = "复古放克律动，复古概念和夏日回归的常客。" },
+    { id = "jazz", name = "爵士", rarity = "rare", styleBias = "sexy", vocal = 60, dance = 20, rap = 20, dims = { melody = 2, lyric = 1, arrange = 3, hook = 0 }, tip = "即兴与慵懒音色，小众但高级，适合氛围慢歌。" },
+    { id = "latin", name = "拉丁", rarity = "rare", styleBias = "sexy", vocal = 35, dance = 50, rap = 15, dims = { melody = 1, lyric = 0, arrange = 3, hook = 2 }, tip = "拉丁节奏元素（桑巴/雷鬼），热情明快，夏日舞台必备。" },
 }
 
--- 主题 22：普通 11 + 稀有 11。比的是维向，不是高低。
+-- 主题 15：普通 11 + 稀有 4。比的是维向，不是高低。
 Catalogs.THEME_TAGS = {
-    { id = "first_love", name = "初恋", rarity = "normal", styleBias = "pure", dims = { melody = 1, lyric = 3, arrange = 0, hook = 2 } },
-    { id = "summer", name = "夏天", rarity = "normal", styleBias = "cute", dims = { melody = 2, lyric = 0, arrange = 1, hook = 3 } },
-    { id = "youth", name = "青春", rarity = "normal", styleBias = "cute", dims = { melody = 2, lyric = 1, arrange = 1, hook = 2 } },
-    { id = "campus", name = "校园", rarity = "normal", styleBias = "cute", dims = { melody = 1, lyric = 3, arrange = 0, hook = 2 } },
-    { id = "friendship", name = "友情", rarity = "normal", styleBias = "pure", dims = { melody = 1, lyric = 3, arrange = 1, hook = 1 } },
-    { id = "dream", name = "梦想", rarity = "normal", styleBias = "cool", dims = { melody = 2, lyric = 2, arrange = 0, hook = 2 } },
-    { id = "city", name = "都市", rarity = "normal", styleBias = "cool", dims = { melody = 1, lyric = 1, arrange = 3, hook = 1 } },
-    { id = "club", name = "夜店", rarity = "normal", styleBias = "sexy", dims = { melody = 0, lyric = 0, arrange = 3, hook = 3 } },
-    { id = "breakup", name = "分手", rarity = "normal", styleBias = "sexy", dims = { melody = 1, lyric = 3, arrange = 2, hook = 0 } },
-    { id = "travel", name = "旅行", rarity = "normal", styleBias = "pure", dims = { melody = 3, lyric = 1, arrange = 1, hook = 1 } },
-    { id = "idol_daily", name = "偶像日常", rarity = "normal", styleBias = "cute", dims = { melody = 1, lyric = 2, arrange = 1, hook = 2 } },
-    { id = "festival", name = "庆典", rarity = "rare", styleBias = "cute", dims = { melody = 1, lyric = 0, arrange = 2, hook = 3 } },
-    { id = "rainy_night", name = "雨夜", rarity = "rare", styleBias = "sexy", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 } },
-    { id = "game", name = "游戏", rarity = "rare", styleBias = "cool", dims = { melody = 1, lyric = 0, arrange = 2, hook = 3 } },
-    { id = "cosmos", name = "宇宙", rarity = "rare", styleBias = "cool", dims = { melody = 2, lyric = 1, arrange = 2, hook = 1 } },
-    { id = "revenge", name = "复仇", rarity = "rare", styleBias = "cool", dims = { melody = 0, lyric = 2, arrange = 3, hook = 1 } },
-    { id = "comeback_king", name = "王者回归", rarity = "rare", styleBias = "cool", dims = { melody = 1, lyric = 1, arrange = 2, hook = 2 } },
-    { id = "cheer_myth", name = "应援神话", rarity = "rare", styleBias = "cute", dims = { melody = 1, lyric = 2, arrange = 0, hook = 3 } },
-    { id = "mirror_self", name = "镜中分身", rarity = "rare", styleBias = "sexy", dims = { melody = 1, lyric = 2, arrange = 2, hook = 1 } },
-    { id = "world_tour", name = "世界巡演", rarity = "rare", styleBias = "sexy", dims = { melody = 1, lyric = 0, arrange = 2, hook = 3 } },
-    { id = "national_encore", name = "国民安可", rarity = "rare", styleBias = "cool", dims = { melody = 2, lyric = 2, arrange = 0, hook = 2 } },
-    { id = "time_capsule", name = "时光胶囊", rarity = "rare", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 } },
+    { id = "first_love", name = "初恋", rarity = "normal", styleBias = "pure", dims = { melody = 1, lyric = 3, arrange = 0, hook = 2 }, tip = "青涩心动的纯爱概念，清纯风格的最佳载体。" },
+    { id = "summer", name = "夏天", rarity = "normal", styleBias = "cute", dims = { melody = 2, lyric = 0, arrange = 1, hook = 3 }, tip = "盛夏热浪与青春汗水，夏日回归主题担当。" },
+    { id = "youth", name = "青春", rarity = "normal", styleBias = "cute", dims = { melody = 2, lyric = 1, arrange = 1, hook = 2 }, tip = "少年感与成长叙事，青春校园概念的底色。" },
+    { id = "campus", name = "校园", rarity = "normal", styleBias = "cute", dims = { melody = 1, lyric = 3, arrange = 0, hook = 2 }, tip = "校服、教室与课间，清纯青春主题的核心意象。" },
+    { id = "friendship", name = "友情", rarity = "normal", styleBias = "pure", dims = { melody = 1, lyric = 3, arrange = 1, hook = 1 }, tip = "队友情与羁绊叙事，团体感最足的主题。" },
+    { id = "dream", name = "梦想", rarity = "normal", styleBias = "cool", dims = { melody = 2, lyric = 2, arrange = 0, hook = 2 }, tip = "追梦与逆袭叙事，新人出道概念常用。" },
+    { id = "city", name = "都市", rarity = "normal", styleBias = "cool", dims = { melody = 1, lyric = 1, arrange = 3, hook = 1 }, tip = "霓虹、高楼与夜行感，都市夜行概念的核心。" },
+    { id = "club", name = "夜店", rarity = "normal", styleBias = "sexy", dims = { melody = 0, lyric = 0, arrange = 3, hook = 3 }, tip = "夜场灯光与律动，性感成熟概念的标志性主题。" },
+    { id = "breakup", name = "分手", rarity = "normal", styleBias = "sexy", dims = { melody = 1, lyric = 3, arrange = 2, hook = 0 }, tip = "失恋与告别叙事，抒情和虐心主打的温床。" },
+    { id = "travel", name = "旅行", rarity = "normal", styleBias = "pure", dims = { melody = 3, lyric = 1, arrange = 1, hook = 1 }, tip = "路上风景与远方，治愈系与公路电影感。" },
+    { id = "idol_daily", name = "偶像日常", rarity = "normal", styleBias = "cute", dims = { melody = 1, lyric = 2, arrange = 1, hook = 2 }, tip = "待机室、打歌与追光日常，粉丝最爱的亲民概念。" },
+    { id = "festival", name = "庆典", rarity = "rare", styleBias = "cute", dims = { melody = 1, lyric = 0, arrange = 2, hook = 3 }, tip = "舞台、烟花与万人场，大场面回归的标配主题。" },
+    { id = "rainy_night", name = "雨夜", rarity = "rare", styleBias = "sexy", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 }, tip = "雨声与路灯，忧郁氛围的经典意象。" },
+    { id = "cosmos", name = "宇宙", rarity = "rare", styleBias = "cool", dims = { melody = 2, lyric = 1, arrange = 2, hook = 1 }, tip = "星空、黑洞与超现实，概念型组合的招牌主题。" },
+    { id = "comeback_king", name = "王者归来", rarity = "rare", styleBias = "cool", dims = { melody = 1, lyric = 1, arrange = 2, hook = 2 }, tip = "强势回归宣言，冲击力与话题性拉满。" },
 }
 
--- 情绪 15：无普通/稀有，不可养成，不耗次数。只定维向。
+-- 情绪 14：无普通/稀有，不可养成，不耗次数。只定维向。
+-- 解锁：公司等级达标后花资金解锁（unlockLevel / unlockFee；fee=0 开局自动解锁）
 Catalogs.MOOD_TAGS = {
-    { id = "sweet", name = "甜蜜", styleBias = "cute", dims = { melody = 1, lyric = 3, arrange = 0, hook = 2 } },
-    { id = "fiery", name = "热血", styleBias = "cool", dims = { melody = 1, lyric = 0, arrange = 2, hook = 3 } },
-    { id = "melancholy", name = "忧郁", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 } },
-    { id = "rebel", name = "叛逆", styleBias = "cool", dims = { melody = 1, lyric = 1, arrange = 3, hook = 1 } },
-    { id = "heal", name = "治愈", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 } },
-    { id = "glam", name = "华丽", styleBias = "sexy", dims = { melody = 1, lyric = 1, arrange = 2, hook = 2 } },
-    { id = "easy", name = "轻松", styleBias = "cute", dims = { melody = 2, lyric = 1, arrange = 2, hook = 1 } },
-    { id = "dark", name = "黑暗", styleBias = "cool", dims = { melody = 1, lyric = 2, arrange = 3, hook = 0 } },
-    { id = "playful", name = "俏皮", styleBias = "cute", dims = { melody = 1, lyric = 1, arrange = 1, hook = 3 } },
-    { id = "sexy", name = "性感", styleBias = "sexy", dims = { melody = 1, lyric = 1, arrange = 3, hook = 1 } },
-    { id = "epic", name = "史诗", styleBias = "cool", dims = { melody = 2, lyric = 1, arrange = 1, hook = 2 } },
-    { id = "nostalgic", name = "怀旧", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 } },
-    { id = "bittersweet", name = "苦甜", styleBias = "sexy", dims = { melody = 1, lyric = 3, arrange = 1, hook = 1 } },
-    { id = "ecstasy", name = "狂喜", styleBias = "cute", dims = { melody = 1, lyric = 0, arrange = 2, hook = 3 } },
-    { id = "lonely", name = "孤独", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 } },
+    { id = "sweet", name = "甜蜜", styleBias = "cute", dims = { melody = 1, lyric = 3, arrange = 0, hook = 2 }, tip = "糖分超标的情歌氛围，甜美风格的核心情绪。", unlockLevel = 1, unlockFee = 0 },
+    { id = "fiery", name = "热血", styleBias = "cool", dims = { melody = 1, lyric = 0, arrange = 2, hook = 3 }, tip = "燃烧的斗志与冲劲，舞台爆发力情绪。", unlockLevel = 1, unlockFee = 0 },
+    { id = "heartbeat", name = "心动", styleBias = "cute", dims = { melody = 1, lyric = 0, arrange = 2, hook = 3 }, tip = "青涩心跳与脸红瞬间，恋爱概念和甜蜜副歌的催化剂。", unlockLevel = 2, unlockFee = 6000 },
+    { id = "heal", name = "治愈", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 }, tip = "温暖抚慰的氛围，慢歌和收录曲的情绪良药。", unlockLevel = 4, unlockFee = 9000 },
+    { id = "playful", name = "俏皮", styleBias = "cute", dims = { melody = 1, lyric = 1, arrange = 1, hook = 3 }, tip = "俏皮搞怪的灵动感，可爱风格的活力情绪。", unlockLevel = 6, unlockFee = 12000 },
+    { id = "easy", name = "轻松", styleBias = "cute", dims = { melody = 2, lyric = 1, arrange = 2, hook = 1 }, tip = "轻盈无负担的听感，夏日与清凉曲的标配情绪。", unlockLevel = 8, unlockFee = 15000 },
+    { id = "glam", name = "华丽", styleBias = "sexy", dims = { melody = 1, lyric = 1, arrange = 2, hook = 2 }, tip = "星光熠熠的高调氛围，主打和概念曲的奢华底色。", unlockLevel = 10, unlockFee = 18000 },
+    { id = "sexy", name = "性感", styleBias = "sexy", dims = { melody = 1, lyric = 1, arrange = 3, hook = 1 }, tip = "成熟魅惑的氛围，性感概念的绝对主角。", unlockLevel = 12, unlockFee = 22000 },
+    { id = "melancholy", name = "忧郁", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 }, tip = "淡淡的悲伤与心事，抒情曲的情绪底色。", unlockLevel = 15, unlockFee = 26000 },
+    { id = "nostalgic", name = "怀旧", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 }, tip = "回忆杀与复古感，情怀向概念的常驻情绪。", unlockLevel = 18, unlockFee = 30000 },
+    { id = "lonely", name = "孤独", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 }, tip = "一个人的寂寞感，深夜氛围曲的情绪担当。", unlockLevel = 21, unlockFee = 34000 },
+    { id = "dark", name = "黑暗", styleBias = "cool", dims = { melody = 1, lyric = 2, arrange = 3, hook = 0 }, tip = "暗黑禁欲系氛围，概念型组合的招牌情绪。", unlockLevel = 24, unlockFee = 38000 },
+    { id = "rebel", name = "叛逆", styleBias = "cool", dims = { melody = 1, lyric = 1, arrange = 3, hook = 1 }, tip = "挣脱规则的态度感，黑泡和摇滚曲的情绪主力。", unlockLevel = 27, unlockFee = 44000 },
+    { id = "epic", name = "史诗", styleBias = "cool", dims = { melody = 2, lyric = 1, arrange = 1, hook = 2 }, tip = "宏大叙事的震撼感，正规主打和大合唱的标配。", unlockLevel = 30, unlockFee = 50000 },
 }
 
--- 质感 12：普通 6 + 稀有 6。偏编曲 / 音色完成度。
+-- 质感 6：全部普通档。偏编曲 / 音色完成度。
 Catalogs.TEXTURE_TAGS = {
-    { id = "synth", name = "合成器", rarity = "normal", styleBias = "cute", dims = { melody = 2, lyric = 0, arrange = 2, hook = 2 } },
-    { id = "guitar", name = "吉他", rarity = "normal", styleBias = "cool", dims = { melody = 3, lyric = 0, arrange = 2, hook = 1 } },
-    { id = "heavy_drums", name = "重鼓点", rarity = "normal", styleBias = "sexy", dims = { melody = 0, lyric = 0, arrange = 4, hook = 2 } },
-    { id = "piano", name = "钢琴", rarity = "normal", styleBias = "pure", dims = { melody = 3, lyric = 2, arrange = 1, hook = 0 } },
-    { id = "strings", name = "弦乐", rarity = "normal", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 } },
-    { id = "vocal_stack", name = "人声堆叠", rarity = "normal", styleBias = "cute", dims = { melody = 1, lyric = 2, arrange = 1, hook = 2 } },
-    { id = "bass_808", name = "808贝斯", rarity = "rare", styleBias = "cool", dims = { melody = 0, lyric = 0, arrange = 4, hook = 2 } },
-    { id = "brass", name = "铜管", rarity = "rare", styleBias = "sexy", dims = { melody = 1, lyric = 0, arrange = 3, hook = 2 } },
-    { id = "acoustic", name = "原声", rarity = "rare", styleBias = "pure", dims = { melody = 3, lyric = 2, arrange = 1, hook = 0 } },
-    { id = "vocoder", name = "声码器", rarity = "rare", styleBias = "cool", dims = { melody = 2, lyric = 0, arrange = 2, hook = 2 } },
-    { id = "glitch", name = "故障音", rarity = "rare", styleBias = "cool", dims = { melody = 1, lyric = 0, arrange = 3, hook = 2 } },
-    { id = "orchestra", name = "管弦", rarity = "rare", styleBias = "sexy", dims = { melody = 2, lyric = 1, arrange = 3, hook = 0 } },
+    { id = "synth", name = "合成器", rarity = "normal", styleBias = "cute", dims = { melody = 2, lyric = 0, arrange = 2, hook = 2 }, tip = "电子音色基底，编曲的科技感与流行度来源。" },
+    { id = "guitar", name = "吉他", rarity = "normal", styleBias = "cool", dims = { melody = 3, lyric = 0, arrange = 2, hook = 1 }, tip = "木吉他与电吉他的实感，乐队感和清爽感的来源。" },
+    { id = "heavy_drums", name = "重鼓点", rarity = "normal", styleBias = "sexy", dims = { melody = 0, lyric = 0, arrange = 4, hook = 2 }, tip = "强节奏骨架，舞曲和炸场曲的动力核心。" },
+    { id = "piano", name = "钢琴", rarity = "normal", styleBias = "pure", dims = { melody = 3, lyric = 2, arrange = 1, hook = 0 }, tip = "钢琴主导的抒情底色，慢歌的情感骨架。" },
+    { id = "strings", name = "弦乐", rarity = "normal", styleBias = "pure", dims = { melody = 2, lyric = 3, arrange = 1, hook = 0 }, tip = "弦乐铺陈的宏大与细腻，抒情和史诗感的大杀器。" },
+    { id = "vocal_stack", name = "人声堆叠", rarity = "normal", styleBias = "cute", dims = { melody = 1, lyric = 2, arrange = 1, hook = 2 }, tip = "多声部和声，团体感的听觉标志。" },
 }
 
 -- 四轴搭配涌现：命中给专名 + bonus；未命中仍可成曲。
 Catalogs.EMERGENCE_RECIPES = {
-    { name = "课桌情书", bonus = 14, genres = { "pop", "disco", "city_pop" }, themes = { "first_love", "campus", "youth", "idol_daily" }, moods = { "sweet", "playful", "bittersweet", "heal" } },
+    { name = "课桌情书", bonus = 14, genres = { "pop", "disco" }, themes = { "first_love", "campus", "youth" }, moods = { "sweet", "playful", "heal" } },
     { name = "应援色恋曲", bonus = 15, genres = { "pop", "disco" }, themes = { "first_love", "youth" }, moods = { "sweet", "playful" }, textures = { "vocal_stack", "synth" } },
-    { name = "午夜打点", bonus = 16, genres = { "dance", "electronic", "disco", "hyperpop" }, themes = { "club", "festival", "game" }, moods = { "fiery", "sexy", "glam", "ecstasy", "playful" } },
-    { name = "主舞台脉冲", bonus = 17, genres = { "dance", "electronic" }, themes = { "festival", "club" }, moods = { "ecstasy", "fiery" }, textures = { "heavy_drums", "bass_808" } },
-    { name = "伞下独白", bonus = 15, genres = { "ballad", "rnb" }, themes = { "breakup", "rainy_night", "time_capsule", "first_love" }, moods = { "melancholy", "heal", "nostalgic", "lonely" } },
-    { name = "雨窗慢镜头", bonus = 16, genres = { "ballad" }, themes = { "rainy_night", "breakup" }, moods = { "melancholy", "lonely" }, textures = { "piano", "strings" } },
-    { name = "巷口宣言", bonus = 13, genres = { "hiphop", "trap" }, themes = { "city", "revenge", "idol_daily" }, moods = { "rebel", "dark", "sexy" } },
-    { name = "低频回击", bonus = 15, genres = { "hiphop", "trap" }, themes = { "city", "revenge" }, moods = { "rebel", "dark" }, textures = { "bass_808", "glitch" } },
-    { name = "安可冲刺", bonus = 14, genres = { "rock", "anthem" }, themes = { "dream", "youth", "revenge", "comeback_king" }, moods = { "fiery", "rebel", "epic" } },
-    { name = "旗帜落点", bonus = 17, genres = { "rock", "anthem" }, themes = { "comeback_king", "dream" }, moods = { "epic", "fiery" }, textures = { "guitar", "orchestra" } },
-    { name = "霓虹裂隙", bonus = 12, genres = { "electronic", "trap", "hyperpop" }, themes = { "cosmos", "game", "mirror_self" }, moods = { "dark", "epic", "glam", "ecstasy" } },
-    { name = "失真星图", bonus = 15, genres = { "electronic", "hyperpop" }, themes = { "cosmos", "mirror_self" }, moods = { "ecstasy", "dark" }, textures = { "vocoder", "glitch" } },
-    { name = "公路蓝调", bonus = 11, genres = { "folk", "ballad" }, themes = { "travel", "summer", "friendship" }, moods = { "heal", "easy", "nostalgic" } },
-    { name = "站台原声", bonus = 13, genres = { "folk" }, themes = { "travel", "summer" }, moods = { "heal", "easy" }, textures = { "acoustic", "guitar" } },
+    { name = "毕业季慢歌", bonus = 13, genres = { "ballad", "rnb", "pop" }, themes = { "first_love", "campus" }, moods = { "melancholy", "sweet" } },
+    { name = "未接来电", bonus = 13, genres = { "rnb", "pop" }, themes = { "breakup", "first_love", "city" }, moods = { "lonely", "sexy", "melancholy", "sweet" } },
+    { name = "黑胶情书", bonus = 14, genres = { "jazz" }, themes = { "breakup" }, moods = { "nostalgic", "melancholy" }, textures = { "piano" } },
     { name = "海岸律动", bonus = 13, genres = { "latin", "dance" }, themes = { "summer", "festival", "club" }, moods = { "sexy", "fiery", "playful" } },
-    { name = "铜管热浪", bonus = 15, genres = { "latin" }, themes = { "summer", "festival" }, moods = { "sexy", "fiery" }, textures = { "brass", "heavy_drums" } },
-    { name = "楼顶夜台", bonus = 12, genres = { "jazz", "rnb", "city_pop" }, themes = { "city", "club", "rainy_night" }, moods = { "sexy", "glam", "easy", "lonely" } },
-    { name = "霓虹调酒", bonus = 14, genres = { "jazz", "city_pop" }, themes = { "city", "club" }, moods = { "easy", "sexy" }, textures = { "brass", "synth" } },
-    { name = "镜头前的我们", bonus = 10, genres = { "pop", "anthem", "city_pop" }, themes = { "idol_daily", "festival", "dream", "cheer_myth" }, moods = { "glam", "fiery", "sweet", "ecstasy" } },
-    { name = "王座回响", bonus = 18, genres = { "pop", "dance", "anthem" }, themes = { "comeback_king", "national_encore", "world_tour" }, moods = { "fiery", "glam", "epic", "ecstasy" } },
-    { name = "十年留言板", bonus = 17, genres = { "ballad", "rnb", "folk" }, themes = { "cheer_myth", "time_capsule", "friendship" }, moods = { "heal", "nostalgic", "bittersweet" } },
-    { name = "镜像实验体", bonus = 15, genres = { "hyperpop", "electronic", "trap" }, themes = { "mirror_self", "cosmos", "game" }, moods = { "dark", "rebel", "ecstasy" } },
-    { name = "巡演派对线", bonus = 16, genres = { "latin", "disco", "dance" }, themes = { "world_tour", "festival", "summer" }, moods = { "sexy", "glam", "fiery" } },
-    { name = "复古夜航", bonus = 14, genres = { "jazz", "city_pop" }, themes = { "time_capsule", "city", "rainy_night" }, moods = { "nostalgic", "easy", "lonely" } },
-    { name = "未接来电", bonus = 13, genres = { "rnb", "pop" }, themes = { "breakup", "first_love", "city" }, moods = { "bittersweet", "sexy", "lonely", "sweet", "melancholy" } },
-    { name = "丝绒夜色", bonus = 14, genres = { "rnb" }, themes = { "club", "city" }, moods = { "sexy", "glam" }, textures = { "bass_808", "synth" } },
-    { name = "闪光舞厅", bonus = 13, genres = { "disco", "pop", "dance" }, themes = { "festival", "club", "summer" }, moods = { "playful", "ecstasy", "glam" } },
-    { name = "镜球心跳", bonus = 14, genres = { "disco" }, themes = { "club", "festival" }, moods = { "ecstasy", "glam" }, textures = { "synth", "heavy_drums" } },
-    { name = "练习室夜灯", bonus = 12, genres = { "ballad", "pop" }, themes = { "dream", "youth", "friendship" }, moods = { "heal", "sweet", "nostalgic" } },
-    { name = "粉丝信箱", bonus = 13, genres = { "pop" }, themes = { "idol_daily", "cheer_myth" }, moods = { "sweet", "playful", "glam" }, textures = { "vocal_stack", "synth" } },
+    { name = "汽水气泡", bonus = 12, genres = { "pop", "dance" }, themes = { "summer", "festival", "travel" }, moods = { "playful", "heartbeat", "easy" } },
+    { name = "热浪桑巴", bonus = 15, genres = { "latin" }, themes = { "summer", "festival" }, moods = { "sexy", "fiery" }, textures = { "heavy_drums", "synth" } },
+    { name = "海岸电台", bonus = 13, genres = { "pop" }, themes = { "city", "summer", "club" }, moods = { "easy", "sexy", "nostalgic" } },
+    { name = "帐篷吉他夜", bonus = 11, genres = { "ballad" }, themes = { "friendship", "youth", "travel" }, moods = { "easy", "heal", "playful" } },
+    { name = "公路蓝调", bonus = 11, genres = { "ballad", "pop" }, themes = { "travel", "summer", "friendship" }, moods = { "heal", "easy", "nostalgic" } },
+    { name = "站台吉他", bonus = 13, genres = { "ballad" }, themes = { "travel", "summer" }, moods = { "heal", "easy" }, textures = { "guitar", "piano" } },
     { name = "放学后节拍", bonus = 12, genres = { "dance", "pop" }, themes = { "youth", "campus", "summer" }, moods = { "playful", "fiery", "easy" } },
-    { name = "闯关配乐", bonus = 12, genres = { "electronic", "dance" }, themes = { "game", "cosmos" }, moods = { "ecstasy", "fiery", "easy" } },
-    { name = "地下通关码", bonus = 14, genres = { "trap", "hiphop" }, themes = { "club", "revenge", "mirror_self" }, moods = { "sexy", "dark", "rebel" } },
-    { name = "旧票根", bonus = 12, genres = { "folk", "rnb" }, themes = { "rainy_night", "travel", "time_capsule" }, moods = { "nostalgic", "lonely", "heal" } },
-    { name = "车库回声", bonus = 13, genres = { "rock" }, themes = { "youth", "revenge", "city" }, moods = { "rebel", "fiery", "dark" } },
-    { name = "失恋扩音器", bonus = 14, genres = { "rock" }, themes = { "breakup", "rainy_night" }, moods = { "melancholy", "rebel", "lonely" }, textures = { "guitar" } },
-    { name = "万人合唱位", bonus = 17, genres = { "anthem", "pop" }, themes = { "national_encore", "cheer_myth", "comeback_king" }, moods = { "epic", "glam", "fiery" } },
-    { name = "终章烟火", bonus = 19, genres = { "anthem" }, themes = { "world_tour", "national_encore" }, moods = { "epic", "ecstasy" }, textures = { "orchestra", "vocal_stack" } },
-    { name = "海岸线电台", bonus = 13, genres = { "city_pop" }, themes = { "city", "summer", "club" }, moods = { "easy", "sexy", "nostalgic" } },
-    { name = "卡带黄昏", bonus = 14, genres = { "city_pop" }, themes = { "time_capsule", "rainy_night" }, moods = { "nostalgic", "lonely", "bittersweet" }, textures = { "synth", "vocoder" } },
-    { name = "滤镜过载", bonus = 14, genres = { "hyperpop" }, themes = { "mirror_self", "game", "idol_daily" }, moods = { "ecstasy", "rebel", "playful" } },
-    { name = "像素易容", bonus = 16, genres = { "hyperpop" }, themes = { "mirror_self", "cosmos" }, moods = { "glam", "dark" }, textures = { "vocoder", "glitch" } },
-    { name = "末班钢琴", bonus = 12, genres = { "jazz" }, themes = { "club", "city", "rainy_night" }, moods = { "lonely", "sexy", "easy" } },
-    { name = "黑胶情书", bonus = 14, genres = { "jazz" }, themes = { "time_capsule", "breakup" }, moods = { "nostalgic", "bittersweet", "melancholy" }, textures = { "piano", "brass" } },
-    { name = "午夜桑巴", bonus = 13, genres = { "latin", "disco" }, themes = { "club", "city" }, moods = { "sexy", "glam", "ecstasy" } },
-    { name = "应援灯海", bonus = 15, genres = { "ballad" }, themes = { "cheer_myth", "friendship", "dream" }, moods = { "heal", "sweet", "bittersweet" } },
-    { name = "毕业季慢歌", bonus = 13, genres = { "ballad", "rnb", "pop" }, themes = { "first_love", "campus" }, moods = { "bittersweet", "melancholy", "sweet" } },
-    { name = "回归首秀", bonus = 16, genres = { "dance", "electronic", "pop" }, themes = { "comeback_king", "festival" }, moods = { "glam", "fiery", "epic" } },
+    { name = "练习室夜灯", bonus = 12, genres = { "ballad", "pop" }, themes = { "dream", "youth", "friendship" }, moods = { "heal", "sweet", "nostalgic" } },
     { name = "练习生说唱课", bonus = 11, genres = { "hiphop", "pop" }, themes = { "idol_daily", "youth", "city" }, moods = { "playful", "rebel", "easy" } },
-    { name = "主舞台降落", bonus = 15, genres = { "electronic" }, themes = { "festival", "world_tour" }, moods = { "ecstasy", "epic", "fiery" }, textures = { "heavy_drums", "synth" } },
-    { name = "帐篷吉他夜", bonus = 11, genres = { "folk" }, themes = { "friendship", "youth", "travel" }, moods = { "easy", "heal", "playful" } },
-    { name = "虚空掉落物", bonus = 13, genres = { "trap" }, themes = { "cosmos", "game", "mirror_self" }, moods = { "dark", "epic", "ecstasy" } },
+    { name = "燃舞节拍", bonus = 13, genres = { "dance" }, themes = { "youth" }, moods = { "fiery", "playful", "heartbeat" }, textures = { "heavy_drums", "synth" } },
+    { name = "化妆间独白", bonus = 12, genres = { "rnb" }, themes = { "idol_daily", "city" }, moods = { "glam", "lonely" } },
+    { name = "镜头前的我们", bonus = 10, genres = { "pop" }, themes = { "idol_daily", "festival", "dream" }, moods = { "glam", "fiery", "sweet", "heartbeat" } },
+    { name = "粉丝来信", bonus = 13, genres = { "pop" }, themes = { "idol_daily" }, moods = { "sweet", "playful", "glam" }, textures = { "vocal_stack", "synth" } },
+    { name = "午夜打点", bonus = 16, genres = { "dance", "electronic", "disco" }, themes = { "club", "festival" }, moods = { "fiery", "sexy", "glam", "heartbeat", "playful" } },
+    { name = "主舞台脉冲", bonus = 17, genres = { "dance", "electronic" }, themes = { "festival", "club" }, moods = { "heartbeat", "fiery" }, textures = { "heavy_drums", "synth" } },
+    { name = "霓虹调酒", bonus = 14, genres = { "jazz" }, themes = { "city", "club" }, moods = { "easy", "sexy" }, textures = { "synth" } },
+    { name = "楼顶夜台", bonus = 12, genres = { "jazz", "rnb" }, themes = { "city", "club", "rainy_night" }, moods = { "sexy", "glam", "easy", "lonely" } },
+    { name = "丝绒夜色", bonus = 14, genres = { "rnb" }, themes = { "club", "city" }, moods = { "sexy", "glam" }, textures = { "synth" } },
+    { name = "地下街区", bonus = 14, genres = { "hiphop" }, themes = { "city" }, moods = { "sexy", "dark", "rebel" } },
+    { name = "巷口宣言", bonus = 13, genres = { "hiphop" }, themes = { "city", "idol_daily" }, moods = { "rebel", "dark", "sexy" } },
+    { name = "低频回击", bonus = 15, genres = { "hiphop" }, themes = { "city" }, moods = { "rebel", "dark" }, textures = { "heavy_drums", "synth" } },
+    { name = "车库回声", bonus = 13, genres = { "rock" }, themes = { "youth", "city" }, moods = { "rebel", "fiery", "dark" } },
+    { name = "雨窗慢镜头", bonus = 16, genres = { "ballad" }, themes = { "rainy_night", "breakup" }, moods = { "melancholy", "lonely" }, textures = { "piano", "strings" } },
+    { name = "伞下独白", bonus = 15, genres = { "ballad", "rnb" }, themes = { "breakup", "rainy_night", "first_love" }, moods = { "melancholy", "heal", "nostalgic", "lonely" } },
+    { name = "失恋扩音器", bonus = 14, genres = { "rock" }, themes = { "breakup", "rainy_night" }, moods = { "melancholy", "rebel", "lonely" }, textures = { "guitar" } },
+    { name = "旧票根", bonus = 12, genres = { "ballad", "rnb" }, themes = { "rainy_night", "travel" }, moods = { "nostalgic", "lonely", "heal" } },
+    { name = "卡带黄昏", bonus = 14, genres = { "rnb" }, themes = { "rainy_night" }, moods = { "nostalgic", "lonely" }, textures = { "synth" } },
     { name = "电梯里的歌", bonus = 12, genres = { "rnb", "ballad" }, themes = { "city", "rainy_night" }, moods = { "lonely", "sexy", "melancholy" } },
-    { name = "汽水气泡", bonus = 12, genres = { "pop", "dance" }, themes = { "summer", "festival", "travel" }, moods = { "playful", "ecstasy", "easy" } },
-    { name = "时差派对", bonus = 14, genres = { "disco", "latin" }, themes = { "world_tour", "club" }, moods = { "glam", "sexy", "fiery" } },
-    { name = "反击倒计时", bonus = 15, genres = { "anthem", "rock" }, themes = { "revenge", "comeback_king", "dream" }, moods = { "epic", "rebel", "fiery" } },
-    { name = "化妆间独白", bonus = 12, genres = { "pop", "rnb" }, themes = { "mirror_self", "idol_daily" }, moods = { "glam", "bittersweet", "lonely" } },
-    { name = "闯关编舞", bonus = 13, genres = { "dance" }, themes = { "game", "youth" }, moods = { "fiery", "playful", "ecstasy" }, textures = { "heavy_drums", "synth" } },
-    { name = "全民慢板", bonus = 16, genres = { "ballad", "folk" }, themes = { "national_encore", "time_capsule" }, moods = { "nostalgic", "heal", "epic" } },
+    { name = "复古夜航", bonus = 14, genres = { "jazz" }, themes = { "city", "rainy_night" }, moods = { "nostalgic", "easy", "lonely" } },
+    { name = "霓虹裂隙", bonus = 12, genres = { "electronic" }, themes = { "cosmos" }, moods = { "dark", "epic", "glam", "heartbeat" } },
+    { name = "星轨失焦", bonus = 15, genres = { "electronic" }, themes = { "cosmos" }, moods = { "heartbeat", "dark" }, textures = { "synth" } },
+    { name = "数码倒影", bonus = 16, genres = { "electronic" }, themes = { "cosmos" }, moods = { "glam", "dark" }, textures = { "synth" } },
+    { name = "镜中倒影", bonus = 15, genres = { "electronic" }, themes = { "cosmos" }, moods = { "dark", "rebel", "heartbeat" } },
+    { name = "星尘坠落", bonus = 13, genres = { "electronic" }, themes = { "cosmos" }, moods = { "dark", "epic", "heartbeat" } },
+    { name = "追光配乐", bonus = 12, genres = { "electronic", "dance" }, themes = { "cosmos" }, moods = { "heartbeat", "fiery", "easy" } },
+    { name = "滤镜之下", bonus = 14, genres = { "electronic" }, themes = { "cosmos", "idol_daily" }, moods = { "heartbeat", "rebel", "playful" } },
+    { name = "主舞台降临", bonus = 15, genres = { "electronic" }, themes = { "festival" }, moods = { "heartbeat", "epic", "fiery" }, textures = { "heavy_drums", "synth" } },
+    { name = "回归首秀", bonus = 16, genres = { "dance", "electronic", "pop" }, themes = { "comeback_king", "festival" }, moods = { "glam", "fiery", "epic" } },
+    { name = "安可冲刺", bonus = 14, genres = { "rock", "pop" }, themes = { "comeback_king", "dream", "youth" }, moods = { "fiery", "rebel", "epic" } },
+    { name = "荣光时刻", bonus = 17, genres = { "rock", "pop" }, themes = { "comeback_king", "dream" }, moods = { "epic", "fiery" }, textures = { "guitar", "strings" } },
+    { name = "王座回响", bonus = 18, genres = { "pop", "dance" }, themes = { "comeback_king", "festival" }, moods = { "fiery", "glam", "epic", "heartbeat" } },
+    { name = "万人合唱", bonus = 17, genres = { "pop", "rock" }, themes = { "comeback_king", "festival" }, moods = { "epic", "glam", "fiery" } },
+    { name = "安可烟火", bonus = 19, genres = { "rock" }, themes = { "festival", "travel" }, moods = { "epic", "heartbeat" }, textures = { "strings", "vocal_stack" } },
+    { name = "回归倒计时", bonus = 15, genres = { "rock", "pop" }, themes = { "comeback_king", "dream" }, moods = { "epic", "rebel", "fiery" } },
+    { name = "国民慢歌", bonus = 16, genres = { "ballad", "pop" }, themes = { "comeback_king", "friendship" }, moods = { "nostalgic", "heal", "epic" } },
+    { name = "巡回派对", bonus = 16, genres = { "latin", "disco", "dance" }, themes = { "festival", "summer" }, moods = { "sexy", "glam", "fiery" } },
+    { name = "时差派对", bonus = 14, genres = { "disco", "latin" }, themes = { "travel", "club" }, moods = { "glam", "sexy", "fiery" } },
+    { name = "十年之约", bonus = 17, genres = { "ballad", "rnb" }, themes = { "friendship", "idol_daily" }, moods = { "heal", "nostalgic" } },
+    { name = "应援灯海", bonus = 15, genres = { "ballad" }, themes = { "friendship", "dream" }, moods = { "heal", "sweet" } },
+    { name = "闪光舞厅", bonus = 13, genres = { "disco", "pop", "dance" }, themes = { "festival", "club", "summer" }, moods = { "playful", "heartbeat", "glam" } },
+    { name = "镜球心跳", bonus = 14, genres = { "disco" }, themes = { "club", "festival" }, moods = { "heartbeat", "glam" }, textures = { "synth", "heavy_drums" } },
+    { name = "末班钢琴", bonus = 12, genres = { "jazz" }, themes = { "club", "city", "rainy_night" }, moods = { "lonely", "sexy", "easy" } },
+    { name = "午夜桑巴", bonus = 13, genres = { "latin", "disco" }, themes = { "club", "city" }, moods = { "sexy", "glam", "heartbeat" } },
 }
+
 
 Catalogs.FIRST_NAMES = {
     "安然", "知夏", "若琳", "以晴", "星妍", "可颂", "芷晴", "悠真", "静仪", "澄心",
@@ -649,7 +728,19 @@ Catalogs.SONG_TITLES = {
     "粉红日程", "夜班星光", "热搜预备", "应援色卡", "首周热度", "安可余温",
 }
 
-Catalogs.NUMBER_ONE_SCORE = 72
+-- 一位不再由固定分数线判定：打歌节目榜单第一即一位（见 PromotionService.SettleShow）
+
+-- 综艺/电台曝光量里程碑：每场结算按「(分数+难度×3)×系数×节目粉丝系数」得出收视/收听人次，
+-- 各节目按生涯累计分档（对应 YouTube 播放量认证/综艺收视率/电台收听量）
+Catalogs.EXPOSURE = {
+    viewerCoef = 600,   -- 综艺每场收视系数
+    listenerCoef = 600, -- 电台每场收听系数
+    tiers = {
+        { id = "gold", label = "金色", threshold = 100000 },
+        { id = "platinum", label = "铂金", threshold = 500000 },
+        { id = "diamond", label = "钻石", threshold = 1000000 },
+    },
+}
 
 -- 经济克制（M6）：避免一公开暴富
 Catalogs.ECONOMY = {
@@ -660,6 +751,39 @@ Catalogs.ECONOMY = {
     stageFansCoef = 2.8,       -- 原 6
     personalStageCoef = 0.85,  -- 原 1.8
     numberOneBonus = 0.2,
+}
+
+-- 个人粉构成：个人粉 = 路人粉 + 死忠粉。
+-- 路人粉：拉动音源与趋势增长；死忠粉：拉动专辑销量。
+-- 各加粉来源的 路人/死忠 拆分比例（路人是大基数，死忠是购买力）。
+Catalogs.FAN_SPLIT = {
+    stage = { casual = 0.60, loyal = 0.40 },    -- 舞台吸路人也吸粉圈
+    sales = { casual = 0.40, loyal = 0.60 },    -- 买专辑的偏死忠
+    activity = { casual = 0.70, loyal = 0.30 }, -- 日常活动带路人
+    trend = { casual = 0.80, loyal = 0.20 },    -- 热搜带路人为主
+    initial = { casual = 0.70, loyal = 0.30 },  -- 开局新粉默认构成
+}
+
+-- 路人/死忠的加成强度：
+--   casualStreamCoef：每 X 路人粉让音源日播放 +100%
+--   loyalSalesCoef ：每 X 死忠粉让专辑销量 +100%
+--   trendCasualCoef：每 X 路人粉让热搜热度 +100%
+Catalogs.FAN_POWER = {
+    casualStreamCoef = 12000,
+    loyalSalesCoef = 8000,
+    trendCasualCoef = 15000,
+}
+
+-- 黑粉：不喜欢该偶像的人数。做出不适行为 / 触发不利事件 / 上坏趋势会累积。
+-- 黑粉越多 → 组合粉丝增长率越低（1/(1+h/200)，200 黑粉减半）；销量略降（最多 -20%）。
+Catalogs.HATER = {
+    gainBadTrend = 15,       -- 坏个人趋势（翻车）累积黑粉
+    gainBadGroupTrend = 10,  -- 组合坏趋势每位成员累积
+    gainFlop = 6,            -- 舞台翻车（低分）每位参与者累积
+    growthFactorAt = 200,    -- 黑粉 200 → 粉丝增长 ×0.5
+    salesPenaltyMax = 0.2,   -- 销量最多降 20%
+    salesPenaltyAt = 4000,   -- 黑粉 4000 → 销量 -20%
+    decayPerDay = 0.98,      -- 每日自然衰减系数（×0.98/天，约 34 天减半）
 }
 
 -- 粉丝评论池（按内部曲类/结果，公开后可见；禁止展示曲类名）
@@ -981,6 +1105,303 @@ function Catalogs.PickComments(internalClass, opts)
     return result
 end
 
+-- ===== 模拟微博社区（社区页：热搜 + 公司微博 + 网友评论）=====
+
+-- 公司微博发帖模板（{group}/{album} 占位符替换为组合名/专辑名）
+Catalogs.WEIBO_POST_TEMPLATES = {
+    debut = {
+        "「{group}」正式出道！首张专辑《{album}》今日全网上线，感谢每一位等待的粉丝，从今天起一起发光吧。",
+        "我们出道啦！「{group}」首张专辑《{album}》正式公开，欢迎来到我们的世界。",
+    },
+    comeback = {
+        "「{group}」携新专辑《{album}》正式回归！这次准备了全新的舞台与曲目，敬请期待。",
+        "久等了！「{group}」回归企划公开，《{album}》今日上线，新歌新舞台即刻开启。",
+    },
+    -- 舞台/综艺/电台节目动态（{show} 节目名 {song} 曲目名）
+    show = {
+        "「{group}」登上{show}舞台，带来新曲《{song}》的精彩表演，现场气氛火热！",
+        "「{group}」今日{show}舞台圆满结束，感谢每一位现场与屏幕前的观众！",
+        "「{group}」{show}舞台高清直拍来了，舞台表现力拉满！",
+    },
+    -- 杂志拍摄动态（{magazine} 杂志名）
+    magazine = {
+        "「{group}」全新杂志写真公开！登上《{magazine}》，展现不一样的魅力。",
+        "「{group}」杂志专访上线《{magazine}》，聊聊舞台背后的故事。",
+        "《{magazine}》x「{group}」大片释出，这组造型也太好看了！",
+    },
+}
+
+-- 虚拟杂志名池（拍杂志后发布微博使用）
+Catalogs.MAGAZINE_NAMES = {
+    "星光周刊", "偶像志", "潮流画报", "音乐前线", "星尚月刊",
+    "新青年娱乐", "元气星球", "大银幕内刊",
+}
+
+-- 微博热搜话题模板
+Catalogs.WEIBO_HOT_TOPICS = {
+    debut = "{group}出道",
+    comeback = "{group}回归",
+    numberOne = "{group}打歌一位",
+    stage_high = "{group}舞台封神",
+    stage_low = "{group}舞台争议",
+    song_hot = "{song}全网安利",
+    sales = "《{album}》销量",
+    debut_song = "{song}出道曲",
+    magazine = "{group}杂志大片",
+}
+
+-- 新世界默认热搜：不关联具体玩家，只用于填充开局热搜榜。
+Catalogs.WEIBO_DEFAULT_HOT_TOPICS = {
+    {
+        text = "霓虹心跳回归舞台",
+        heat = 86,
+        detail = "虚拟女团「霓虹心跳」携新单曲《夜色心动》回归，首个打歌舞台的编舞片段引发热议。",
+    },
+    {
+        text = "霓虹心跳主打编舞出圈",
+        heat = 74,
+        detail = "「霓虹心跳」回归舞台中的副歌手势舞被网友争相模仿，相关片段正在快速扩散。",
+    },
+    {
+        text = "蓝调少年新歌首舞台",
+        heat = 63,
+        detail = "虚拟男团「蓝调少年」带着新歌《凌晨四点》登上晚间舞台，现场氛围成为讨论焦点。",
+    },
+    {
+        text = "霓虹心跳回归造型讨论",
+        heat = 57,
+        detail = "「霓虹心跳」本次回归采用复古霓虹造型，成员妆造和舞台视觉引发粉丝讨论。",
+    },
+}
+
+
+-- 个人趋势（单人热搜）：与偶像个人相关的好/坏热搜。
+-- 好趋势在榜期间持续吸粉 + 提振心情；坏趋势持续掉粉 + 打击心情。
+Catalogs.WEIBO_PERSON_TRENDS = {
+    idol_good = {
+        { text = "{name}直拍爆火", detail = "「{name}」的直拍播放量暴涨，全网都在刷。在榜期间持续为 TA 吸粉、提振心情。" },
+        { text = "{name}舞台圈粉", detail = "「{name}」凭借舞台表现圈粉无数。在榜期间持续为 TA 吸粉、提振心情。" },
+        { text = "{name}唱功获赞", detail = "「{name}」的唱功被乐评人点名表扬。在榜期间持续为 TA 吸粉、提振心情。" },
+        { text = "{name}颜值出圈", detail = "「{name}」的饭拍图出圈了，路人都在问是谁。在榜期间持续为 TA 吸粉、提振心情。" },
+        { text = "{name}表情管理教科书", detail = "「{name}」的表情管理被粉丝做成教程。在榜期间持续为 TA 吸粉、提振心情。" },
+    },
+    idol_bad = {
+        { text = "{name}舞台失误", detail = "「{name}」的舞台失误被反复讨论。在榜期间持续让 TA 掉粉、影响心情。" },
+        { text = "{name}划水争议", detail = "「{name}」被指划水，粉丝和路人都看不下去了。在榜期间持续让 TA 掉粉、影响心情。" },
+        { text = "{name}状态不佳", detail = "「{name}」的状态引发粉丝担忧。在榜期间持续让 TA 掉粉、影响心情。" },
+        { text = "{name}音准翻车", detail = "「{name}」的高音翻车现场被全网转发。在榜期间持续让 TA 掉粉、影响心情。" },
+        { text = "{name}消极怠工", detail = "「{name}」的消极表现被镜头拍到，舆论哗然。在榜期间持续让 TA 掉粉、影响心情。" },
+    },
+}
+
+-- 网友昵称池（评论区模拟网友身份，真实微博风格：平实日常、简短好记）
+Catalogs.WEIBO_NETIZENS = {
+    -- 简单小名
+    "阿茶", "小七", "糖糖", "柚子", "小满", "七月", "星星", "阿远",
+    "小鹿", "团团", "苏苏", "小北", "阿黎", "安安", "粒粒", "绵绵",
+    "泡泡", "浅浅", "默默", "叶子", "小宇", "阿泽", "漫漫", "桃桃",
+    -- 名字+状态
+    "柚子要开心", "小七不熬夜", "阿茶爱喝粥", "星星睡不醒", "团团在追星",
+    "小满要暴富", "阿黎在听歌", "小北不下班", "粒粒不吃辣", "绵绵在发呆",
+    "苏苏要睡觉", "叶子在看舞台", "小鹿跑得慢", "漫漫在攒钱", "安安睡个好觉",
+    -- 英文名
+    "Lin", "Momo", "Coco", "Xiaoyu", "Cici", "Ivy", "Mia", "Lemon", "Sugar", "Mochi",
+    -- 简短状态/吐槽
+    "今天不上班", "明天也要早起", "有点困了", "在睡觉勿扰", "干饭人干饭魂",
+    "划水选手", "咸鱼翻身中", "蹲舞台", "在追星勿扰", "路过打call",
+}
+
+-- 微博评论区模拟网友反馈池（口语化、真实感强）。
+-- 占位符：{member}=成员名 {song}=曲目名 {show}=节目名 {group}=组合名 {album}=专辑名
+Catalogs.WEIBO_COMMENTS = {
+    -- 粉丝喜欢谁 / 谁人气高
+    idol_praise = {
+        "{member} 今天也太绝了吧！！",
+        "啊啊啊啊 {member} 好帅/好好看",
+        "{member} 这波真的圈粉",
+        "{member} 状态也太好了",
+        "被 {member} 圈粉了 谁懂",
+        "{member} 的直拍我看了三遍",
+        "{member} 表现力是真的强",
+        "路人表示 {member} 确实不错",
+        "{member} 唱歌好好听啊",
+        "{member} 一出来我直接尖叫",
+        "镜头切到 {member} 我就走不动了",
+        "{member} 今晚表现满分",
+        "{member} 也太亮眼了",
+        "{member} 人气是真的高 弹幕全是 TA",
+    },
+    -- 谁发挥不好 / 不受人喜欢
+    idol_critique = {
+        "{member} 这场是不是状态不太行",
+        "{member} 有点拉胯了",
+        "{member} 表现力还是要练练",
+        "这波 {member} 确实没接住",
+        "{member} 走位是不是慢半拍",
+        "{member} 高音有点飘啊",
+        "不是黑 但 {member} 这场真的不行",
+        "{member} 镜头一多就有点尴尬",
+        "{member} 这场有点划水",
+        "{member} 表情管理是不是崩了",
+        "{member} 这 part 给得太浪费了",
+        "{member} 节奏有点跟不上",
+        "{member} 这场存在感好低",
+    },
+    -- 歌曲做得好
+    song_praise = {
+        "《{song}》循环一整天了",
+        "《{song}》好好听！！",
+        "《{song}》副歌太上头了",
+        "《{song}》是这张专的惊喜",
+        "《{song}》真的可以",
+        "《{song}》听一遍就记住了",
+        "《{song}》编曲也太顶了",
+        "《{song}》越听越上头",
+        "《{song}》单曲循环中 戒不掉",
+        "《{song}》一出来我就知道稳了",
+        "《{song}》太好哭了吧",
+        "《{song}》的词写得好",
+    },
+    -- 歌曲中规中矩
+    song_neutral = {
+        "《{song}》还行吧",
+        "《{song}》一般般",
+        "《{song}》没太大感觉",
+        "《{song}》不难听 但没记忆点",
+        "《{song}》就那样",
+        "《{song}》可以但没必要",
+        "《{song}》听一遍就忘了",
+    },
+    -- 哪些歌曲做得不好
+    song_critique = {
+        "《{song}》不行 跳过",
+        "《{song}》太普通了",
+        "《{song}》这首不太行",
+        "《{song}》听完就忘了",
+        "《{song}》放专辑里有点凑数",
+        "《{song}》副歌一点记忆点都没有",
+        "《{song}》这编曲是认真的吗",
+        "《{song}》词太空了",
+        "《{song}》浪费了这概念",
+        "《{song}》我听完直接快进",
+    },
+    -- 舞台表现好
+    stage_praise = {
+        "{show} 这场真的炸",
+        "{show} 舞台可以反复看",
+        "{show} 全场最佳预定",
+        "{show} 完成度好高",
+        "{show} 舞台也太顶了",
+        "{show} 看直播都这么燃",
+        "{show} 这场没白等",
+        "{show} 舞台运镜都在线",
+        "{show} 直接封神",
+    },
+    -- 在哪个舞台表现不好
+    stage_critique = {
+        "{show} 这场有点乱",
+        "{show} 状态不太对",
+        "{show} 这场表现一般",
+        "{show} 舞台有点失望",
+        "{show} 这场不太行",
+        "{show} 走位都乱了",
+        "{show} 音准问题有点明显",
+        "{show} 这场划水痕迹重",
+        "{show} 看完有点沉默",
+    },
+    -- 一般性评价
+    general = {
+        "来了来了",
+        "蹲到了",
+        "好耶",
+        "不错不错",
+        "支持支持",
+        "期待舞台",
+        "呜呜呜好好看",
+        "这也太好看了吧",
+        "前排",
+        "占个位置",
+        "视频呢 我要看",
+        "看完点个赞再走",
+        "这波可以",
+        "真的假的",
+        "火钳刘明",
+        "啊啊啊终于等到",
+        "存图了",
+        "等了好久",
+        "来了来了来了",
+        "先赞再看",
+    },
+}
+
+-- ===== 公司等级（1~30）与评级（金/银/铜）=====
+
+Catalogs.COMPANY_MAX_LEVEL = 30
+
+--- 公司 Lv.N → N+1 所需经验。前期快、后期慢（累计到 30 级约 3.2 万经验）。
+function Catalogs.CompanyExpToNext(level)
+    level = math.max(1, math.min(tonumber(level) or 1, Catalogs.COMPANY_MAX_LEVEL))
+    if level >= Catalogs.COMPANY_MAX_LEVEL then return 0 end
+    local k = level - 1
+    return math.floor(80 + 45 * k + 1.5 * k * k)
+end
+
+-- 公司经验来源：做活动（结算时获得）
+Catalogs.COMPANY_EXP_SOURCES = {
+    activity_teaser = 60,
+    activity_magazine = 50,
+    activity_social = 25,
+    activity_fansign = 70,
+    show_settle = 25,
+    release_ended = 150,
+}
+
+function Catalogs.ActivityCompanyExp(activityId)
+    return Catalogs.COMPANY_EXP_SOURCES["activity_" .. tostring(activityId)] or 30
+end
+
+-- 评级定义：每周按 16 家竞争池排名，前 10 名获奖牌（金 1-3 / 银 4-6 / 铜 7-10），其余无奖牌
+Catalogs.COMPANY_RATINGS = {
+    gold = {
+        id = "gold", label = "金牌公司", short = "金",
+        desc = "本周表现领跑竞争池，解锁专属企划（开发中）",
+        color = { 255, 204, 92, 255 }, colorDark = { 196, 138, 36, 255 },
+    },
+    silver = {
+        id = "silver", label = "银牌公司", short = "银",
+        desc = "本周表现稳健，接近头部",
+        color = { 198, 212, 228, 255 }, colorDark = { 132, 148, 168, 255 },
+    },
+    bronze = {
+        id = "bronze", label = "铜牌公司", short = "铜",
+        desc = "本周表现进入前 10，仍需加油",
+        color = { 216, 156, 114, 255 }, colorDark = { 162, 108, 74, 255 },
+    },
+    none = {
+        id = "none", label = "未上榜", short = "-",
+        desc = "本周未进入前 10，暂无奖牌",
+        color = { 190, 180, 190, 255 }, colorDark = { 150, 140, 155, 255 },
+    },
+}
+
+function Catalogs.RatingDef(id)
+    return Catalogs.COMPANY_RATINGS[id] or Catalogs.COMPANY_RATINGS.none
+end
+
+function Catalogs.RatingLabel(id)
+    return Catalogs.RatingDef(id).label
+end
+
+-- 评级结算的最低评分保底：低于它即使排名前 10 也按无奖牌计
+Catalogs.COMPANY_RATING_MIN_SCORE = 900
+
+-- 每周获奖牌名额：金 3 / 银 3 / 铜 4，其余无奖牌
+Catalogs.COMPANY_RATING_BADGES = {
+    { rankFrom = 1, rankTo = 3, rating = "gold" },
+    { rankFrom = 4, rankTo = 6, rating = "silver" },
+    { rankFrom = 7, rankTo = 10, rating = "bronze" },
+}
+
 function Catalogs.StyleLabel(id)
     return Catalogs.STYLE_LABEL[id] or tostring(id)
 end
@@ -1029,6 +1450,30 @@ function Catalogs.MaxStudioLevel()
     return Catalogs.STUDIO_LEVELS[#Catalogs.STUDIO_LEVELS].level
 end
 
+--- 房间等级配置（ROOM_LEVELS[roomId]）
+function Catalogs.RoomLevelConfig(roomId)
+    return Catalogs.ROOM_LEVELS[roomId]
+end
+
+--- 房间某级定义：超过最高级时取最后一级（只升不降，满级后沿用）
+function Catalogs.RoomLevelDef(roomId, level)
+    local config = Catalogs.ROOM_LEVELS[roomId]
+    if not config then return nil end
+    level = tonumber(level) or 1
+    local picked = config.defs[1]
+    for _, def in ipairs(config.defs) do
+        if def.level == level then return def end
+        if def.level <= level then picked = def end
+    end
+    return picked
+end
+
+--- 房间最高等级
+function Catalogs.MaxRoomLevel(roomId)
+    local config = Catalogs.ROOM_LEVELS[roomId]
+    return config and config.maxLevel or 1
+end
+
 --- Lv N → N+1 所需经验。前期快，后期贴近原型 521/6220 的体感。
 function Catalogs.StaffExpToNext(level)
     level = math.max(1, tonumber(level) or 1)
@@ -1061,12 +1506,88 @@ function Catalogs.TraitLabel(id)
     return trait and trait.label or tostring(id)
 end
 
+function Catalogs.Trait(id)
+    return Catalogs.TRAITS[id]
+end
+
 function Catalogs.PersonalityLabel(id)
     return Catalogs.PERSONALITY_LABEL[id] or tostring(id or "-")
 end
 
+function Catalogs.Personality(id)
+    for _, def in ipairs(Catalogs.PERSONALITIES) do
+        if def.id == id then return def end
+    end
+    return nil
+end
+
 function Catalogs.ReleaseType(id)
     return Catalogs.RELEASE_TYPES[id]
+end
+
+-- ===== 房间装修系统 =====
+-- 三类装饰层：backdrop=背景上的物品 / wall=墙面上的物品 / floor=贴墙落地的物品
+Catalogs.DECOR_LAYERS = {
+    { id = "backdrop", label = "背景物品" },
+    { id = "wall", label = "墙面物品" },
+    { id = "floor", label = "落地物品" },
+}
+
+-- 房间装饰槽位（五个房间共用布局），比例坐标：
+-- backdrop/wall：x/w 相对屏幕宽，y 为槽位中心相对墙高的比例；
+-- floor：x/w 相对屏幕宽，y 为落地点相对地板区高度的比例。
+Catalogs.DECOR_SLOTS = {
+    { id = "backdrop_center", layer = "backdrop", label = "主背景", x = 0.50, y = 0.60, w = 0.42 },
+    { id = "wall_l1", layer = "wall", label = "左墙·上格", x = 0.09, y = 0.24, w = 0.12 },
+    { id = "wall_l2", layer = "wall", label = "左墙·下格", x = 0.09, y = 0.54, w = 0.12 },
+    { id = "wall_l3", layer = "wall", label = "左墙·内格", x = 0.24, y = 0.38, w = 0.11 },
+    { id = "wall_r1", layer = "wall", label = "右墙·上格", x = 0.91, y = 0.24, w = 0.12 },
+    { id = "wall_r2", layer = "wall", label = "右墙·下格", x = 0.91, y = 0.56, w = 0.12 },
+    { id = "wall_r3", layer = "wall", label = "右墙·话筒位", x = 0.90, y = 0.40, w = 0.05 },
+    { id = "wall_r4", layer = "wall", label = "右墙·软木板位", x = 0.90, y = 0.76, w = 0.13 },
+    { id = "floor_left", layer = "floor", label = "左侧落地", x = 0.14, y = 0.12, w = 0.15 },
+    { id = "floor_right", layer = "floor", label = "右侧落地", x = 0.86, y = 0.12, w = 0.15 },
+}
+
+-- 装饰物品目录：asset 对应 assets/image/decor/<id>.png；aspect=宽/高。
+-- bonus.kind：train=练习室训练 / teach=教学室教学 / recover=休息室恢复 /
+-- quality=制作室录音品质 / inspiration=办公室灵感；放到匹配房间全额生效，其余房间减半。
+Catalogs.DECOR_ITEMS = {
+    { id = "poster_lumen", label = "LUMEN 海报", layer = "backdrop", aspect = 0.80, roomFit = "practice", bonus = { kind = "train", pct = 0.06 }, price = 800 },
+    { id = "board_cork", label = "公告软木板", layer = "wall", aspect = 1.36, roomFit = "office", bonus = { kind = "inspiration", rate = 0.6 }, price = 500 },
+    { id = "cube_headphones", label = "监听耳机格", layer = "wall", aspect = 0.92, roomFit = "studio", bonus = { kind = "quality", pct = 0.06 }, price = 600 },
+    { id = "cube_keyboard", label = "合成器格", layer = "wall", aspect = 1.39, roomFit = "studio", bonus = { kind = "quality", pct = 0.04 }, price = 500 },
+    { id = "cube_music", label = "音符格", layer = "wall", aspect = 0.98, roomFit = "practice", bonus = { kind = "train", pct = 0.04 }, price = 500 },
+    { id = "cube_trophy", label = "奖杯格", layer = "wall", aspect = 1.26, roomFit = "classroom", bonus = { kind = "teach", pct = 0.05 }, price = 550 },
+    { id = "cube_score", label = "乐谱格", layer = "wall", aspect = 0.97, roomFit = "classroom", bonus = { kind = "teach", pct = 0.04 }, price = 450 },
+    { id = "cube_camera", label = "相机格", layer = "wall", aspect = 0.95, roomFit = "studio", bonus = { kind = "quality", pct = 0.04 }, price = 500 },
+    { id = "cube_micstand", label = "麦克风架格", layer = "wall", aspect = 1.12, roomFit = "lounge", bonus = { kind = "recover", pct = 0.05 }, price = 500 },
+    { id = "cube_camcorder", label = "摄像机格", layer = "wall", aspect = 1.31, roomFit = "studio", bonus = { kind = "quality", pct = 0.04 }, price = 500 },
+    { id = "mic_hand", label = "手持麦克风", layer = "wall", aspect = 0.45, roomFit = "practice", bonus = { kind = "train", pct = 0.03 }, price = 300 },
+    { id = "floor_set", label = "音响控制台", layer = "floor", aspect = 1.07, roomFit = "office", bonus = { kind = "inspiration", rate = 0.8 }, price = 900 },
+    { id = "floor_plant", label = "观叶绿植", layer = "floor", aspect = 0.81, roomFit = "lounge", bonus = { kind = "recover", pct = 0.06 }, price = 700 },
+}
+
+function Catalogs.DecorItem(id)
+    for _, item in ipairs(Catalogs.DECOR_ITEMS) do
+        if item.id == id then return item end
+    end
+    return nil
+end
+
+function Catalogs.DecorSlot(id)
+    for _, slot in ipairs(Catalogs.DECOR_SLOTS) do
+        if slot.id == id then return slot end
+    end
+    return nil
+end
+
+function Catalogs.DecorItemsByLayer(layer)
+    local list = {}
+    for _, item in ipairs(Catalogs.DECOR_ITEMS) do
+        if item.layer == layer then table.insert(list, item) end
+    end
+    return list
 end
 
 return Catalogs

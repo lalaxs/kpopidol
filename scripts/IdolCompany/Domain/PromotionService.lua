@@ -7,17 +7,43 @@ local Time = require("IdolCompany.Core.Time")
 local MathUtil = require("IdolCompany.Core.MathUtil")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Shared = require("IdolCompany.Domain.Shared")
+local ConditionService = require("IdolCompany.Domain.ConditionService")
+local ShowEventService = require("IdolCompany.Domain.ShowEventService")
 
 local PromotionService = {}
 
-function PromotionService.MemberCompletion(sim, idol, song, release)
-    local perf = song.performance or { vocal = 50, dance = 30, rap = 20 }
-    local wV, wD, wR = (perf.vocal or 0) / 100, (perf.dance or 0) / 100, (perf.rap or 0) / 100
-    local skill = idol.stats.vocal * wV + idol.stats.dance * wD + idol.stats.rap * wR
-    local prepFactor = 0.55 + 0.45 * ((wV + wR) * (release.prep.vocal or 0) / 100 + wD * (release.prep.dance or 0) / 100)
-    local moodFactor = 0.82 + idol.condition.mood / 400 + idol.condition.health / 500
+-- SNS 热度轴折算上限：组合/回归相关微博热搜热度合计达到该值即满分。
+-- 热度量级参考：出道/回归话题约 30-70，舞台封神热搜约 50-90，一位约 90-150。
+local SNS_HEAT_CAP = 150
+
+function PromotionService.MemberCompletion(sim, idol, song, release, category)
+    local prep = release.prep or {}
+    local skill, prepFactor
+    if category and category ~= "music_show" then
+        -- 综艺/电台：按「综艺向」属性权重（外貌/情商/台风/口才/创作等），筹备影响轻
+        local w = Catalogs.SHOW_PERFORMANCE[category] or Catalogs.SHOW_PERFORMANCE.variety
+        skill = (idol.stats.vocal or 0) * w.vocal
+            + (idol.stats.dance or 0) * w.dance
+            + (idol.stats.rap or 0) * w.rap
+            + (idol.stats.stage or 0) * w.stage
+            + (idol.stats.looks or 0) * w.looks
+            + (idol.stats.eq or 0) * w.eq
+            + (idol.stats.iq or 0) * w.iq
+            + (idol.stats.creative or 0) * w.creative
+        local prepAvg = ((prep.vocal or 0) + (prep.dance or 0)) / 2
+        prepFactor = 0.8 + 0.2 * prepAvg / 100
+    else
+        -- 打歌：按歌曲表现权重（声乐/舞蹈/说唱），台风占 45%
+        local perf = (song and song.performance) or { vocal = 50, dance = 30, rap = 20 }
+        local wV, wD, wR = (perf.vocal or 0) / 100, (perf.dance or 0) / 100, (perf.rap or 0) / 100
+        skill = (idol.stats.vocal or 0) * wV + (idol.stats.dance or 0) * wD + (idol.stats.rap or 0) * wR
+        skill = skill * 0.55 + (idol.stats.stage or 0) * 0.45
+        prepFactor = 0.55 + 0.45 * ((wV + wR) * (prep.vocal or 0) / 100 + wD * (prep.dance or 0) / 100)
+    end
+    -- 心情越高完成度越高；健康不参与效率（只作为退圈风险）
+    local moodFactor = ConditionService.MoodEfficiency(idol.condition and idol.condition.mood)
     local traitMul = Shared.HasTrait(idol.traits, "stage_monster") and 1.08 or 1
-    local completion = MathUtil.Clamp(MathUtil.Round((skill * 0.55 + idol.stats.stage * 0.45) * prepFactor * moodFactor * traitMul), 1, 99)
+    local completion = MathUtil.Clamp(MathUtil.Round(skill * prepFactor * moodFactor * traitMul), 1, 99)
     return completion
 end
 
@@ -31,6 +57,7 @@ function PromotionService.JoinState(now, show)
     if not show then return "missing" end
     if show.status == "done" then return "done" end
     if show.status == "missed" then return "missed" end
+    if show.status == "live" then return "live" end
     now = tonumber(now) or 0
     local startAt = tonumber(show.startAt) or 0
     if now <= startAt then
@@ -61,7 +88,7 @@ local function AddFixedShows(shows, release, programs, category, rangeStart, ran
                         difficulty = program.difficulty or 5,
                         fee = program.fee,
                         fans = program.fans or (category == "radio" and 0.55 or 0.75),
-                        reputation = program.reputation or (category == "variety" and 1 or 0),
+                        minCompanyFans = program.minCompanyFans,
                         desc = program.desc,
                         status = "open",
                     })
@@ -263,10 +290,30 @@ end
 
 function PromotionService.SettleShow(sim, release, show)
     local state = sim.state
-    local songId = show.bookedSongId or release.titleSongId
-    local song = state.songs[songId] or state.songs[release.titleSongId]
     local group = state.groups[release.groupId]
-    if not song or not group then
+    if not group then
+        show.status = "done"
+        return
+    end
+    -- 综艺/电台无指定曲目（bookedSongId=nil），不依赖回归专辑歌曲；
+    -- 打歌舞台取报名曲目，缺省回落到回归主打。
+    local song
+    if show.category == "music_show" then
+        song = state.songs[show.bookedSongId or release.titleSongId] or state.songs[release.titleSongId]
+    end
+
+    -- 单人参与：只结算被指名的成员（part 按 100 计）；整团则按回归分趴。
+    local participants = {}
+    if show.bookedMemberId then
+        local idol = state.idols[show.bookedMemberId]
+        if idol then table.insert(participants, idol) end
+    else
+        for _, idolId in ipairs(group.memberIds or {}) do
+            local idol = state.idols[idolId]
+            if idol then table.insert(participants, idol) end
+        end
+    end
+    if #participants == 0 then
         show.status = "done"
         return
     end
@@ -274,44 +321,146 @@ function PromotionService.SettleShow(sim, release, show)
     local reports = {}
     local weightedComp = 0
     local totalPart = 0
-    for _, idolId in ipairs(group.memberIds) do
-        local idol = state.idols[idolId]
-        if idol then
-            local part = (release.parts and release.parts[idolId]) or 0
-            local completion = PromotionService.MemberCompletion(sim, idol, song, release)
-            local fanMul = Shared.TraitFanMul(idol.traits)
-            local eco = Catalogs.ECONOMY or {}
-            local personalGain = MathUtil.Round(completion * (part / 100) * Shared.LooksEfficiency(idol.stats.looks)
-                * (eco.personalStageCoef or 0.85) * fanMul * (show.fans or 1))
-            idol.personalFans = (idol.personalFans or 0) + personalGain
-            weightedComp = weightedComp + completion * part
-            totalPart = totalPart + part
-            table.insert(reports, {
-                idolId = idol.id,
-                name = idol.name,
-                part = part,
-                completion = completion,
-                fanGain = personalGain,
-            })
+    for _, idol in ipairs(participants) do
+        -- 演出消耗体力/心情（健康流失由 ConditionService 按状态持续结算）
+        idol.condition = idol.condition or {}
+        idol.condition.stamina = MathUtil.Clamp((idol.condition.stamina or 100) - 15, 0, 100)
+        idol.condition.mood = MathUtil.Clamp((idol.condition.mood or 80) - 8, 0, 100)
+        local part
+        if show.bookedMemberId then
+            part = 100
+        else
+            part = (release.parts and release.parts[idol.id]) or 0
         end
+        local baseCompletion = PromotionService.MemberCompletion(sim, idol, song, release, show.category)
+        local completion = ShowEventService.MemberCompletion(show, idol.id) or baseCompletion
+        weightedComp = weightedComp + completion * part
+        totalPart = totalPart + part
+        table.insert(reports, {
+            idolId = idol.id,
+            name = idol.name,
+            part = part,
+            completion = completion,
+            baseCompletion = baseCompletion,
+        })
     end
     local avgComp = totalPart > 0 and (weightedComp / totalPart) or 50
     local prepAvg = Shared.PrepAverage(release)
-    local genre = Shared.FindGenre(song.axes.genreId)
-    local fit = Shared.StyleFit(group.groupStyle, genre.styleBias) * 100
-    local rand = math.random(-4, 4)
-    local classFx = Catalogs.ClassEffects(song.internalClass)
-    local score = (avgComp * 0.55 + prepAvg * 0.2 + fit * 0.15 + 8 + rand - (show.difficulty or 10) * 0.12)
+    -- 综艺/电台不按曲风适配计分：风格契合度取中性值 75
+    local fit = 75.0
+    if song then
+        local genre = Shared.FindGenre(song.axes.genreId)
+        fit = Shared.StyleFit(group.groupStyle, genre.styleBias) * 100
+    end
+
+    -- ===== 打歌评分公式：音源/现场/投票/SNS 热度 按节目权重加权 =====
+    local MusicChartService = require("IdolCompany.Domain.MusicChartService")
+    local program = show.programId and Catalogs.Program(show.programId) or nil
+    -- 音源分：该节目主打的平台 × 时间榜名次折算（第 1 名 100 / 未入榜 0），各台侧重不同
+    local digital = 0
+    if program and program.chart then
+        digital = MusicChartService.PlatformRankScore(sim, release.id, program.chart, program.chartTime)
+    else
+        digital = MusicChartService.ChartRankScore(sim, release.id, program and program.chartTime)
+    end
+    -- 现场完成分：成员完成度为主；打歌筹备/契合为辅，综艺/电台筹备影响轻
+    local live
+    if show.category == "music_show" then
+        live = MathUtil.Clamp(avgComp * 0.85 + prepAvg * 0.15 + fit * 0.05, 0, 100)
+    else
+        live = MathUtil.Clamp(avgComp * 0.90 + prepAvg * 0.05 + fit * 0.05, 0, 100)
+    end
+    -- 粉丝投票分：团体粉丝 + 公司粉丝基数
+    local voteScore = MathUtil.Clamp(
+        ((group.groupFans or 0) + (state.resources.fans or 0) * 0.4) / 30000 * 100, 0, 100)
+    -- SNS 热度分：组合/回归相关微博热搜热度合计折算（约 150 热度 = 满分）
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    local snsScore = MathUtil.Clamp(
+        WeiboService.GroupHotHeat(sim, group.id, release.id) / SNS_HEAT_CAP * 100, 0, 100)
+
+    -- 按节目评分权重加权（digital/vote/live/sns，各台配置不同）
+    local scoring = Catalogs.ProgramScoring(program or show)
+    local axisScores = {}
+    local weighted = 0
+    local weightSum = 0
+    for _, axis in ipairs(scoring) do
+        local value = 0
+        if axis.id == "digital" then value = digital
+        elseif axis.id == "live" then value = live
+        elseif axis.id == "vote" then value = voteScore
+        elseif axis.id == "sns" then value = snsScore
+        end
+        axisScores[axis.id] = MathUtil.Round(value)
+        weighted = weighted + value * (axis.weight or 0)
+        weightSum = weightSum + (axis.weight or 0)
+    end
+    if weightSum > 0 then weighted = weighted / weightSum end
+
+    local rand = math.random(-2, 2)
+    -- 综艺/电台无曲目：歌曲类加成置中性（solid 1.0）
+    local classFx = { stage = 1, sales = 1 }
+    if song then
+        classFx = Catalogs.ClassEffects(song.internalClass)
+    end
+    -- 难度不直接扣分：高难度节目的竞争压力由 NPC 竞争池（难度加成）体现
+    local score = (weighted + rand)
         * (classFx.stage or 1) * ((release.promo and release.promo.stageMul) or 1)
-    score = MathUtil.Round(score)
-    local isOne = score >= Catalogs.NUMBER_ONE_SCORE and show.category == "music_show"
+    score = MathUtil.Clamp(MathUtil.Round(score), 1, 99)
+    -- 一位 = 该场打歌节目榜单第一：先与 16 家竞争池同场竞技，再取真实名次判定
+    local ranking = PromotionService.BuildShowRanking(sim, show, {
+        score = score,
+        numberOne = false,
+        groupName = group.name,
+        companyName = state.name,
+    })
+    local isOne = show.category == "music_show" and ranking.myRank == 1
+    if isOne then
+        for _, entry in ipairs(ranking.board or {}) do
+            if entry.me then entry.numberOne = true end
+        end
+    end
+    -- 打歌舞台上榜奖励：前 10 名按名次发放星光（一位最多）
+    if show.category == "music_show" and ranking.myRank and ranking.myRank <= 10 then
+        local StarLightService = require("IdolCompany.Domain.StarLightService")
+        StarLightService.RewardShowRank(sim, ranking.myRank, show.name)
+    end
     local eco = Catalogs.ECONOMY or {}
     local stageFans = MathUtil.Round(score * (eco.stageFansCoef or 2.8) * (show.fans or 1)
         * (1 + (isOne and (eco.numberOneBonus or 0.2) or 0)))
-    state.resources.fans = state.resources.fans + stageFans
-    group.groupFans = (group.groupFans or 0) + MathUtil.Round(stageFans * 0.4)
-    if show.reputation and show.reputation > 0 then
-        state.resources.reputation = state.resources.reputation + show.reputation + (isOne and 1 or 0)
+    -- 黑粉压制组合粉丝增长率
+    local haterFactor = Shared.HaterGrowthFactor(Shared.GroupHaters(state, group))
+    stageFans = MathUtil.Round(stageFans * haterFactor)
+    -- 专属团粉盘：只关注团队、不追个人的粉丝；组合粉 = 成员个人粉之和 + 团粉盘
+    group.dedicatedFans = (group.dedicatedFans or 0) + MathUtil.Round(stageFans * 0.4)
+    -- 舞台涨粉 = 公司粉丝增长（公司粉丝即全员个人粉之和）：
+    -- 按 完成度 × 造型 × 特质 × part 加权分摊，表现好的成员吸粉更多；路人/死忠按舞台比例拆分
+    local fanWeightTotal = 0
+    for _, m in ipairs(reports) do
+        local idol = state.idols[m.idolId]
+        if idol then
+            m.fanWeight = (m.completion or 0) * Shared.LooksEfficiency(idol.stats.looks)
+                * Shared.TraitFanMul(idol.traits) * (m.part or 0)
+            fanWeightTotal = fanWeightTotal + m.fanWeight
+        end
+    end
+    if fanWeightTotal > 0 then
+        for _, m in ipairs(reports) do
+            local idol = state.idols[m.idolId]
+            if idol and m.fanWeight then
+                local gain = MathUtil.Round(stageFans * m.fanWeight / fanWeightTotal)
+                Shared.AddIdolFans(idol, gain, "stage")
+                m.fanGain = gain
+            end
+        end
+    end
+    -- 舞台翻车（低分）累积黑粉：每位参与者
+    if score < 55 then
+        for _, m in ipairs(reports) do
+            local idol = state.idols[m.idolId]
+            if idol then
+                idol.haters = math.max(0, (idol.haters or 0) + Catalogs.HATER.gainFlop)
+            end
+        end
     end
     release.promo.stage.sessions = (release.promo.stage.sessions or 0) + 1
     release.promo.stage.fanGain = (release.promo.stage.fanGain or 0) + stageFans
@@ -320,28 +469,34 @@ function PromotionService.SettleShow(sim, release, show)
         release.promo.stage.numberOnes = (release.promo.stage.numberOnes or 0) + 1
     end
     state.rankings.weeklyStage = (state.rankings.weeklyStage or 0) + score + (isOne and 15 or 0)
-    local ranking = PromotionService.BuildShowRanking(sim, show, {
-        score = score,
-        numberOne = isOne,
-        groupName = group.name,
-        companyName = state.name,
-    })
     show.status = "done"
     show.settledAt = state.now
     show.result = {
         score = score,
+        axisScores = axisScores,
         numberOne = isOne,
         stageFans = stageFans,
         members = reports,
         rank = ranking.myRank,
         ranking = ranking.board,
         total = ranking.total,
+        eventSummary = ShowEventService.ResultSummary(show),
     }
+    show.live = nil
+    -- 综艺/电台曝光量里程碑：收视（viewers）/ 收听（listeners）人次
+    local expo = Catalogs.EXPOSURE or {}
+    if show.category == "variety" then
+        show.result.viewers = MathUtil.Round((score + (show.difficulty or 6) * 3)
+            * (expo.viewerCoef or 600) * (show.fans or 1))
+    elseif show.category == "radio" then
+        show.result.listeners = MathUtil.Round((score + (show.difficulty or 5) * 3)
+            * (expo.listenerCoef or 600) * (show.fans or 1))
+    end
     release.promo.memberReports = release.promo.memberReports or {}
     table.insert(release.promo.memberReports, show.result)
     -- 结算即时评论
     release.promo.comments = release.promo.comments or {}
-    local lines = Catalogs.PickComments(song.internalClass, {
+    local lines = Catalogs.PickComments((song and song.internalClass) or "balanced", {
         count = isOne and 2 or 1,
         numberOne = isOne,
         sales = release.promo.sales.units,
@@ -349,9 +504,17 @@ function PromotionService.SettleShow(sim, release, show)
     for _, line in ipairs(lines) do
         table.insert(release.promo.comments, { text = line, at = state.now, fromShow = show.name })
     end
+    -- 模拟微博社区：舞台结算 → 追加网友舞台/成员反馈评论 + 事件热搜
+    WeiboService.OnShowSettled(sim, release, show)
     local oneText = isOne and " · 一位！" or ""
     Shared.PushNotice(state, string.format("%s 结算：第 %d 名 · 分 %d，涨粉 %d%s",
         show.name, ranking.myRank or 0, score, stageFans, oneText))
+    -- 公司经验：打歌舞台结算获得
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    CompanyGrowthService.AddExp(sim, Catalogs.COMPANY_EXP_SOURCES.show_settle or 25, show.name)
+    -- 结算改了成员个人粉/团粉盘：同步派生缓存（公司粉丝/组合粉）
+    Shared.SyncCompanyFans(sim)
+    Shared.SyncGroupFans(sim)
 end
 
 function PromotionService.BuildShowRanking(sim, show, mine)
@@ -402,6 +565,37 @@ function PromotionService.BuildShowRanking(sim, show, mine)
     return { board = board, myRank = myRank, total = #board }
 end
 
+function PromotionService.StartShow(sim, release, show)
+    if not sim or not release or not show or show.status ~= "booked" then return false end
+    if show.category ~= "music_show" then
+        PromotionService.SettleShow(sim, release, show)
+        return true
+    end
+    local state = sim.state
+    local group = state.groups[release.groupId]
+    local song = state.songs[show.bookedSongId or release.titleSongId] or state.songs[release.titleSongId]
+    if not group or not song then
+        PromotionService.SettleShow(sim, release, show)
+        return true
+    end
+    local initial = {}
+    for _, idolId in ipairs(group.memberIds or {}) do
+        local idol = state.idols[idolId]
+        if idol then
+            table.insert(initial, {
+                idolId = idol.id,
+                completion = PromotionService.MemberCompletion(sim, idol, song, release, show.category),
+            })
+        end
+    end
+    if not ShowEventService.Start(sim, show, initial) then
+        PromotionService.SettleShow(sim, release, show)
+        return true
+    end
+    Shared.PushNotice(state, string.format("%s 已开演，舞台进行中。", show.name or "打歌舞台"))
+    return true
+end
+
 function PromotionService.AdvancePromotion(sim, release, dt)
     local state = sim.state
     local hours = dt / Time.HOUR
@@ -409,11 +603,17 @@ function PromotionService.AdvancePromotion(sim, release, dt)
     local group = state.groups[release.groupId]
     if not song or not group then return end
 
-    -- 已报名：到点结算。未报名：开演后记为错过。
+    -- 已报名打歌舞台：开演后进入 10 分钟过程事件；综艺/电台维持开演即结算。
     for _, show in ipairs(release.promo.shows or {}) do
         local startAt = tonumber(show.startAt) or 0
         if show.status == "booked" and state.now >= startAt then
-            PromotionService.SettleShow(sim, release, show)
+            PromotionService.StartShow(sim, release, show)
+        elseif show.status == "live" then
+            ShowEventService.Advance(sim, show)
+            if state.now >= (show.live and show.live.endsAt or state.now) then
+                ShowEventService.Finish(sim, show)
+                PromotionService.SettleShow(sim, release, show)
+            end
         elseif show.status == "open" and state.now > startAt then
             show.status = "missed"
         end
@@ -440,15 +640,36 @@ function PromotionService.AdvancePromotion(sim, release, dt)
         decay = 0.55 + 0.45 * (left / total)
     end
     local eco = Catalogs.ECONOMY or {}
+    -- 死忠粉拉动专辑销量；黑粉小幅压制销量
+    local loyalMul = 1 + Shared.GroupLoyal(state, group) / (Catalogs.FAN_POWER.loyalSalesCoef or 8000)
+    local haterSales = Shared.HaterSalesFactor(Shared.GroupHaters(state, group))
     local salesDelta = ((eco.salesBase or 6.5) + (song.quality or 50) * (eco.salesQualityCoef or 0.08))
-        * thickness * heat * classMul * decay * hours * ((release.promo and release.promo.salesMul) or 1)
+        * thickness * heat * classMul * decay * loyalMul * haterSales * hours * ((release.promo and release.promo.salesMul) or 1)
     local revenueDelta = salesDelta * (eco.priceUnit or 7)
     release.promo.sales.units = (release.promo.sales.units or 0) + salesDelta
     release.promo.sales.revenue = (release.promo.sales.revenue or 0) + revenueDelta
     state.resources.cash = state.resources.cash + revenueDelta
     local fanGain = salesDelta * (eco.salesFanCoef or 0.18)
-    state.resources.fans = state.resources.fans + fanGain * 0.7
-    group.groupFans = (group.groupFans or 0) + fanGain * 0.3
+    -- 黑粉压制组合粉丝增长率
+    local haterFactor = Shared.HaterGrowthFactor(Shared.GroupHaters(state, group))
+    group.dedicatedFans = (group.dedicatedFans or 0) + fanGain * 0.3 * haterFactor
+    -- 销量带来的公司粉 = 成员个人粉之和：按回归分趴分摊（无分趴时均分）；路人/死忠按销量比例拆分
+    local salesMembers = {}
+    local salesPartTotal = 0
+    for _, idolId in ipairs(group.memberIds or {}) do
+        local idol = state.idols[idolId]
+        if idol then
+            local part = (release.parts and release.parts[idolId]) or 0
+            table.insert(salesMembers, { idol = idol, part = part })
+            salesPartTotal = salesPartTotal + part
+        end
+    end
+    local salesShare = fanGain * 0.7 * haterFactor
+    for _, m in ipairs(salesMembers) do
+        local share = 1
+        if salesPartTotal > 0 then share = m.part / salesPartTotal end
+        Shared.AddIdolFans(m.idol, MathUtil.Round(salesShare * share), "sales")
+    end
 
     -- 公开后热评（节流：约每 2 小时补 1 条，最多 8 条）
     release.promo.comments = release.promo.comments or {}
@@ -467,6 +688,10 @@ function PromotionService.AdvancePromotion(sim, release, dt)
             })
         end
     end
+
+    -- 模拟微博社区：回归期氛围评论（环境热搜在 SimulationFacade._Advance 统一维护）
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    WeiboService.AdvancePromotion(sim, release, hours)
 end
 
 function PromotionService.EndRelease(sim, release, reason)
@@ -489,6 +714,36 @@ function PromotionService.EndRelease(sim, release, reason)
             end
         end
     end
+    -- 每位成员的回归期表现：平均完成度 + 个人涨粉（从每场结算聚合）
+    local memberStats = {}
+    local memberIndex = {}
+    for _, line in ipairs(memberLines) do
+        local stat = {
+            idolId = line.idolId,
+            name = line.name,
+            part = line.part or 0,
+            completionSum = 0,
+            shows = 0,
+            fanGain = 0,
+        }
+        table.insert(memberStats, stat)
+        memberIndex[line.idolId] = stat
+    end
+    for _, result in ipairs((release.promo and release.promo.memberReports) or {}) do
+        for _, m in ipairs(result.members or {}) do
+            local stat = memberIndex[m.idolId]
+            if stat then
+                stat.completionSum = stat.completionSum + (m.completion or 0)
+                stat.shows = stat.shows + 1
+                stat.fanGain = stat.fanGain + (m.fanGain or 0)
+            end
+        end
+    end
+    for _, stat in ipairs(memberStats) do
+        stat.completionAvg = stat.shows > 0 and MathUtil.Round(stat.completionSum / stat.shows) or nil
+        stat.completionSum = nil
+        stat.fanGain = MathUtil.Round(stat.fanGain)
+    end
     local comments = {}
     for _, c in ipairs((release.promo and release.promo.comments) or {}) do
         table.insert(comments, c.text or c)
@@ -509,10 +764,35 @@ function PromotionService.EndRelease(sim, release, reason)
     local stageFans = release.promo and release.promo.stage.fanGain or 0
     local sessions = release.promo and release.promo.stage.sessions or 0
     local numberOnes = release.promo and release.promo.stage.numberOnes or 0
-    -- 粗略净利：收入 - 窗口天数×日薪占比（克制观感）
+    -- 舞台明细：每场结算结果 + 报名费合计（从 promo.shows 聚合）
+    local shows = {}
+    local stageFee = 0
+    for _, show in ipairs((release.promo and release.promo.shows) or {}) do
+        if show.status == "done" and show.result then
+            local fee = show.feePaid or show.fee or 0
+            stageFee = stageFee + fee
+            table.insert(shows, {
+                name = show.name,
+                category = show.category,
+                startAt = show.startAt,
+                score = show.result.score or 0,
+                rank = show.result.rank or 0,
+                total = show.result.total or 0,
+                numberOne = show.result.numberOne == true,
+                stageFans = show.result.stageFans or 0,
+                viewers = show.result.viewers,
+                listeners = show.result.listeners,
+                fee = fee,
+            })
+        end
+    end
+    table.sort(shows, function(a, b) return (a.startAt or 0) < (b.startAt or 0) end)
+    -- 成本构成：筹备费 + 报名费 + 回归期薪酬占比
     local days = release.windowDays or 1
-    local costEst = MathUtil.Round((payroll or 0) * days * 0.35 + (release.prepFee or 0) * 0.2)
-    local net = revenue - costEst
+    local payrollCost = MathUtil.Round((payroll or 0) * days * 0.35)
+    local prepFee = release.prepFee or 0
+    local totalCost = prepFee + stageFee + payrollCost
+    local net = revenue - totalCost
 
     release.summary = {
         reason = reason or "结束",
@@ -522,7 +802,7 @@ function PromotionService.EndRelease(sim, release, reason)
         stageFans = stageFans,
         sales = sales,
         revenue = revenue,
-        costEst = costEst,
+        costEst = totalCost,
         net = net,
         heat = release.promo and release.promo.stage.heat or 0,
         titleSongId = release.titleSongId,
@@ -532,13 +812,22 @@ function PromotionService.EndRelease(sim, release, reason)
         groupId = release.groupId,
         groupName = group and group.name or "",
         members = memberLines,
+        memberStats = memberStats,
+        shows = shows,
+        stageFee = stageFee,
+        breakdown = {
+            income = { sales = revenue },
+            cost = {
+                prepFee = prepFee,
+                stageFee = stageFee,
+                payroll = payrollCost,
+            },
+        },
         comments = comments,
         endedAt = state.now,
         publishedAt = release.publishedAt,
     }
-    if group and group.currentReleaseId == release.id then
-        group.currentReleaseId = nil
-    end
+    -- 保留 currentReleaseId：组合停留在「回归结算」状态，玩家查看报告后手动归档
     if release.albumId then
         local AlbumService = require("IdolCompany.Domain.AlbumService")
         AlbumService.OnReleaseEnded(sim, release)
@@ -551,6 +840,29 @@ function PromotionService.EndRelease(sim, release, reason)
         tostring(net),
         sessions,
         numberOnes))
+    -- 公司经验：完成一次回归获得
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    CompanyGrowthService.AddExp(sim, Catalogs.COMPANY_EXP_SOURCES.release_ended or 150, "《" .. release.title .. "》回归")
+    -- 模拟微博社区：回归结算 → 销量热搜 + 收尾评论
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    WeiboService.OnReleaseEnded(sim, release)
+end
+
+--- 归档回归结算：清空组合 currentReleaseId，允许开始下一轮发行。
+function PromotionService.CloseRelease(sim, payload)
+    payload = payload or {}
+    local release = sim.state.releases[payload.releaseId]
+    if not release then return Shared.Fail("发行计划不存在") end
+    if release.state ~= "ended" then return Shared.Fail("仅回归结算状态可结束") end
+    local group = sim.state.groups[release.groupId]
+    if not group then return Shared.Fail("组合不存在") end
+    if group.currentReleaseId ~= release.id then
+        return Shared.Fail("本轮回归已归档")
+    end
+    group.currentReleaseId = nil
+    Shared.PushNotice(sim.state, string.format("《%s》回归已结束，可开始下一轮发行。", release.title or "未命名"))
+    sim:_SyncLegacyViews()
+    return Shared.Ok("回归已结束", release.summary)
 end
 
 local function ResolveBookRelease(sim, payload)
@@ -634,8 +946,28 @@ function PromotionService.BookShow(sim, payload)
     if payload.albumId and release.albumId and release.albumId ~= payload.albumId then
         return Shared.Fail("所选专辑与当前回归专辑不匹配")
     end
-    local bookedSongId = payload.songId or release.titleSongId
-    if bookedSongId then
+    local show = FindShowByPayload(release, payload, sim.state.now)
+    if not show then
+        if payload.programId then
+            return Shared.Fail("该组合本轮回归没有排到这场舞台")
+        end
+        return Shared.Fail("节目不存在")
+    end
+    if show.status == "booked" then return Shared.Fail("已经报名这场") end
+    if show.status == "done" then return Shared.Fail("这场已经出结果") end
+    if show.status ~= "open" then return Shared.Fail("该节目不可报名") end
+    local joinState = PromotionService.JoinState(sim.state.now, show)
+    if joinState ~= "open" then
+        return Shared.Fail("已过报名时间")
+    end
+    local program = Catalogs.Program(PromotionService.ProgramIdOf(show))
+    local fanOk, _, fanErr = Shared.CheckCompanyFanRequirement(sim, program or show)
+    if not fanOk then return Shared.Fail(fanErr) end
+    -- 打歌舞台必须指定回归专辑内的曲目；综艺/电台免选曲目
+    local isStage = show.category == "music_show"
+    local bookedSongId
+    if isStage then
+        bookedSongId = payload.songId or release.titleSongId
         local song = sim.state.songs[bookedSongId]
         if not song then
             return Shared.Fail("曲目不存在")
@@ -652,19 +984,14 @@ function PromotionService.BookShow(sim, payload)
             return Shared.Fail("请选择这张回归专辑里的曲目")
         end
     end
-    local show = FindShowByPayload(release, payload, sim.state.now)
-    if not show then
-        if payload.programId then
-            return Shared.Fail("该组合本轮回归没有排到这场舞台")
+    -- 单人参与：仅综艺/电台可选，成员必须属于该组合
+    if payload.memberId then
+        if isStage then
+            return Shared.Fail("打歌舞台不支持单人报名")
         end
-        return Shared.Fail("节目不存在")
-    end
-    if show.status == "booked" then return Shared.Fail("已经报名这场") end
-    if show.status == "done" then return Shared.Fail("这场已经出结果") end
-    if show.status ~= "open" then return Shared.Fail("该节目不可报名") end
-    local joinState = PromotionService.JoinState(sim.state.now, show)
-    if joinState ~= "open" then
-        return Shared.Fail("已过报名时间")
+        local idol = sim.state.idols[payload.memberId]
+        if not idol then return Shared.Fail("成员不存在") end
+        if idol.groupId ~= release.groupId then return Shared.Fail("所选成员不在该组合") end
     end
     if sim.state.resources.cash < show.fee then return Shared.Fail("资金不足，报名费 " .. show.fee) end
 
@@ -674,14 +1001,16 @@ function PromotionService.BookShow(sim, payload)
     show.feePaid = show.fee
     show.bookedGroupId = release.groupId
     show.bookedAlbumId = release.albumId
-    show.bookedSongId = bookedSongId or release.titleSongId
+    show.bookedSongId = bookedSongId
+    show.bookedMemberId = payload.memberId
     release.promo.booked = release.promo.booked or {}
     table.insert(release.promo.booked, show.id)
     Shared.PushNotice(sim.state, string.format("已报名 %s · 扣费 %s · %s 开演后出结果",
         show.name, tostring(show.fee or 0), Time.FormatHm(show.startAt)))
-    print(string.format("[SHOW] booked %s fee=%s start=%s group=%s album=%s song=%s",
+    print(string.format("[SHOW] booked %s fee=%s start=%s group=%s album=%s song=%s member=%s",
         tostring(show.name), tostring(show.fee), tostring(show.startAt),
-        tostring(release.groupId), tostring(release.albumId), tostring(show.bookedSongId)))
+        tostring(release.groupId), tostring(release.albumId), tostring(show.bookedSongId),
+        tostring(show.bookedMemberId)))
     sim:_SyncLegacyViews()
     return Shared.Ok("已报名：" .. show.name, show)
 end

@@ -13,6 +13,9 @@ local STATE_LABELS = {
     tired = "累了",
     rest = "休息",
 }
+-- 疲劳/休息状态的动作循环：先走两步（走动动画），再回到休息姿势，往复循环
+local REST_ACTION_CYCLE = 4.0
+local REST_ACTION_WALK = 1.2
 
 local function RandomRange(minimum, maximum)
     return minimum + math.random() * (maximum - minimum)
@@ -124,11 +127,13 @@ function PracticeRoomSimulation:SyncMembers(members, project)
         local member = membersById[actor.memberId]
         local isTired = MemberFatigue(member) >= 75
         local training = MemberIsTraining(member) or isProducing
-        local targetState = isTired and "tired" or (training and "practice" or "wander")
+        -- 训练中：练习动作（优先于疲劳，训练挂机时不会切到休息）；
+        -- 空闲且高疲劳：休息；其余：自由漫游。
+        local targetState = training and "practice" or (isTired and "tired" or "wander")
         local targetLabel = isTired and "高疲劳休息"
             or (isChoreographyActive and "编舞排练")
             or (training and "练习中")
-            or "待训练"
+            or "自由活动"
         if actor.forcedState ~= targetState or actor.forcedLabel ~= targetLabel then
             actor.forcedState = targetState
             actor.forcedLabel = targetLabel
@@ -157,10 +162,11 @@ function PracticeRoomSimulation:EnterState(actor, stateIndex, silent)
         actor.stateLabel = actor.action == "dance" and "练舞" or "练歌"
         actor.stateDuration = RandomRange(5.5, 9.0)
     elseif actor.state == "tired" then
-        actor.action = "tired"
-        actor.stateDuration = RandomRange(2.0, 3.5)
+        -- 从「走两步」开始，进入走→歇循环
+        actor.action = "walk"
+        actor.stateDuration = RandomRange(4.0, 6.0)
     else
-        actor.action = "rest"
+        actor.action = "walk"
         actor.stateDuration = RandomRange(4.0, 7.0)
     end
 
@@ -191,6 +197,16 @@ function PracticeRoomSimulation:Tick(timeStep)
         actor.stateTime = actor.stateTime + timeStep
         if not actor.dragged and actor.state == "wander" then
             self:UpdateWander(actor, timeStep)
+        end
+
+        -- 疲劳/休息状态：走两步 → 休息 → 走两步 循环，避免一直静止
+        if not actor.dragged and (actor.state == "tired" or actor.state == "rest") then
+            local cycleTime = actor.stateTime % REST_ACTION_CYCLE
+            if cycleTime < REST_ACTION_WALK then
+                actor.action = "walk"
+            else
+                actor.action = actor.state == "tired" and "tired" or "rest"
+            end
         end
 
         if not actor.dragged and not actor.forcedState then

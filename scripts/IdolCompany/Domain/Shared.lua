@@ -15,8 +15,8 @@ function Shared.Fail(message)
     return false, message or "失败"
 end
 
+--- 记录经营操作日志（仅归档历史，不再驱动任何 UI 显示；提示请走 FloatingNotice 飘字）。
 function Shared.PushNotice(state, text)
-    state.notice = text
     state.notices = state.notices or {}
     table.insert(state.notices, 1, {
         at = state.now,
@@ -38,7 +38,14 @@ function Shared.SortedList(map, sortKey)
 end
 
 function Shared.GetIdolList(state)
-    return Shared.SortedList(state.idols, "name")
+    -- 退圈成员（retired）不再出现在任何可控制列表
+    local list = {}
+    for _, idol in pairs(state.idols or {}) do
+        if not (idol.status == "retired") then
+            table.insert(list, idol)
+        end
+    end
+    return Shared.SortedList(list, "name")
 end
 
 function Shared.GetGroupList(state)
@@ -118,6 +125,156 @@ function Shared.PrepAverage(release)
     return ((release.prep.vocal or 0) + (release.prep.dance or 0)) / 2
 end
 
+--- 单偶像粉丝构成补齐：casual/loyal 缺失时按现有个人粉按初始比例拆分，并同步个人粉总数。
+function Shared.SyncIdolFanSplit(idol)
+    if not idol then return end
+    idol.casualFans = math.max(0, tonumber(idol.casualFans) or 0)
+    idol.loyalFans = math.max(0, tonumber(idol.loyalFans) or 0)
+    idol.haters = math.max(0, tonumber(idol.haters) or 0)
+    if idol.casualFans == 0 and idol.loyalFans == 0 and (idol.personalFans or 0) > 0 then
+        -- 旧档/手动改过总数：只有个人粉，按初始比例拆分
+        local split = Catalogs.FAN_SPLIT.initial
+        local loyal = MathUtil.Round((idol.personalFans or 0) * split.loyal)
+        idol.loyalFans = loyal
+        idol.casualFans = (idol.personalFans or 0) - loyal
+    end
+    idol.personalFans = (idol.casualFans or 0) + (idol.loyalFans or 0)
+end
+
+--- 公司粉丝 = 所有签约偶像个人粉之和（公司不带独立粉丝池）。
+--- resources.fans 是派生缓存值，个人粉变化后需调用本函数同步。
+function Shared.SyncCompanyFans(sim)
+    local state = sim and sim.state
+    if not state then return 0 end
+    state.resources = state.resources or {}
+    local total = 0
+    for _, idol in pairs(state.idols or {}) do
+        Shared.SyncIdolFanSplit(idol)
+        total = total + idol.personalFans
+    end
+    state.resources.fans = total
+    return total
+end
+
+--- 公司粉丝门槛统一判定。领域服务调用时先同步派生缓存，UI 只读取当前快照。
+function Shared.CompanyFanRequirement(sim, def, sync)
+    local required = math.max(0, math.floor(tonumber(def and def.minCompanyFans) or 0))
+    local current = 0
+    if sim and sim.state then
+        if sync then
+            current = Shared.SyncCompanyFans(sim)
+        else
+            current = math.max(0, math.floor(tonumber(sim.state.resources and sim.state.resources.fans) or 0))
+        end
+    end
+    return {
+        current = current,
+        required = required,
+        met = current >= required,
+    }
+end
+
+function Shared.CheckCompanyFanRequirement(sim, def)
+    local requirement = Shared.CompanyFanRequirement(sim, def, true)
+    if requirement.met then
+        return true, requirement
+    end
+    return false, requirement, string.format("公司粉丝不足：当前 %d / 目标 %d",
+        requirement.current, requirement.required)
+end
+
+--- 给偶像加粉并按来源拆分路人/死忠，同步个人粉总数。
+---@param splitKey string FAN_SPLIT 键（stage/sales/activity/trend/initial）
+function Shared.AddIdolFans(idol, amount, splitKey)
+    amount = math.max(0, math.floor(tonumber(amount) or 0))
+    if not idol or amount <= 0 then return 0 end
+    Shared.SyncIdolFanSplit(idol)
+    local split = Catalogs.FAN_SPLIT[splitKey or "stage"] or Catalogs.FAN_SPLIT.stage
+    local loyal = MathUtil.Round(amount * split.loyal)
+    local casual = amount - loyal
+    idol.casualFans = (idol.casualFans or 0) + casual
+    idol.loyalFans = (idol.loyalFans or 0) + loyal
+    idol.personalFans = (idol.casualFans or 0) + (idol.loyalFans or 0)
+    return amount
+end
+
+--- 扣减偶像粉丝（先扣路人，路人更容易流失），同步个人粉总数。
+function Shared.RemoveIdolFans(idol, amount)
+    amount = math.max(0, math.floor(tonumber(amount) or 0))
+    if not idol or amount <= 0 then return end
+    Shared.SyncIdolFanSplit(idol)
+    local casual = math.max(0, tonumber(idol.casualFans) or 0)
+    local loyal = math.max(0, tonumber(idol.loyalFans) or 0)
+    local take = math.min(casual, amount)
+    casual = casual - take
+    amount = amount - take
+    loyal = math.max(0, loyal - amount)
+    idol.casualFans = casual
+    idol.loyalFans = loyal
+    idol.personalFans = casual + loyal
+end
+
+--- 组合路人粉合计（音源/趋势加成来源）
+function Shared.GroupCasual(state, group)
+    local total = 0
+    for _, idolId in ipairs(group and group.memberIds or {}) do
+        local idol = state.idols[idolId]
+        if idol then total = total + math.max(0, tonumber(idol.casualFans) or 0) end
+    end
+    return total
+end
+
+--- 组合死忠粉合计（销量加成来源）
+function Shared.GroupLoyal(state, group)
+    local total = 0
+    for _, idolId in ipairs(group and group.memberIds or {}) do
+        local idol = state.idols[idolId]
+        if idol then total = total + math.max(0, tonumber(idol.loyalFans) or 0) end
+    end
+    return total
+end
+
+--- 组合黑粉合计（压制粉丝增长与销量）
+function Shared.GroupHaters(state, group)
+    local total = 0
+    for _, idolId in ipairs(group and group.memberIds or {}) do
+        local idol = state.idols[idolId]
+        if idol then total = total + math.max(0, tonumber(idol.haters) or 0) end
+    end
+    return total
+end
+
+--- 黑粉对粉丝增长的压制系数：黑粉 200 → ×0.5
+function Shared.HaterGrowthFactor(haters)
+    return 1 / (1 + math.max(0, tonumber(haters) or 0) / Catalogs.HATER.growthFactorAt)
+end
+
+--- 黑粉对销量的压制系数：最多 -20%
+function Shared.HaterSalesFactor(haters)
+    local cfg = Catalogs.HATER
+    return 1 - math.min(cfg.salesPenaltyMax, math.max(0, tonumber(haters) or 0) / cfg.salesPenaltyAt)
+end
+
+--- 组合粉 = 成员个人粉之和 + 专属团粉盘（个人粉通常也关注团队，团粉必然大于任何单人）。
+--- group.groupFans 是派生缓存值；专属团粉盘 / 个人粉变化后需调用本函数同步。
+--- 旧档兼容：无专属团粉字段时，用「原团粉 - 成员个人粉之和」反推（下限 0）。
+function Shared.SyncGroupFans(sim)
+    local state = sim and sim.state
+    if not state then return end
+    for _, group in pairs(state.groups or {}) do
+        local memberFans = 0
+        for _, idolId in ipairs(group.memberIds or {}) do
+            local idol = state.idols[idolId]
+            if idol then memberFans = memberFans + math.max(0, tonumber(idol.personalFans) or 0) end
+        end
+        local stored = tonumber(group.groupFans) or 0
+        if group.dedicatedFans == nil then
+            group.dedicatedFans = math.max(0, stored - memberFans)
+        end
+        group.groupFans = memberFans + math.max(0, tonumber(group.dedicatedFans) or 0)
+    end
+end
+
 local function SongIdsOfRelease(release)
     local ids = {}
     if release and release.titleSongId then
@@ -129,11 +286,11 @@ local function SongIdsOfRelease(release)
     return ids
 end
 
+-- 已录音 = 存在 recordedAt；library_idle 是已录音空闲状态的唯一载体，兼容旧档缺失 recordedAt
 local function SongRecorded(song)
     if not song then return false end
     if song.recordedAt then return true end
-    local state = song.state
-    return state == "library_idle" or state == "locked_in_album" or state == "locked_in_release"
+    return song.state == "library_idle"
 end
 
 local function SongHasMv(song)

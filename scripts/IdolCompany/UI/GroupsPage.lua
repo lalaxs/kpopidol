@@ -24,7 +24,9 @@ local GetGroup = Shared.GetGroup
 local ReleaseStatusChip = Shared.ReleaseStatusChip
 local ActivityService = require("IdolCompany.Domain.ActivityService")
 local PromotionService = require("IdolCompany.Domain.PromotionService")
+local DomainShared = require("IdolCompany.Domain.Shared")
 local TrophyMark = require("IdolCompany.UI.TrophyMark")
+local ArchiveMark = require("IdolCompany.UI.ArchiveMark")
 
 local function ActivityColor(COLORS, colorId)
     return (Catalogs.ACTIVITY_COLORS and Catalogs.ACTIVITY_COLORS[colorId]) or COLORS.disabled
@@ -65,28 +67,22 @@ local function GroupStatusText(sim, group, release)
     return ReleaseStatusChip(release, group)
 end
 
-local function CollectGroupHonors(sim, group)
-    local items = {}
-    local numberOnes, sales, sessions = 0, 0, 0
+-- 收集该组合参与过的所有已结算舞台/活动（打歌/综艺/电台），按时间倒序
+local function CollectGroupStageEntries(sim, group)
+    local entries = {}
     for _, release in pairs(sim.state.releases or {}) do
-        if release.groupId == group.id and release.summary then
-            table.insert(items, release)
-            local s = release.summary
-            numberOnes = numberOnes + (s.numberOnes or 0)
-            sales = sales + (s.sales or 0)
-            sessions = sessions + (s.sessions or 0)
+        if release.groupId == group.id and release.promo then
+            for _, show in ipairs(release.promo.shows or {}) do
+                if show.status == "done" and show.result then
+                    table.insert(entries, { show = show, release = release })
+                end
+            end
         end
     end
-    table.sort(items, function(a, b)
-        return (a.summary.endedAt or a.summary.publishedAt or 0) > (b.summary.endedAt or b.summary.publishedAt or 0)
+    table.sort(entries, function(a, b)
+        return (a.show.settledAt or a.show.startAt or 0) > (b.show.settledAt or b.show.startAt or 0)
     end)
-    return {
-        items = items,
-        numberOnes = numberOnes,
-        sales = sales,
-        sessions = sessions,
-        debuted = group.debuted == true,
-    }
+    return entries
 end
 
 local function CurrentGroupActivities(sim, group)
@@ -215,7 +211,7 @@ local function RecordedLabel(song)
     if not song then return "曲目缺失" end
     if song.state == "recording" then return "录音中" end
     if song.state == "demo_ready" then return "待录音" end
-    if song.recordedAt or song.state == "library_idle" or song.state == "locked_in_album" or song.state == "locked_in_release" then
+    if song.recordedAt or song.state == "library_idle" then
         return "已录音"
     end
     return "未录音"
@@ -431,7 +427,7 @@ end
 local function ConfirmDisbandGroup(ctx, group)
     local run = ctx.RunCommand
     M2Pages.Confirm(ctx, "解散组合",
-        group.debuted and "已出道解散将扣费用与口碑，且有进行中发行时不可解散。" or "确认解散该组合？成员将变为未入团。",
+        group.debuted and "已出道解散将扣除费用，且有进行中发行时不可解散。" or "确认解散该组合？成员将变为未入团。",
         "确认解散", function()
             local ok = run("DisbandGroup", { groupId = group.id })
             if ok then
@@ -449,7 +445,31 @@ local function BuildStatusBoard(ctx, group)
     local release = sim:GetActiveRelease(group.id)
     local kids = {}
 
-    if release and release.state == "published" then
+    -- 回归结算：本轮回归已结束但尚未归档，停留在该状态供玩家查看报告
+    local settledRelease = nil
+    if group.currentReleaseId then
+        local cur = sim.state.releases[group.currentReleaseId]
+        if cur and cur.state == "ended" then settledRelease = cur end
+    end
+
+    if settledRelease then
+        local s = settledRelease.summary or {}
+        table.insert(kids, UI.Label { text = "当前状态  回归结算", fontSize = 12, fontWeight = "bold", fontColor = COLORS.primary })
+        table.insert(kids, UI.Label { text = "《" .. settledRelease.title .. "》", fontSize = 22, fontWeight = "bold", fontColor = COLORS.text })
+        table.insert(kids, UI.Label {
+            text = string.format("销量 %s · 收入 %s · 一位 %d · 打歌 %d",
+                FormatNumber(s.sales or 0), FormatNumber(s.revenue or 0),
+                s.numberOnes or 0, s.sessions or 0),
+            fontSize = 13, fontColor = COLORS.caption,
+        })
+        table.insert(kids, UI.Label {
+            text = "本轮回归已结算。查看报告确认成绩后，即可结束本轮、开始下一轮发行。",
+            fontSize = 12, fontColor = COLORS.caption, whiteSpace = "normal",
+        })
+        table.insert(kids, CtaButton(UI, "查看报告", function()
+            M2Pages.OpenSummary(ctx, settledRelease)
+        end))
+    elseif release and release.state == "published" then
         local remain = math.max(0, (release.windowEndsAt or sim.state.now) - sim.state.now)
         local promo = release.promo or { stage = {}, sales = {} }
         table.insert(kids, UI.Label { text = "当前状态  回归中", fontSize = 12, fontWeight = "bold", fontColor = COLORS.primary })
@@ -503,6 +523,50 @@ local function BuildStatusBoard(ctx, group)
         table.insert(kids, ActivityProgressRow(UI, COLORS, "主打 MV", MvProgressValue(titleSong)))
         table.insert(kids, ActivityProgressRow(UI, COLORS, "演唱训练", release.prep.vocal or 0))
         table.insert(kids, ActivityProgressRow(UI, COLORS, "舞蹈筹备", release.prep.dance or 0))
+        -- 曲目准备明细：每首歌的录音 / MV 拍摄状态（回归筹备的关键进度），id 供 main 实时刷新倒计时
+        do
+            local trackKids = {}
+            for _, entry in ipairs(ReleaseSongIds(release)) do
+                local song = sim.state.songs[entry.id]
+                local recordText, recordColor = Shared.SongRecordTag(song, sim.state.now, COLORS)
+                local mvText, mvColor = Shared.SongMvTag(song, sim.state.now, COLORS)
+                local rowKids = {}
+                if entry.kind == "title" then
+                    table.insert(rowKids, Chip(UI, COLORS, "主打", true))
+                end
+                table.insert(rowKids, UI.Label {
+                    text = (song and song.title) or "未命名",
+                    fontSize = 12, fontWeight = "bold",
+                    fontColor = COLORS.text,
+                    flexGrow = 1, flexShrink = 1, maxLines = 1,
+                })
+                table.insert(rowKids, UI.Label {
+                    id = "group_rec_" .. tostring(entry.id),
+                    text = recordText,
+                    fontSize = 10, fontWeight = "bold",
+                    fontColor = recordColor, flexShrink = 0,
+                })
+                table.insert(rowKids, UI.Label {
+                    id = "group_mv_" .. tostring(entry.id),
+                    text = mvText,
+                    fontSize = 10, fontWeight = "bold",
+                    fontColor = mvColor, flexShrink = 0,
+                })
+                table.insert(trackKids, UI.Panel {
+                    flexDirection = "row", alignItems = "center", gap = 6,
+                    onClick = function()
+                        M2Pages.OpenReleaseSongDetail(ctx, release.id, entry.id)
+                    end,
+                    children = rowKids,
+                })
+            end
+            table.insert(kids, UI.Panel {
+                padding = 10, gap = 6,
+                backgroundColor = COLORS.chip,
+                borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
+                children = trackKids,
+            })
+        end
         table.insert(kids, UI.Panel {
             flexDirection = "row",
             gap = 8,
@@ -662,19 +726,35 @@ function M2Pages.BuildShowScheduleBody(ctx, releaseId)
         if ui.showWeekday == nil or ui.showWeekday == wd then
             any = true
             local joinState = PromotionService.JoinState(sim.state.now, show)
+            local programId = PromotionService.ProgramIdOf(show)
+            local program = programId and Catalogs.Program(programId) or nil
+            local requirement = DomainShared.CompanyFanRequirement(sim, program or show, false)
             local action
-            if joinState == "open" then
+            if joinState == "open" and requirement.met then
                 action = UI.Button {
                     text = "报名",
                     variant = "primary", height = 36, fontSize = 11, width = 72,
                     onClick = function()
-                        local programId = PromotionService.ProgramIdOf(show)
-                        local program = programId and Catalogs.Program(programId) or nil
                         if ctx.CloseModal then ctx.CloseModal() end
                         if program and M2Pages.OpenShowBooking then
                             M2Pages.OpenShowBooking(ctx, program)
                         elseif ctx.SelectPage then
                             ctx.SelectPage("rank")
+                        end
+                    end,
+                }
+            elseif joinState == "open" then
+                action = UI.Label {
+                    text = "不可参加",
+                    fontSize = 10, fontColor = COLORS.coral, width = 72, textAlign = "center",
+                }
+            elseif joinState == "live" then
+                action = UI.Button {
+                    text = "进行中",
+                    variant = "primary", height = 36, fontSize = 11, width = 72,
+                    onClick = function()
+                        if M2Pages.OpenShowLive then
+                            M2Pages.OpenShowLive(ctx, release.id, show.id)
                         end
                     end,
                 }
@@ -871,7 +951,9 @@ function M2Pages.BuildBookActivityBody(ctx, groupId)
     for _, activityId in ipairs(order) do
         local def = Catalogs.Activity(activityId)
         if def then
-            local allowed = Catalogs.ActivityAllowedInPhase(def, phase)
+            local phaseAllowed = Catalogs.ActivityAllowedInPhase(def, phase)
+            local requirement = DomainShared.CompanyFanRequirement(sim, def, false)
+            local allowed = phaseAllowed and requirement.met
             local selected = ui.bookActivityId == activityId
             local aid = activityId
             table.insert(kids, UI.Panel {
@@ -879,17 +961,28 @@ function M2Pages.BuildBookActivityBody(ctx, groupId)
                 backgroundColor = selected and COLORS.chip or COLORS.surface,
                 borderColor = COLORS.line, borderWidth = 1,
                 onClick = function()
-                    if not allowed then return end
+                    if not requirement.met then
+                        ctx.SetNotice(string.format("公司粉丝不足：当前 %d / 目标 %d",
+                            requirement.current, requirement.required))
+                        return
+                    end
+                    if not phaseAllowed then return end
                     ui.bookActivityId = aid
                     ui.bookActivityScope = def.scope == "both" and "group" or def.scope
                     ui.bookActivityIdolIds = {}
                     if ctx.RefreshModal then ctx.RefreshModal() end
                 end,
                 children = {
-                    UI.Label {
-                        text = def.label .. (allowed and "" or "（当前时期不可）"),
-                        fontSize = 13, fontWeight = "bold",
-                        fontColor = allowed and COLORS.text or COLORS.caption,
+                    UI.Panel {
+                        flexDirection = "row", alignItems = "center", justifyContent = "space-between", gap = 8,
+                        children = {
+                            UI.Label {
+                                text = def.label,
+                                fontSize = 13, fontWeight = "bold",
+                                fontColor = allowed and COLORS.text or COLORS.caption,
+                            },
+                            Chip(UI, COLORS, allowed and "可参加" or "不可参加", allowed),
+                        },
                     },
                     UI.Label {
                         text = string.format("%s · %d小时 · %s · 激情 +%d",
@@ -898,6 +991,12 @@ function M2Pages.BuildBookActivityBody(ctx, groupId)
                             (def.fee or 0) > 0 and ("¥" .. FormatNumber(def.fee)) or "免费",
                             def.heat or 0),
                         fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
+                    },
+                    UI.Label {
+                        text = "公司粉丝 " .. FormatNumber(requirement.current) .. " / " .. FormatNumber(requirement.required),
+                        fontSize = 10,
+                        fontWeight = "bold",
+                        fontColor = requirement.met and COLORS.mintText or COLORS.coral,
                     },
                 },
             })
@@ -1156,57 +1255,144 @@ function M2Pages.OpenSummary(ctx, release)
     local kindLabel = s.kind == "debut" and "出道" or (s.kind == "comeback" and "回归" or "回归期")
     ctx.OpenModal({
         key = "promo_summary",
-        title = "回归期结算",
+        title = "回归详情报告",
         subtitle = kindLabel .. " · 《" .. (s.titleSongName ~= "" and s.titleSongName or release.title) .. "》",
         body = function()
-            local kids = {
-                UI.Label {
-                    text = string.format("%s · %s · 回归期 %d 天",
-                        s.groupName ~= "" and s.groupName or "组合",
-                        s.grade ~= "" and ("评级 " .. s.grade) or "双轨总结",
-                        s.windowDays or release.windowDays or 0),
-                    fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, whiteSpace = "normal",
-                },
-                UI.Label {
-                    text = string.format("舞台轨  打歌 %d · 一位 %d · 涨粉 %s · 热度 %s",
-                        s.sessions or 0, s.numberOnes or 0,
-                        FormatNumber(s.stageFans or 0), FormatNumber(s.heat or 0)),
-                    fontSize = 12, fontColor = COLORS.mintText, whiteSpace = "normal",
-                },
-                UI.Label {
-                    text = string.format("销量轨  销量 %s · 收入 %s",
-                        FormatNumber(s.sales or 0), FormatNumber(s.revenue or 0)),
-                    fontSize = 12, fontColor = COLORS.text, whiteSpace = "normal",
-                },
-                UI.Label {
-                    text = string.format("估算成本 %s · 净利 %s",
-                        FormatNumber(s.costEst or 0), FormatNumber(s.net or 0)),
-                    fontSize = 12, fontWeight = "bold",
-                    fontColor = (s.net or 0) >= 0 and COLORS.mintText or COLORS.primaryPressed,
-                    whiteSpace = "normal",
-                },
-            }
-            if type(s.members) == "table" and #s.members > 0 then
-                table.insert(kids, UI.Label { text = "成员", fontSize = 11, fontWeight = "bold", fontColor = COLORS.text })
-                local cards = {}
-                for _, m in ipairs(s.members) do
-                    local idol = sim and sim.state.idols[m.idolId]
-                    if idol then
-                        local iid = idol.id
-                        table.insert(cards, IdolWidgets.IdolCard(ctx, {
-                            idol = idol,
-                            sim = sim,
-                            trailing = string.format("Part %d%% · 粉 %s", m.part or 0, FormatNumber(m.personalFans or 0)),
-                            onClick = function() M2Pages.OpenIdolProfile(ctx, iid) end,
-                        }))
-                    end
-                end
-                if #cards > 0 then
-                    table.insert(kids, IdolWidgets.IdolCardGrid(ctx, cards, 3))
+            local kids = {}
+            -- 头部：组合 / 评级 / 回归天数
+            table.insert(kids, UI.Label {
+                text = string.format("%s · %s · 回归期 %d 天",
+                    (s.groupName ~= nil and s.groupName ~= "") and s.groupName or "组合",
+                    (s.grade ~= nil and s.grade ~= "") and ("评级 " .. s.grade) or "双轨总结",
+                    s.windowDays or release.windowDays or 0),
+                fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, whiteSpace = "normal",
+            })
+
+            -- 成绩总览卡：销量 / 收入 / 净利 / 热度 / 一位
+            local function StatCard(label, value, tint)
+                return UI.Panel {
+                    flexGrow = 1, flexBasis = 0,
+                    padding = { 8, 6 }, gap = 2,
+                    alignItems = "center",
+                    backgroundColor = COLORS.disabled,
+                    borderRadius = 12,
+                    children = {
+                        UI.Label { text = value, fontSize = 14, fontWeight = "bold", fontColor = tint or COLORS.text, maxLines = 1 },
+                        UI.Label { text = label, fontSize = 10, fontColor = COLORS.caption, maxLines = 1 },
+                    },
+                }
+            end
+            local function StatRow(cards)
+                local row = {}
+                for _, c in ipairs(cards) do table.insert(row, c) end
+                return UI.Panel { flexDirection = "row", gap = 6, children = row }
+            end
+            table.insert(kids, StatRow({
+                StatCard("销量", FormatNumber(s.sales or 0)),
+                StatCard("收入", FormatNumber(s.revenue or 0)),
+                StatCard("净利", FormatNumber(s.net or 0), (s.net or 0) >= 0 and COLORS.mintText or COLORS.primaryPressed),
+            }))
+            table.insert(kids, StatRow({
+                StatCard("热度", FormatNumber(s.heat or 0)),
+                StatCard("一位", tostring(s.numberOnes or 0)),
+                StatCard("打歌", tostring(s.sessions or 0)),
+            }))
+
+            -- 舞台轨：每场结算明细
+            if type(s.shows) == "table" and #s.shows > 0 then
+                table.insert(kids, UI.Label { text = "舞台轨", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
+                for _, sh in ipairs(s.shows) do
+                    local oneMark = sh.numberOne and " · 一位!" or ""
+                    table.insert(kids, UI.Panel {
+                        padding = 10, gap = 2,
+                        backgroundColor = COLORS.surface,
+                        borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
+                        children = {
+                            UI.Label {
+                                text = (sh.name or "节目") .. oneMark .. " · " .. Time.FormatClock(sh.startAt or 0),
+                                fontSize = 11, fontWeight = "bold", fontColor = COLORS.text, whiteSpace = "normal",
+                            },
+                            UI.Label {
+                                text = string.format("得分 %d · 第 %d/%d 名 · 涨粉 %s%s",
+                                    sh.score or 0, sh.rank or 0, sh.total or 0,
+                                    FormatNumber(sh.stageFans or 0),
+                                    (sh.fee and sh.fee > 0) and (" · 报名费 " .. FormatNumber(sh.fee)) or ""),
+                                fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
+                            },
+                        },
+                    })
                 end
             end
+
+            -- 销量与成本构成
+            local bd = s.breakdown or {}
+            local cost = bd.cost or {}
+            local prepFee = cost.prepFee or 0
+            local stageFee = cost.stageFee or s.stageFee or 0
+            local payroll = cost.payroll or 0
+            table.insert(kids, UI.Label { text = "销量与成本", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
+            if prepFee > 0 or stageFee > 0 or payroll > 0 then
+                table.insert(kids, UI.Label {
+                    text = string.format("收入  销量 %s\n成本  筹备费 %s · 报名费 %s · 薪酬 %s\n净利  %s",
+                        FormatNumber(s.revenue or 0),
+                        FormatNumber(prepFee), FormatNumber(stageFee), FormatNumber(payroll),
+                        FormatNumber(s.net or 0)),
+                    fontSize = 11, fontColor = COLORS.text, whiteSpace = "normal",
+                })
+            else
+                table.insert(kids, UI.Label {
+                    text = string.format("销量 %s · 收入 %s · 估算成本 %s · 净利 %s",
+                        FormatNumber(s.sales or 0), FormatNumber(s.revenue or 0),
+                        FormatNumber(s.costEst or 0), FormatNumber(s.net or 0)),
+                    fontSize = 11, fontColor = COLORS.text, whiteSpace = "normal",
+                })
+            end
+
+            -- 成员表现：优先聚合明细，旧档回退到 members
+            local memberRows = s.memberStats or {}
+            if #memberRows == 0 and type(s.members) == "table" then
+                for _, m in ipairs(s.members) do
+                    table.insert(memberRows, {
+                        idolId = m.idolId,
+                        name = m.name,
+                        part = m.part or 0,
+                        completionAvg = nil,
+                        fanGain = m.personalFans or 0,
+                    })
+                end
+            end
+            if #memberRows > 0 then
+                table.insert(kids, UI.Label { text = "成员表现", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
+                for _, m in ipairs(memberRows) do
+                    local idol = sim and sim.state.idols[m.idolId]
+                    local iid = idol and idol.id
+                    local completion = m.completionAvg
+                    table.insert(kids, UI.Panel {
+                        padding = 10, gap = 2,
+                        backgroundColor = COLORS.surface,
+                        borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
+                        onClick = iid and function() M2Pages.OpenIdolProfile(ctx, iid) end or nil,
+                        children = {
+                            UI.Label {
+                                text = m.name or "成员",
+                                fontSize = 11, fontWeight = "bold", fontColor = COLORS.text,
+                            },
+                            UI.Label {
+                                text = string.format("Part %d%% · 完成度 %s · 上舞台 %d 场 · 涨粉 %s",
+                                    m.part or 0,
+                                    completion and (tostring(completion) .. "%") or "—",
+                                    m.shows or 0,
+                                    FormatNumber(m.fanGain or 0)),
+                                fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
+                            },
+                        },
+                    })
+                end
+            end
+
+            -- 粉丝热评
             if type(s.comments) == "table" and #s.comments > 0 then
-                table.insert(kids, UI.Label { text = "粉丝热评", fontSize = 11, fontWeight = "bold", fontColor = COLORS.text })
+                table.insert(kids, UI.Label { text = "粉丝热评", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
                 for i, line in ipairs(s.comments) do
                     if i > 5 then break end
                     table.insert(kids, UI.Label {
@@ -1215,13 +1401,42 @@ function M2Pages.OpenSummary(ctx, release)
                     })
                 end
             end
+            -- 查看模拟微博评论区（成员/曲目/舞台反馈的完整模拟评论）
+            table.insert(kids, GhostButton(UI, "查看微博评论区", function()
+                M2Pages.OpenWeiboPostByRelease(ctx, release.id)
+            end))
             table.insert(kids, UI.Label {
-                text = "结束原因：" .. tostring(s.reason or ""),
+                text = "结束原因：" .. tostring(s.reason or "") .. " · 结束于 " .. Time.FormatClock(s.endedAt or 0),
                 fontSize = 10, fontColor = COLORS.caption,
             })
             return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = kids }
         end,
         footer = function(close)
+            -- 即时结算场景（本组合当前回归）→ 提供「回归结束」归档并循环到下一轮
+            local group = sim.state.groups[release.groupId]
+            local isCurrentSettled = group ~= nil
+                and group.currentReleaseId == release.id
+                and release.state == "ended"
+            if isCurrentSettled then
+                return UI_Footer(ctx, {
+                    {
+                        text = "关闭",
+                        variant = "secondary",
+                        onClick = close,
+                    },
+                    {
+                        text = "回归结束",
+                        variant = "primary",
+                        onClick = function()
+                            local ok = ctx.RunCommand("CloseRelease", { releaseId = release.id })
+                            if ok then
+                                close()
+                                if ctx.Rebuild then ctx.Rebuild() end
+                            end
+                        end,
+                    },
+                })
+            end
             return UI_Footer(ctx, { { text = "知道了", variant = "primary", onClick = close } })
         end,
     })
@@ -1376,6 +1591,9 @@ local function BuildLiveCard(ctx, group, release)
                             if ctx.SelectPage then ctx.SelectPage("rank") end
                         end,
                     },
+                    GhostButton(UI, "查看微博评论区", function()
+                        M2Pages.OpenWeiboPostByRelease(ctx, release.id)
+                    end),
                     CtaButton(UI, "提前结束回归期", function()
                         M2Pages.Confirm(ctx, "提前结束回归期", "将按当前进度结算双轨，无法继续接回归节目。", "结束并结算", function()
                             local ok = run("EndPromoWindow", { releaseId = release.id })
@@ -1397,87 +1615,101 @@ OpenGroupHonors = function(ctx, groupId)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     ctx.OpenModal({
         key = "group_honors",
-        title = "荣誉",
+        title = "回归档案",
+        modalFit = "portrait",
+        modalHeightRatio = 0.98,
         body = function()
             local group = GetGroup(sim, groupId)
             if not group then
                 return UI.Label { text = "组合不存在", fontSize = 12, fontColor = COLORS.coral }
             end
-            local honors = CollectGroupHonors(sim, group)
-            local kids = {
-                UI.Label {
-                    text = honors.debuted and "已出道" or "尚未出道",
-                    fontSize = 13,
-                    fontWeight = "bold",
-                    fontColor = honors.debuted and COLORS.mintText or COLORS.caption,
-                },
-                UI.Panel {
-                    flexDirection = "row",
-                    gap = 8,
-                    children = {
-                        UI.Panel {
-                            flexGrow = 1, flexBasis = 0, padding = 10, gap = 2,
-                            backgroundColor = COLORS.surface,
-                            borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
-                            children = {
-                                UI.Label { text = tostring(honors.numberOnes), fontSize = 18, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
-                                UI.Label { text = "一位", fontSize = 10, fontColor = COLORS.caption, textAlign = "center" },
-                            },
-                        },
-                        UI.Panel {
-                            flexGrow = 1, flexBasis = 0, padding = 10, gap = 2,
-                            backgroundColor = COLORS.surface,
-                            borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
-                            children = {
-                                UI.Label { text = FormatNumber(honors.sales), fontSize = 18, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
-                                UI.Label { text = "累计销量", fontSize = 10, fontColor = COLORS.caption, textAlign = "center" },
-                            },
-                        },
-                        UI.Panel {
-                            flexGrow = 1, flexBasis = 0, padding = 10, gap = 2,
-                            backgroundColor = COLORS.surface,
-                            borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
-                            children = {
-                                UI.Label { text = tostring(honors.sessions), fontSize = 18, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
-                                UI.Label { text = "打歌场次", fontSize = 10, fontColor = COLORS.caption, textAlign = "center" },
-                            },
-                        },
-                    },
-                },
-            }
-            if #honors.items == 0 then
+            local stageEntries = CollectGroupStageEntries(sim, group)
+            -- 撑高弹窗并留底部余量：minHeight 让内容区占满可用高度，内容下方自然留白
+            local screenH = (UI.GetHeight and UI.GetHeight()) or 800
+            local bodyMinH = math.max(360, math.floor(screenH * 0.95) - 100)
+            local kids = {}
+            if #stageEntries == 0 then
                 table.insert(kids, UI.Label {
-                    text = "还没有结算过的回归。完成一轮发行后，成绩会记在这里。",
+                    text = "还没有参与过舞台或活动的结算。完成打歌/综艺/电台后，成绩会记在这里。",
                     fontSize = 12, fontColor = COLORS.caption, whiteSpace = "normal",
                 })
             else
-                table.insert(kids, UI.Label { text = "历次回归", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
-                for _, item in ipairs(honors.items) do
-                    local s = item.summary or {}
-                    local kindLabel = s.kind == "debut" and "出道" or (s.kind == "comeback" and "回归" or "回归期")
+                -- 效果胶囊：柔粉底圆角，一位金色、涨粉薄荷绿
+                local function Pill(text, tint)
+                    return UI.Panel {
+                        flexDirection = "row", alignItems = "center",
+                        padding = { 4, 10 },
+                        borderRadius = 999,
+                        backgroundColor = COLORS.chip,
+                        children = {
+                            UI.Label {
+                                text = text,
+                                fontSize = 11, fontWeight = "bold",
+                                fontColor = tint or COLORS.text, maxLines = 1,
+                            },
+                        },
+                    }
+                end
+                for _, entry in ipairs(stageEntries) do
+                    local sh = entry.show
+                    local rel = entry.release
+                    local r = sh.result or {}
+                    local one = r.numberOne == true
+                    -- 效果胶囊：综艺看收视，电台看收听，其余看涨粉
+                    local pills = {}
+                    if one then
+                        table.insert(pills, Pill("🏆 一位", COLORS.lemonText))
+                    end
+                    table.insert(pills, Pill(string.format("得分 %d", r.score or 0)))
+                    table.insert(pills, Pill(string.format("第 %d/%d 名", r.rank or 0, r.total or 0)))
+                    if sh.category == "variety" then
+                        table.insert(pills, Pill(string.format("收视 %s", FormatNumber(r.viewers or 0))))
+                    elseif sh.category == "radio" then
+                        table.insert(pills, Pill(string.format("收听 %s", FormatNumber(r.listeners or 0))))
+                    else
+                        table.insert(pills, Pill(string.format("涨粉 %s", FormatNumber(r.stageFans or 0)), COLORS.mintText))
+                    end
                     table.insert(kids, UI.Panel {
-                        padding = 12, gap = 4,
+                        padding = 12, gap = 6,
                         backgroundColor = COLORS.surface,
                         borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
-                        onClick = function() M2Pages.OpenSummary(ctx, item) end,
+                        onClick = function() M2Pages.OpenShowResult(ctx, rel.id, sh.id, { compact = true }) end,
                         children = {
-                            UI.Label { text = "《" .. item.title .. "》", fontSize = 14, fontWeight = "bold", fontColor = COLORS.text },
+                            -- 标题行：节目名放大居左，时间靠右
+                            UI.Panel {
+                                flexDirection = "row", alignItems = "center", gap = 8,
+                                children = {
+                                    UI.Label {
+                                        text = sh.name or "节目",
+                                        fontSize = 16, fontWeight = "bold",
+                                        fontColor = COLORS.text,
+                                        flexGrow = 1, flexShrink = 1, maxLines = 1,
+                                    },
+                                    UI.Label {
+                                        text = Time.FormatClock(sh.startAt or 0),
+                                        fontSize = 11, fontColor = COLORS.caption, maxLines = 1,
+                                    },
+                                },
+                            },
+                            -- 回归曲（深色大字）
                             UI.Label {
-                                text = string.format("%s · 评级 %s · 一位 %d · 销量 %s",
-                                    kindLabel,
-                                    (s.grade ~= nil and s.grade ~= "") and s.grade or "—",
-                                    s.numberOnes or 0,
-                                    FormatNumber(s.sales or 0)),
-                                fontSize = 11, fontColor = COLORS.caption, whiteSpace = "normal",
+                                text = string.format("回归曲《%s》", rel.title or "—"),
+                                fontSize = 13, fontWeight = "bold",
+                                fontColor = COLORS.text, whiteSpace = "normal",
+                            },
+                            -- 效果胶囊行
+                            UI.Panel {
+                                flexDirection = "row", flexWrap = "wrap", gap = 6, alignItems = "center",
+                                children = pills,
                             },
                         },
                     })
                 end
             end
-            return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 10, children = kids }
-        end,
-        footer = function(close)
-            return UI_Footer(ctx, { { text = "关闭", variant = "secondary", onClick = close } })
+            -- 底部留白
+            table.insert(kids, UI.Panel { height = 30, flexShrink = 0 })
+
+            return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 10, minHeight = bodyMinH, children = kids }
         end,
     })
 end
@@ -1563,14 +1795,32 @@ local function BuildGroupDetail(ctx)
                     },
                 },
                 UI.Panel {
-                    width = 52, height = 52,
+                    flexDirection = "row",
+                    gap = 8,
                     alignItems = "center",
-                    justifyContent = "center",
-                    backgroundColor = { 255, 255, 255, 18 },
-                    borderRadius = 16,
-                    onClick = function() OpenGroupHonors(ctx, group.id) end,
                     children = {
-                        TrophyMark { width = 36, height = 42 },
+                        UI.Panel {
+                            width = 52, height = 52,
+                            alignItems = "center",
+                            justifyContent = "center",
+                            backgroundColor = { 255, 255, 255, 18 },
+                            borderRadius = 16,
+                            onClick = function() M2Pages.OpenGroupTrophies(ctx, group.id) end,
+                            children = {
+                                TrophyMark { width = 36, height = 42 },
+                            },
+                        },
+                        UI.Panel {
+                            width = 52, height = 52,
+                            alignItems = "center",
+                            justifyContent = "center",
+                            backgroundColor = { 255, 255, 255, 18 },
+                            borderRadius = 16,
+                            onClick = function() OpenGroupHonors(ctx, group.id) end,
+                            children = {
+                                ArchiveMark { width = 36, height = 42 },
+                            },
+                        },
                     },
                 },
             },

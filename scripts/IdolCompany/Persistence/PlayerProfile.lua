@@ -3,12 +3,11 @@ local PlayerProfile = {}
 local PROFILE_PATH = "player_profile.json"
 local DRAFT_PATH = "player_onboarding_draft.json"
 local GAME_SAVE_PATH = "idol_lab_save_v2.json"
-local LEGACY_GAME_SAVE_PATH = "idol_company_save.json"
 local AUDIO_PATH = "player_audio.json"
-local PROFILE_VERSION = 1
+local PROFILE_VERSION = 2
 local DRAFT_VERSION = 1
 local GAME_SAVE_VERSION = 3
-local STATE_VERSION = 2
+local STATE_VERSION = 3
 
 local MANAGER_SURNAMES = {
     "白", "林", "沈", "苏", "顾", "江", "叶", "夏", "许", "周",
@@ -52,10 +51,20 @@ local function Utf8Length(value)
     return ok and length or nil
 end
 
+-- 打开失败后短暂冷却：文件系统状态不一致时（如清除存档后 FileExists 残留缓存、文件被删除后立即重建），
+-- 反复 File() 打开会刷引擎 "Could not open file" 错误，冷却期内直接按未找到处理，避免刷屏。
+local brokenReadPaths_ = {}
+
 local function ReadJson(path)
+    if brokenReadPaths_[path] and brokenReadPaths_[path] > os.time() then
+        return nil, "not_found"
+    end
     if not fileSystem:FileExists(path) then return nil, "not_found" end
     local file = File(path, FILE_READ)
-    if not file:IsOpen() then return nil, "open_failed" end
+    if not file:IsOpen() then
+        brokenReadPaths_[path] = os.time() + 5
+        return nil, "open_failed"
+    end
     local text = file:ReadString()
     file:Close()
     local ok, data = pcall(cjson.decode, text)
@@ -76,6 +85,7 @@ local function WriteJson(path, data)
     end
     file:WriteString(text)
     file:Close()
+    brokenReadPaths_[path] = nil
     return true
 end
 
@@ -108,14 +118,7 @@ end
 
 function PlayerProfile.LoadGameSave()
     local data, errorCode = ReadJson(GAME_SAVE_PATH)
-    if not data then
-        -- 旧路径仅用于探测；内容按新规则一律拒绝迁移
-        local legacyData = ReadJson(LEGACY_GAME_SAVE_PATH)
-        if legacyData then
-            return nil, "legacy_save_obsolete"
-        end
-        return nil, errorCode
-    end
+    if not data then return nil, errorCode end
     if data.version ~= GAME_SAVE_VERSION or type(data.simulation) ~= "table" then
         return nil, "invalid_game_save"
     end
@@ -190,6 +193,11 @@ function PlayerProfile.GenerateCompanyName()
         .. COMPANY_SUFFIXES[math.random(#COMPANY_SUFFIXES)]
 end
 
+-- 生成档标识：每个新档唯一，服务器据此识别「清除存档重新开始」并重置权威经营状态。
+function PlayerProfile.GenerateProfileId()
+    return string.format("%d-%04x%04x", os.time(), math.random(0, 0xffff), math.random(0, 0xffff))
+end
+
 function PlayerProfile.ValidateManagerName(value)
     local normalized = Trim(value)
     local length = Utf8Length(normalized)
@@ -218,7 +226,7 @@ end
 -- 清除全部本地存档（玩家资料 + 经营进度 + 草稿），用于「清除存档并重新开始」。
 function PlayerProfile.ClearSave()
     local removed = 0
-    for _, path in ipairs({ PROFILE_PATH, DRAFT_PATH, GAME_SAVE_PATH, LEGACY_GAME_SAVE_PATH }) do
+    for _, path in ipairs({ PROFILE_PATH, DRAFT_PATH, GAME_SAVE_PATH }) do
         if fileSystem:FileExists(path) then
             if fileSystem:Delete(path) then removed = removed + 1 end
         end

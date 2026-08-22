@@ -117,9 +117,9 @@ function ProductionService.StartSongProduction(sim, payload)
     if not textureTag or (textureTag.count or 0) < 1 then return Shared.Fail("质感词条不足") end
     if not moodTag then
         local moodDef = Catalogs.FindTagDef("mood", moodId)
-        if moodDef then moodTag = Schema.EnsureMoodTag(sim.state.tags, moodDef) end
+        local moodName = moodDef and moodDef.name or "该情绪"
+        return Shared.Fail(string.format("情绪【%s】未解锁，需公司等级达标后花资金解锁", moodName))
     end
-    if not moodTag then return Shared.Fail("情绪词条不存在") end
 
     local producer = sim.state.staff[payload.producerId]
     if not producer or producer.job ~= "producer" then

@@ -234,8 +234,12 @@ local function CollectGroupEvents(state, group, rangeStart, rangeEnd)
     local release = group.currentReleaseId and state.releases[group.currentReleaseId] or nil
     if release and release.promo then
         for _, show in ipairs(release.promo.shows or {}) do
-            if show.status == "open" or show.status == "booked" or show.status == "done" then
+            if show.status == "open" or show.status == "booked" or show.status == "live" or show.status == "done" then
                 local startAt, endsAt = ShowRange(show)
+                if show.status == "live" and show.live then
+                    startAt = show.live.startedAt or startAt
+                    endsAt = show.live.endsAt or endsAt
+                end
                 add({
                     kind = "show",
                     label = show.name,
@@ -246,7 +250,11 @@ local function CollectGroupEvents(state, group, rangeStart, rangeEnd)
                     releaseId = release.id,
                     showStatus = PromotionService.JoinState(state.now, show),
                     idolIds = MathUtil.DeepCopy(group.memberIds or {}),
-                    names = { show.status == "booked" and "已报名" or (show.status == "done" and "已出结果" or "可报名") },
+                    names = {
+                        show.status == "live" and "进行中"
+                            or (show.status == "booked" and "已报名"
+                                or (show.status == "done" and "已出结果" or "可报名")),
+                    },
                     color = "show",
                     cancelable = false,
                 })
@@ -261,7 +269,7 @@ local function BuildBlocks(events)
     for _, event in ipairs(events) do
         if event.kind == "show" then
             local statusText = event.names and event.names[1] or "舞台"
-            if event.showStatus == "live" then statusText = "结算中"
+            if event.showStatus == "live" then statusText = "进行中"
             elseif event.showStatus == "done" then statusText = "已出结果"
             elseif event.showStatus == "booked" then statusText = "已报名"
             elseif event.showStatus == "open" then statusText = "可报名"
@@ -426,15 +434,14 @@ function ActivityService.BookActivity(sim, payload)
     if not group then return Shared.Fail("组合不存在") end
     local def = Catalogs.Activity(payload.activityId)
     if not def then return Shared.Fail("未知活动") end
+    local fanOk, _, fanErr = Shared.CheckCompanyFanRequirement(sim, def)
+    if not fanOk then return Shared.Fail(fanErr) end
     local phase = ActivityService.PhaseOf(state, group)
     if not Catalogs.ActivityAllowedInPhase(def, phase) then
         if def.id == "teaser" then
             return Shared.Fail("回归期不可拍预告片")
         end
         return Shared.Fail(ActivityService.PhaseLabel(phase) .. "不可进行该活动")
-    end
-    if def.minGroupFans and (group.groupFans or 0) < def.minGroupFans then
-        return Shared.Fail("组合粉不足，见面会需要 " .. tostring(def.minGroupFans))
     end
     if def.cooldownHours then
         local readyAt = group.activityCooldown and group.activityCooldown[def.id]
@@ -483,6 +490,7 @@ function ActivityService.BookActivity(sim, payload)
             if idol then
                 idol.status = "promoting"
                 idol.roomId = "office"
+                idol.studioZone = nil
             end
         end
     end
@@ -530,10 +538,18 @@ function ActivityService.CancelActivity(sim, payload)
     return Shared.Ok("已取消活动", { refund = refund })
 end
 
-local function CheckScore(idol, check)
-    if not check or not idol then return 1 end
-    local value = (idol.stats and idol.stats[check]) or 50
-    return 0.75 + value / 200
+--- 活动属性检定：单个属性或属性列表（取平均）。属性 50 → 1.0，100 → 1.25，0 → 0.75
+local function CheckScore(idol, checks)
+    if not idol then return 1 end
+    local stats = idol.stats or {}
+    local list = checks
+    if type(checks) == "string" then list = { checks } end
+    if not list or #list == 0 then return 1 end
+    local sum = 0
+    for _, key in ipairs(list) do
+        sum = sum + 0.75 + ((tonumber(stats[key]) or 50)) / 200
+    end
+    return sum / #list
 end
 
 function ActivityService.SettleActivity(sim, schedule)
@@ -557,12 +573,12 @@ function ActivityService.SettleActivity(sim, schedule)
     for _, idolId in ipairs(schedule.idolIds or {}) do
         local idol = state.idols[idolId]
         if idol then
-            checkAvg = checkAvg + CheckScore(idol, def.check)
+            checkAvg = checkAvg + CheckScore(idol, def.checks)
             idol.condition = idol.condition or {}
             idol.condition.stamina = MathUtil.Clamp((idol.condition.stamina or 80) - (def.stamina or 0), 0, 100)
             if def.personalFans then
-                local gain = MathUtil.Round(def.personalFans * promoMul * CheckScore(idol, def.check) * Shared.TraitFanMul(idol.traits))
-                idol.personalFans = (idol.personalFans or 0) + gain
+                local gain = MathUtil.Round(def.personalFans * promoMul * CheckScore(idol, def.checks) * Shared.TraitFanMul(idol.traits))
+                Shared.AddIdolFans(idol, gain, "activity")
             end
             if idol.status == "promoting" then idol.status = "idle" end
         end
@@ -570,10 +586,29 @@ function ActivityService.SettleActivity(sim, schedule)
     checkAvg = checkAvg / (memberCount + 1)
 
     local heatGain = ActivityService.AddHeat(group, (def.heat or 0) * (schedule.scope == "group" and 1 or 0.7))
+    -- 杂志拍摄计入组合荣誉：杂志销量里程碑（人气越旺，杂志越好卖）
+    if def.id == "magazine" then
+        group.trophyCounts = group.trophyCounts or {}
+        group.trophyCounts.magazine = (group.trophyCounts.magazine or 0) + 1
+        local magazineSales = MathUtil.Round((group.groupFans or 0) * 6 + 8000)
+        group.trophyCounts.magazineSales = (group.trophyCounts.magazineSales or 0) + magazineSales
+        -- 模拟微博：杂志拍摄结束后发布一条公司微博（#组合名# 话题）
+        local WeiboService = require("IdolCompany.Domain.WeiboService")
+        WeiboService.PublishMagazinePost(sim, group, schedule)
+    end
     if def.fans then
         local fans = MathUtil.Round((def.fans or 0) * promoMul * checkAvg * memberCount)
-        state.resources.fans = (state.resources.fans or 0) + fans
-        group.groupFans = (group.groupFans or 0) + MathUtil.Round(fans * 0.4)
+        -- 黑粉压制组合粉丝增长率
+        fans = MathUtil.Round(fans * Shared.HaterGrowthFactor(Shared.GroupHaters(state, group)))
+        -- 活动涨粉 = 公司粉丝增长（公司粉丝即全员个人粉之和）：参与成员均分；路人/死忠按活动比例拆分
+        for _, idolId in ipairs(schedule.idolIds or {}) do
+            local idol = state.idols[idolId]
+            if idol then
+                Shared.AddIdolFans(idol, MathUtil.Round(fans / memberCount), "activity")
+            end
+        end
+        -- 专属团粉盘：组合粉 = 成员个人粉之和 + 团粉盘
+        group.dedicatedFans = (group.dedicatedFans or 0) + MathUtil.Round(fans * 0.4)
     end
     if def.cashBase then
         local cash = MathUtil.Round(def.cashBase * (0.7 + (group.groupFans or 0) / 4000) * checkAvg)
@@ -584,7 +619,13 @@ function ActivityService.SettleActivity(sim, schedule)
         group.activityCooldown[def.id] = state.now + def.cooldownHours * Time.HOUR
     end
     Shared.PushNotice(state, string.format("%s 结束：粉丝激情 +%d（当前 %d）",
-        def.label, heatGain, ActivityService.HeatOf(group)))
+        def.label, MathUtil.Round(heatGain), MathUtil.Round(ActivityService.HeatOf(group))))
+    -- 公司经验：完成活动获得
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    CompanyGrowthService.AddExp(sim, Catalogs.ActivityCompanyExp(def.id), def.label)
+    -- 活动改了成员个人粉/团粉盘：同步派生缓存（公司粉丝/组合粉）
+    Shared.SyncCompanyFans(sim)
+    Shared.SyncGroupFans(sim)
 end
 
 function ActivityService.AdvanceActivities(sim)

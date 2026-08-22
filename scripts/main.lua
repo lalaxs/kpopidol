@@ -1,3 +1,19 @@
+-- 通用入口的服务端兜底：部分旧构建或运行器可能忽略 entry@server，回退到 entry。
+-- 服务端绝不能加载下方的 UI/NanoVG 客户端依赖；明确转入权威服务入口后立即结束本 chunk。
+if IsServerMode() then
+    local CompanyServer = require("IdolCompany.Net.CompanyServer")
+
+    function Start()
+        CompanyServer.Start()
+    end
+
+    function Stop()
+        CompanyServer.Stop()
+    end
+
+    return
+end
+
 require "LuaScripts/Utilities/Sample"
 
 local UI = require("urhox-libs/UI")
@@ -16,98 +32,27 @@ local M2Pages = require("IdolCompany.UI.M2Pages")
 local CharacterPage = require("IdolCompany.UI.CharacterPage")
 local Shared = require("IdolCompany.UI.Shared")
 local FloatingNotice = require("IdolCompany.UI.FloatingNotice")
+local LumenTheme = require("IdolCompany.UI.LumenTheme")
+local RoomInteraction = require("IdolCompany.Client.RoomInteraction")
+local DecorMode = require("IdolCompany.Client.DecorMode")
+local ClientSessionController = require("IdolCompany.Client.ClientSessionController")
+local ModalController = require("IdolCompany.Client.ModalController")
 local Time = require("IdolCompany.Core.Time")
 
--- 主路径：SimulationFacade + M2Pages + 命令网关。旧企划/部门/RoomModal 栈已移除。
-
--- 对标 HTML 原型：深顶栏 + 珊瑚主色 + 青绿辅色 + 圆角软边
-local COLORS = {
-    primary = { 255, 90, 122, 255 },
-    primaryHover = { 255, 120, 145, 255 },
-    primaryPressed = { 230, 70, 105, 255 },
-    dark = { 55, 48, 58, 255 },
-    darkPressed = { 35, 30, 40, 255 },
-    canvas = { 248, 244, 248, 255 },
-    surface = { 255, 255, 255, 255 },
-    surfacePink = { 255, 236, 240, 255 },
-    mint = { 64, 196, 168, 255 },
-    mintText = { 24, 120, 100, 255 },
-    lemon = { 255, 202, 93, 255 },
-    lemonText = { 117, 81, 29, 255 },
-    lavender = { 133, 158, 229, 255 },
-    lavenderText = { 67, 78, 133, 255 },
-    coral = { 255, 90, 122, 255 },
-    text = { 48, 42, 52, 255 },
-    muted = { 120, 112, 125, 255 },
-    caption = { 140, 130, 145, 255 },
-    line = { 230, 220, 228, 255 },
-    disabled = { 236, 230, 236, 255 },
-    white = { 255, 255, 255, 255 },
-    hero = { 36, 28, 48, 255 },
-    heroSub = { 190, 180, 200, 255 },
-    chip = { 255, 240, 244, 255 },
-    chipSelected = { 255, 150, 172, 255 },
-    topbar = { 32, 24, 42, 255 },
-    teal = { 48, 188, 168, 255 },
-    tabIdle = { 255, 255, 255, 255 },
-    tabSelected = { 36, 30, 40, 255 },
-}
-
-local BUTTON_SHADOW = { { x = 0, y = 3, blur = 8, color = { 40, 20, 40, 40 } } }
-local PANEL_SHADOW = { { x = 0, y = 6, blur = 16, color = { 40, 20, 40, 35 } } }
-local MODAL_SHADOW = { { x = 0, y = 10, blur = 28, color = { 40, 20, 40, 70 } } }
+local themeDefinition_ = LumenTheme.Create(UI)
+local COLORS = themeDefinition_.colors
+local BUTTON_SHADOW = themeDefinition_.buttonShadow
+local PANEL_SHADOW = themeDefinition_.panelShadow
+local MODAL_SHADOW = themeDefinition_.modalShadow
 local ROOM_MODAL_HEIGHT_RATIO = 0.70
-
-local LUMEN_THEME = UI.Theme.ExtendTheme(UI.Theme.defaultTheme, {
-    fonts = {
-        -- 阿里妈妈方圆体：方中带圆，可爱且清晰
-        { family = "sans", weights = {
-            normal = "Fonts/AlimamaFangYuanTi-Regular.ttf",
-            bold = "Fonts/AlimamaFangYuanTi-Regular.ttf",
-        } },
-    },
-    colors = {
-        primary = COLORS.primary,
-        primaryHover = COLORS.primaryHover,
-        primaryPressed = COLORS.primaryPressed,
-        secondary = COLORS.surfacePink,
-        secondaryHover = { 255, 220, 228, 255 },
-        secondaryPressed = { 245, 200, 212, 255 },
-        success = COLORS.mint,
-        successHover = { 90, 210, 185, 255 },
-        error = COLORS.coral,
-        errorHover = { 255, 130, 150, 255 },
-        warning = COLORS.lemon,
-        background = COLORS.canvas,
-        surface = COLORS.surface,
-        surfaceHover = COLORS.surfacePink,
-        text = COLORS.text,
-        textSecondary = COLORS.muted,
-        textDisabled = { 170, 160, 170, 255 },
-        border = COLORS.line,
-        borderFocus = COLORS.primary,
-        disabled = COLORS.disabled,
-        disabledText = { 170, 160, 170, 255 },
-    },
-    radius = { none = 0, sm = 10, md = 16, lg = 22, xl = 28, full = 999 },
-    componentDefaults = { fontWeight = "bold" },
-    components = {
-        Button = {
-            height = 44, fontSize = 12, borderRadius = 22,
-            borderWidth = 0, borderColor = COLORS.line,
-            boxShadow = false, hoverBoxShadow = false,
-            pressedBoxShadow = false,
-            transition = "backgroundColor 0.15s easeOut",
-        },
-    },
-})
+local LUMEN_THEME = themeDefinition_.theme
 
 ---@type NVGContextWrapper
 local nvgContext_ = nil
 local fontId_ = -1
 local simulation_ = Simulation.New()
-local companySession_ = nil
-local rankingProvider_ = nil
+local sessionController_ = nil
+local modalController_ = nil
 local isOnlineMode_ = IsNetworkMode() and not IsServerMode()
 local characterEditor_ = CharacterEditor.New()
 ---@type table|nil
@@ -116,6 +61,7 @@ local playerProfile_ = nil
 local onboarding_ = nil
 -- 前向声明：弹窗函数定义在文件末尾，供顶部 BuildUI 的 onClick 引用
 local OpenProfilePopup = nil
+local ClosePrototypeModal = nil
 local rivalRankAvatars_ = {
     CharacterEditor.CreateRandomAppearance("星野澪"),
     CharacterEditor.CreateRandomAppearance("沈知夏"),
@@ -146,6 +92,22 @@ local uiRoot_ = nil
 local refreshAccumulator_ = 0
 local saveAccumulator_ = 0
 local saveDirty_ = false
+-- 服务端时间基准：快照到达时记录 serverTime（服务端 os.time）与 state.now，
+-- 用于在两次快照之间插值推进客户端倒计时显示（在线模式下客户端自身不推进游戏时钟）
+local serverNowBase_ = nil
+local stateNowBase_ = nil
+
+--- 客户端展示用当前游戏时间：有服务端基准则插值（含倍速），否则直接用本地状态时钟
+local function GetDisplayNow()
+    if serverNowBase_ and stateNowBase_ then
+        local elapsed = os.time() - serverNowBase_
+        if elapsed >= 0 and elapsed <= Time.OFFLINE_CAP then
+            local speed = tonumber(simulation_.state.debugSpeed) or 1
+            return stateNowBase_ + elapsed * speed
+        end
+    end
+    return simulation_.state.now or 0
+end
 local floatingNotice_ = FloatingNotice.New()
 -- 单行顶栏：头像跨两行 + 公司名/时间 + 经纪人与资源胶囊同行
 local TOPBAR_HEIGHT = 100
@@ -159,11 +121,16 @@ local PRACTICE_SUBTAB_GAP = 8
 -- 地面左右拉通，角色走在地面顶边上。
 local ROOM_VIEWPORT = { x = 0, y = 0.228, w = 1, h = 0.485 }
 local FLOOR_RATIO = 0.70
+-- 底部操作卡顶部比例（无进行中任务时）
+local ROOM_CARD_TOP_RATIO = 0.76
+-- 有进行中任务（练习/上课/录音/MV/休息）时，操作卡与房间场景上抬的像素量。
+-- 上抬后操作卡高度增大，进度条显示在上方，下方按钮不再被挤压。
+local TASK_LIFT_PX = 64
+-- 当前上抬量（BuildUI 时按任务状态计算，渲染/拖拽复用）
+local taskLiftPx_ = 0
 local recruitListSignature_ = nil
 local groupsPageSignature_ = nil
-local draggedRoomActor_ = nil
-local draggedRoomSimulation_ = nil
-local activeDragTouchId_ = nil
+local roomInteraction_ = nil
 
 local ROOM_NAMES = {
     office = "办公室",
@@ -193,6 +160,7 @@ local PAGE_NAMES = {
     produce = "制作",
     groups = "组合",
     report = "报告",
+    weibo = "网络社区",
     character = "形象工作室",
     -- 兼容旧 id
     lobby = "房间",
@@ -205,75 +173,21 @@ local function GetLogicalPointer(x, y)
     return x / dpr, y / dpr
 end
 
-local function GetRoomDragContext(logicalX, logicalY)
-    local physicalWidth, physicalHeight = graphics:GetWidth(), graphics:GetHeight()
+local function GetLogicalScreenSize()
     local dpr = graphics:GetDPR()
-    local width, height = physicalWidth / dpr, physicalHeight / dpr
-    -- 与 RoomRenderer 共享同一房间视口，保证放大后拖拽命中仍准确。
-    local roomX = width * ROOM_VIEWPORT.x
-    local roomWidth = width * ROOM_VIEWPORT.w
-    local roomY, roomHeight = height * ROOM_VIEWPORT.y, height * ROOM_VIEWPORT.h
-    local activityX, activityY, activityWidth, activityHeight
-    local actorSimulation
+    return graphics:GetWidth() / dpr, graphics:GetHeight() / dpr
+end
 
-    local floorY = roomY + roomHeight * FLOOR_RATIO
-    local floorH = math.max(1, height * 0.78 - floorY)
-    if activeRoom_ == "office" then
-        activityX = 0
-        activityY = floorY
-        activityWidth = width
-        activityHeight = floorH
-        actorSimulation = officeManagerSimulation_
-    elseif activeRoom_ == "practice" or activeRoom_ == "lounge" or activeRoom_ == "classroom" or activeRoom_ == "studio" then
-        activityX = 0
-        activityY = floorY
-        activityWidth = width
-        activityHeight = floorH
-        actorSimulation = practiceRoomSimulation_
-    else
-        return nil, 0, 0
+--- 当前房间视口：无任务时默认，有进行中任务时整体上抬（与底部操作卡同步）
+local function GetRoomViewport()
+    local viewport = { x = ROOM_VIEWPORT.x, y = ROOM_VIEWPORT.y, w = ROOM_VIEWPORT.w, h = ROOM_VIEWPORT.h }
+    if (taskLiftPx_ or 0) > 0 then
+        local _, logicalHeight = GetLogicalScreenSize()
+        if logicalHeight and logicalHeight > 0 then
+            viewport.y = math.max(0.02, viewport.y - taskLiftPx_ / logicalHeight)
+        end
     end
-
-    return actorSimulation,
-        (logicalX - activityX) / activityWidth,
-        (logicalY - activityY) / activityHeight
-end
-
-local function CanDragRoomActor()
-    return (activePage_ == "rooms" or activePage_ == "lobby")
-        and (activeRoom_ == "office" or activeRoom_ == "practice" or activeRoom_ == "classroom" or activeRoom_ == "lounge" or activeRoom_ == "studio")
-end
-
-local function BeginRoomActorDrag(physicalX, physicalY)
-    if not CanDragRoomActor() then return false end
-    local logicalX, logicalY = GetLogicalPointer(physicalX, physicalY)
-    local actorSimulation, actorX, actorY = GetRoomDragContext(logicalX, logicalY)
-    if not actorSimulation then return false end
-
-    local actor = actorSimulation:FindActorAt(actorX, actorY)
-    if not actor then return false end
-
-    draggedRoomActor_ = actor
-    draggedRoomSimulation_ = actorSimulation
-    actorSimulation:BeginDrag(actor, actorX, actorY)
-    print("[ROOM] 拎起角色：" .. actor.name)
-    return true
-end
-
-local function UpdateRoomActorDrag(physicalX, physicalY)
-    if not draggedRoomActor_ or not draggedRoomSimulation_ then return end
-    local logicalX, logicalY = GetLogicalPointer(physicalX, physicalY)
-    local actorSimulation, actorX, actorY = GetRoomDragContext(logicalX, logicalY)
-    if actorSimulation ~= draggedRoomSimulation_ then return end
-    draggedRoomSimulation_:DragTo(draggedRoomActor_, actorX, actorY)
-end
-
-local function EndRoomActorDrag()
-    if not draggedRoomActor_ or not draggedRoomSimulation_ then return end
-    print("[ROOM] 放下角色：" .. draggedRoomActor_.name)
-    draggedRoomSimulation_:EndDrag(draggedRoomActor_)
-    draggedRoomActor_ = nil
-    draggedRoomSimulation_ = nil
+    return viewport
 end
 
 local function FormatNumber(value)
@@ -291,23 +205,21 @@ local GetRoomsPageSignature
 local GetRankPageSignature
 local GetProducePageSignature
 local GetReportPageSignature
+local GetWeiboPageSignature
 local RefreshLiveTexts
 local hudSignature_ = nil
 local roomsPageSignature_ = nil
 local rankPageSignature_ = nil
 local producePageSignature_ = nil
 local reportPageSignature_ = nil
+local weiboPageSignature_ = nil
+
+local function GetCompanySession()
+    return sessionController_ and sessionController_:GetSession() or nil
+end
 
 local function SaveGameProgress(manual)
-    if not companySession_ then return false end
-    local ok, message = companySession_:Save(manual)
-    if message and message ~= "" and manual then SetNotice(message) end
-    if ok then
-        saveDirty_ = false
-        saveAccumulator_ = 0
-        print("[SAVE] 经营进度已保存（" .. companySession_:GetSource() .. "）。")
-    end
-    return ok
+    return sessionController_ and sessionController_:Save(manual) or false
 end
 
 local function MarkGameSaveDirty()
@@ -315,154 +227,47 @@ local function MarkGameSaveDirty()
 end
 
 local function LoadGameProgress()
-    if not companySession_ then return false end
-    local ok, message = companySession_:LoadOrBootstrap()
-    print("[SAVE] " .. tostring(message))
-    if not ok then MarkGameSaveDirty() end
-    return ok
+    return sessionController_ and sessionController_:LoadOrBootstrap() or false
 end
 
 SetNotice = function(message, variant)
-    if simulation_.state then
-        simulation_.state.notice = message
-    end
-    simulation_.notice = message
     floatingNotice_:Show(message, variant or "warning")
     print("[LUMEN] " .. tostring(message))
 end
 
 local function RunCommand(command, payload, onCompleted)
-    if not companySession_ then
-        local message = "经营会话尚未初始化。"
-        if onCompleted then onCompleted(false, message) end
-        return false, message
-    end
-    local ok, message, result = companySession_:Execute(command, payload or {}, onCompleted)
-    if ok and command == "ExpandPracticeRoom" and result and result.id then
-        Shared.ui.selectedPracticeRoomId = result.id
-        print("[ROOM] 扩建成功，切到 " .. tostring(result.id))
-    end
-    if command ~= "ResolveReleaseAlbum" then
-        SetNotice(message)
-    elseif not ok then
-        SetNotice(message)
-    end
-    if not companySession_:IsOnline() then
-        MarkGameSaveDirty()
-        if command ~= "ResolveReleaseAlbum" and not (activeModal_ and activeModalKey_) then
-            BuildUI()
-        elseif not ok then
-            print("[CMD] " .. tostring(command) .. " 失败：" .. tostring(message))
-        end
-    end
+    local ok, message, result = sessionController_:Execute(command, payload, onCompleted)
     return ok, message, result
 end
 
-local suppressModalDismiss_ = false
+local function IsModalOpen()
+    return modalController_ and modalController_:IsOpen() == true
+end
 
-local function ClosePrototypeModal()
-    if activeModal_ then
-        suppressModalDismiss_ = true
-        activeModal_:Close()
-        suppressModalDismiss_ = false
-        activeModal_ = nil
-    end
-    activeModalKey_ = nil
-    prototypeModalConfig_ = nil
+local function SyncModalState()
+    if not modalController_ then return end
+    modalController_:Sync(function(modal, key, config)
+        activeModal_ = modal
+        activeModalKey_ = key
+        prototypeModalConfig_ = config
+    end)
+end
+
+ClosePrototypeModal = function()
+    if modalController_ then modalController_:Close() end
+    SyncModalState()
 end
 
 local function OpenPrototypeModal(config)
-    if not config then return end
-    ClosePrototypeModal()
-    prototypeModalConfig_ = config
-    activeModalKey_ = config.key or "prototype"
-    activeModal_ = UI.Modal {
-        size = config.modalSize or "md",
-        title = config.title or "",
-        contentPadding = config.contentPadding or 14,
-        contentGap = config.contentGap or 8,
-        footerPadding = config.footerPadding,
-        headerHeight = config.headerHeight,
-        borderRadius = 22,
-        borderWidth = 0,
-        borderColor = COLORS.line,
-        backgroundColor = COLORS.surface,
-        headerBgColor = config.headerBgColor,
-        titleTextColor = config.titleTextColor,
-        closeIconColor = config.closeIconColor,
-        headerBorderWidth = config.headerBorderWidth,
-        headerStripeColor = config.headerStripeColor,
-        headerStripeHeight = config.headerStripeHeight,
-        contentBgColor = config.contentBgColor,
-        footerBorderWidth = config.footerBorderWidth,
-        boxShadow = MODAL_SHADOW,
-        closeOnOverlay = false, -- 防误触
-        closeOnEscape = true,
-        showCloseButton = config.showCloseButton ~= false,
-        maxHeight = config.modalMaxHeight,
-        onClose = function()
-            activeModal_ = nil
-            activeModalKey_ = nil
-            local dismiss = prototypeModalConfig_ and prototypeModalConfig_.onDismiss
-            prototypeModalConfig_ = nil
-            if dismiss and not suppressModalDismiss_ then
-                dismiss()
-            end
-        end,
-    }
-    if config.subtitle and config.subtitle ~= "" then
-        activeModal_:AddContent(UI.Label {
-            text = config.subtitle,
-            fontSize = 11,
-            fontColor = COLORS.caption,
-            whiteSpace = "normal",
-        })
-    end
-    if config.body then
-        activeModal_:AddContent(config.body())
-    end
-    if config.footer then
-        activeModal_:SetFooter(config.footer(ClosePrototypeModal))
-    end
-    if config.modalFit == "portrait" then
-        local screenW = (UI.GetWidth and UI.GetWidth()) or 390
-        local screenH = (UI.GetHeight and UI.GetHeight()) or 800
-        local heightRatio = tonumber(config.modalHeightRatio) or 0.86
-        local fitSize = {
-            width = math.min(420, math.max(300, math.floor(screenW * 0.92))),
-            maxHeight = math.floor(screenH * heightRatio),
-        }
-        local originalRender = activeModal_.Render
-        activeModal_.Render = function(self, nvg)
-            local saved = self.size_
-            rawset(self, "size_", fitSize)
-            originalRender(self, nvg)
-            rawset(self, "size_", saved)
-        end
-    end
-    activeModal_:Open()
-    activeModal_.animProgress_ = 1
-    activeModal_.targetAnimProgress_ = 1
+    if not modalController_ then return end
+    modalController_:Open(config)
+    SyncModalState()
 end
 
 local function RefreshPrototypeModal()
-    if not activeModal_ or not prototypeModalConfig_ then return end
-    activeModal_:ClearContent()
-    if prototypeModalConfig_.subtitle and prototypeModalConfig_.subtitle ~= "" then
-        activeModal_:AddContent(UI.Label {
-            text = prototypeModalConfig_.subtitle,
-            fontSize = 11,
-            fontColor = COLORS.caption,
-            whiteSpace = "normal",
-        })
-    end
-    if prototypeModalConfig_.body then
-        activeModal_:AddContent(prototypeModalConfig_.body())
-    end
-    if prototypeModalConfig_.footer then
-        activeModal_:SetFooter(prototypeModalConfig_.footer(ClosePrototypeModal))
-    end
+    if modalController_ then modalController_:Refresh() end
 end
+
 
 local function SyncOfficeManager(profile)
     local actor = officeManagerSimulation_:GetActors()[1]
@@ -472,15 +277,27 @@ local function SyncOfficeManager(profile)
     local appearance = manager and manager.appearance or characterEditor_:GetAvatar()
     local managerName = manager and manager.name or appearance.name or "经纪人"
 
+    local nameChanged = actor.name ~= managerName
     actor.name = managerName
     actor.appearance = CharacterEditor.NormalizeAppearance(appearance)
     actor.appearance.name = managerName
     actor.wanderOnly = true
     actor.wanderLabel = managerName
-    actor.x = 0.52
-    actor.y = 0.52
-    officeManagerSimulation_:EnterState(actor, 1, true)
-    print("[OFFICE] 经纪人已进入办公室：" .. managerName)
+
+    -- 只在首次进场时站到房间中央并开始漫游；
+    -- 后续服务器快照同步（autosave 每 15 秒/每次命令）只更新外观，
+    -- 不再重置位置或重设目标点，避免打断漫游造成「闪烁换位」。
+    if not actor.officeEntered then
+        actor.officeEntered = true
+        actor.x = 0.52
+        actor.y = 0.52
+        officeManagerSimulation_:EnterState(actor, 1, true)
+        print("[OFFICE] 经纪人已进入办公室：" .. managerName)
+    elseif nameChanged then
+        -- 经纪人形象/名字变更时重新进入漫游状态（保留当前位置，不传送）
+        officeManagerSimulation_:EnterState(actor, 1, true)
+        print("[OFFICE] 经纪人形象已更新：" .. managerName)
+    end
 end
 
 local function BeginIdolAppearanceEdit(idolId)
@@ -519,9 +336,12 @@ end
 
 local function SelectPage(page)
     if onboarding_ and onboarding_:IsBlocking() then return end
-    EndRoomActorDrag()
-    activeDragTouchId_ = nil
+    if IsModalOpen() then ClosePrototypeModal() end
+    if not PAGE_NAMES[page] then return end
+    if roomInteraction_ then roomInteraction_:Cancel() end
+    if DecorMode.IsActive() then DecorMode.Exit() end
     activePage_ = page
+    print("[NAV] 切换页面：" .. tostring(page))
     SetNotice("已进入「" .. PAGE_NAMES[page] .. "」。")
     BuildUI()
 end
@@ -550,7 +370,7 @@ local function EnsureSelectedPracticeRoom()
 end
 
 local function SelectPracticeRoom(roomId)
-    EndRoomActorDrag()
+    if roomInteraction_ then roomInteraction_:EndDrag() end
     Shared.ui.selectedPracticeRoomId = roomId or "practice_1"
     print("[ROOM] 选中练习室：" .. tostring(Shared.ui.selectedPracticeRoomId))
     SetNotice("已选中「练习室」。")
@@ -558,7 +378,7 @@ local function SelectPracticeRoom(roomId)
 end
 
 local function SelectStudioSubTab(subTab)
-    EndRoomActorDrag()
+    if roomInteraction_ then roomInteraction_:EndDrag() end
     Shared.ui.studioSubTab = subTab or "record"
     print("[ROOM] 制作室子页签：" .. tostring(Shared.ui.studioSubTab))
     SetNotice(Shared.ui.studioSubTab == "mv" and "已切换到「摄影棚」。" or "已切换到「录音棚」。")
@@ -566,8 +386,7 @@ local function SelectStudioSubTab(subTab)
 end
 
 local function SelectRoom(room)
-    EndRoomActorDrag()
-    activeDragTouchId_ = nil
+    if roomInteraction_ then roomInteraction_:Cancel() end
     activeRoom_ = room
     if room == "practice" then
         EnsureSelectedPracticeRoom()
@@ -576,6 +395,19 @@ local function SelectRoom(room)
     BuildUI()
 end
 
+--- 进入装修模式：隐藏常规 UI，NanoVG 接管交互（槽位高亮 + 底部物品列表）
+local function EnterDecorMode()
+    if not (activePage_ == "rooms" or activePage_ == "lobby") then return end
+    if IsModalOpen() then ClosePrototypeModal() end
+    DecorMode.Enter({
+        RunCommand = RunCommand,
+        GetSimulation = function() return simulation_ end,
+        GetActiveRoom = function() return activeRoom_ end,
+        SetNotice = SetNotice,
+        Rebuild = function() BuildUI() end,
+    })
+    BuildUI()
+end
 
 
 
@@ -603,7 +435,7 @@ local function GetM2Context()
         COLORS = COLORS,
         PANEL_SHADOW = PANEL_SHADOW,
         simulation = simulation_,
-        rankingProvider = rankingProvider_,
+        rankingProvider = sessionController_ and sessionController_:GetRankingProvider() or nil,
         playerProfile = playerProfile_,
         characterEditor = characterEditor_,
         AvatarPortrait = AvatarPortrait,
@@ -612,31 +444,33 @@ local function GetM2Context()
         SectionLabel = SectionLabel,
         RunCommand = RunCommand,
         CanRunCommand = function(command)
-            return companySession_ and companySession_:CanExecute(command) or false
+            return sessionController_ and sessionController_:CanExecute(command) or false
         end,
         companySessionOnline = function()
-            return companySession_ and companySession_:IsOnline() == true
+            return sessionController_ and sessionController_:IsOnline() == true
         end,
         SetNotice = SetNotice,
         OpenModal = OpenPrototypeModal,
         CloseModal = ClosePrototypeModal,
         RefreshModal = RefreshPrototypeModal,
         SuppressModalDismiss = function()
-            if prototypeModalConfig_ then
-                prototypeModalConfig_.onDismiss = nil
-            end
+            if modalController_ then modalController_:SuppressDismiss() end
         end,
         GetActiveModal = function()
-            return activeModal_
+            return modalController_ and modalController_:GetModal() or nil
         end,
         Rebuild = function()
-            if not (activeModal_ and activeModalKey_) then BuildUI() end
+            if not IsModalOpen() then BuildUI() end
+        end,
+        ForceRebuild = function()
+            BuildUI()
         end,
         BeginIdolAppearanceEdit = BeginIdolAppearanceEdit,
         FinishIdolAppearanceEdit = FinishIdolAppearanceEdit,
         editedIdol = editedIdolId_ and simulation_.state.idols[editedIdolId_] or nil,
         SelectPage = SelectPage,
         SelectRoom = SelectRoom,
+        EnterDecorMode = EnterDecorMode,
     }
 end
 
@@ -649,11 +483,12 @@ local function BuildPageContent()
     end
     if activePage_ == "groups" then return M2Pages.BuildGroups(ctx) end
     if activePage_ == "report" then return M2Pages.BuildReport(ctx) end
+    if activePage_ == "weibo" then return M2Pages.BuildWeibo(ctx) end
     if activePage_ == "character" then return CharacterPage.Build(GetM2Context()) end
     return {}
 end
 
-local function ResourceCapsule(label, value, valueId)
+local function ResourceCapsule(label, value, valueId, onClick)
     return UI.Panel {
         flexDirection = "row",
         alignItems = "center",
@@ -664,9 +499,166 @@ local function ResourceCapsule(label, value, valueId)
         borderRadius = 999,
         backgroundColor = { 255, 255, 255, 28 },
         flexShrink = 1,
+        pointerEvents = onClick and "auto" or "none",
+        onClick = onClick,
         children = {
             UI.Label { text = label, fontSize = 9, fontColor = { 255, 255, 255, 180 }, maxLines = 1 },
             UI.Label { id = valueId, text = value, fontSize = 11, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
+        },
+    }
+end
+
+-- 资源说明弹窗：点击顶栏资源胶囊打开；星光弹窗内含兑换操作。
+local RESOURCE_DESCRIPTIONS = {
+    cash = {
+        title = "资金",
+        desc = "公司日常运营货币，用于支付日薪、制作、录音与舞台报名等开销。",
+        sources = { "专辑销量收入", "粉丝见面会门票", "打歌 / 综艺 / 电台结算" },
+    },
+    fans = {
+        title = "粉丝",
+        desc = "公司粉丝总量（全体签约成员个人粉之和），决定周评级与榜单名次。",
+        sources = { "舞台与打歌吸粉", "专辑销量沉淀", "日常活动与热搜曝光" },
+    },
+    inspiration = {
+        title = "灵感",
+        desc = "制作歌曲消耗的创意资源。",
+        sources = { "员工培训与做歌产出", "随时间自然恢复" },
+    },
+    starlight = {
+        title = "星光",
+        desc = "招募专用货币，用于开启试镜。",
+        sources = { "每日登录奖励", "周评级上榜", "打歌舞台上榜", "每日资金兑换" },
+    },
+}
+
+local function OpenResourceModal(resourceKey)
+    local def = RESOURCE_DESCRIPTIONS[resourceKey] or RESOURCE_DESCRIPTIONS.cash
+    local resources = simulation_:GetResources() or {}
+    local valueText = (resourceKey == "cash" and FormatNumber(resources.cash or 0))
+        or (resourceKey == "fans" and FormatNumber(resources.fans or 0))
+        or (resourceKey == "inspiration" and FormatNumber(resources.inspiration or 0))
+        or FormatNumber(resources.starlight or 0)
+
+    local body = function()
+        -- 获取途径：每个来源一行独立卡片（文本居中，无描边，中性灰底）
+        local rows = {}
+        for _, src in ipairs(def.sources or {}) do
+            table.insert(rows, UI.Panel {
+                padding = { 14, 16 },
+                borderRadius = 16,
+                backgroundColor = COLORS.disabled,
+                children = {
+                    UI.Label { text = src, fontSize = 15, fontColor = COLORS.text, textAlign = "center", maxLines = 1 },
+                },
+            })
+        end
+
+        return UI.Panel {
+            gap = 14,
+            children = {
+                -- 信息卡：资源名（左）+ 当前值（右）+ 描述（白底 + 细边框 + 轻阴影）
+                UI.Panel {
+                    padding = 18,
+                    gap = 10,
+                    borderRadius = 18,
+                    backgroundColor = COLORS.surface,
+                    borderColor = COLORS.line,
+                    borderWidth = 1,
+                    boxShadow = PANEL_SHADOW,
+                    children = {
+                        UI.Panel {
+                            flexDirection = "row",
+                            alignItems = "center",
+                            justifyContent = "space-between",
+                            gap = 12,
+                            children = {
+                                UI.Label { text = def.title, fontSize = 18, fontWeight = "bold", fontColor = COLORS.text, maxLines = 1 },
+                                UI.Label { text = valueText, fontSize = 34, fontWeight = "bold", fontColor = COLORS.primary, maxLines = 1 },
+                            },
+                        },
+                        UI.Panel { height = 1, backgroundColor = COLORS.line },
+                        UI.Label { text = def.desc, fontSize = 12, fontColor = COLORS.muted, whiteSpace = "normal" },
+                    },
+                },
+                UI.Label { text = "获取途径", fontSize = 15, fontWeight = "bold", fontColor = COLORS.text },
+                table.unpack(rows),
+            },
+        }
+    end
+
+    local footer
+    if resourceKey == "starlight" then
+        footer = function()
+            return UI.Panel {
+                children = {
+                    UI.Button {
+                        text = "兑换星光",
+                        variant = "primary",
+                        width = "100%",
+                        height = 48,
+                        fontSize = 15,
+                        borderWidth = 0,
+                        onClick = function()
+                            local ok = RunCommand("ExchangeStarlight", {})
+                            if ok and RefreshPrototypeModal then RefreshPrototypeModal() end
+                        end,
+                    },
+                },
+            }
+        end
+    end
+
+    OpenPrototypeModal({
+        key = "resource_" .. resourceKey,
+        title = def.title,
+        modalSize = "fullscreen",
+        titleFontSize = 20,
+        contentPadding = 20,
+        contentGap = 12,
+        body = body,
+        footer = footer,
+    })
+end
+
+-- 公司等级/评级徽章（顶栏），点击打开公司经营面板
+local COMPANY_RATING_COLORS = {
+    gold = { 255, 204, 92, 255 },
+    silver = { 198, 212, 228, 255 },
+    bronze = { 216, 156, 114, 255 },
+}
+local COMPANY_RATING_SHORT = { gold = "金", silver = "银", bronze = "铜" }
+
+local function CompanyLevelBadge(level)
+    return UI.Panel {
+        flexDirection = "row", alignItems = "center", justifyContent = "center",
+        height = 20, padding = { 0, 8 }, borderRadius = 999,
+        backgroundColor = { 255, 255, 255, 255 },
+        flexShrink = 0,
+        pointerEvents = "none",
+        children = {
+            UI.Label {
+                id = "hud_company_level",
+                text = "Lv." .. tostring(level or 1),
+                fontSize = 10, fontWeight = "bold", fontColor = { 48, 42, 52, 255 }, maxLines = 1,
+            },
+        },
+    }
+end
+
+local function CompanyRatingBadge(ratingId)
+    local color = COMPANY_RATING_COLORS[ratingId] or COMPANY_RATING_COLORS.bronze
+    return UI.Panel {
+        flexDirection = "row", alignItems = "center", justifyContent = "center",
+        height = 20, padding = { 0, 8 }, borderRadius = 999,
+        backgroundColor = { 255, 255, 255, 28 }, flexShrink = 0,
+        pointerEvents = "none",
+        children = {
+            UI.Label {
+                id = "hud_company_rating",
+                text = COMPANY_RATING_SHORT[ratingId] or "铜",
+                fontSize = 10, fontWeight = "bold", fontColor = color, maxLines = 1,
+            },
         },
     }
 end
@@ -877,14 +869,28 @@ end
 
 
 function BuildUI()
+    SyncModalState()
     -- 原型模态打开时：禁止整页每帧重绘（防丢点击/闪烁）
-    if activeModal_ and activeModalKey_ and prototypeModalConfig_ then
+    if IsModalOpen() then
+        return
+    end
+    -- 装修模式：隐藏全部常规 UI，NanoVG 层接管（槽位高亮 + 底部列表 + 完成按钮）
+    if DecorMode.IsActive() then
+        uiRoot_ = UI.Panel {
+            width = "100%", height = "100%",
+            backgroundColor = { 0, 0, 0, 0 },
+            pointerEvents = "none",
+            children = {},
+        }
+        UI.SetRoot(uiRoot_, true)
         return
     end
 
     local resources = simulation_:GetResources()
     local companyName = simulation_:GetCompanyName()
     local managerName = simulation_:GetManagerName()
+    local companyGrowth = simulation_.GetCompanyGrowth and simulation_:GetCompanyGrowth() or nil
+    local companyRatingId = (companyGrowth and companyGrowth.rating) or "bronze"
     local managerAppearance = playerProfile_ and playerProfile_.manager and playerProfile_.manager.appearance
         or characterEditor_:GetAvatar()
     local isRoomsPage = (activePage_ == "rooms" or activePage_ == "lobby")
@@ -899,6 +905,11 @@ function BuildUI()
         { id = "produce", text = "制作" },
         { id = "groups", text = "组合" },
     }
+    local function SelectNavigationPage(pageId)
+        if activePage_ == pageId or (pageId == "rooms" and activePage_ == "lobby") then return end
+        SelectPage(pageId)
+    end
+
     local navButtons = {}
     for _, item in ipairs(navigation) do
         local selected = activePage_ == item.id or (item.id == "rooms" and activePage_ == "lobby")
@@ -913,9 +924,18 @@ function BuildUI()
             borderRadius = 0,
             borderWidth = 0,
             backgroundColor = selected and { 255, 236, 240, 255 } or { 0, 0, 0, 0 },
-            onClick = function() SelectPage(pageId) end,
+            onClick = function() SelectNavigationPage(pageId) end,
         })
     end
+
+    local bottomNavigation = UI.Panel {
+        position = "absolute", left = 0, right = 0, bottom = 0, height = 60,
+        flexDirection = "row", gap = 0, padding = { 4, 0 },
+        backgroundColor = COLORS.surface,
+        boxShadow = { { x = 0, y = -4, blur = 16, color = { 40, 20, 40, 28 } } },
+        pointerEvents = "auto",
+        children = navButtons,
+    }
 
     local children = {
         -- 顶栏：头像 | 公司名+时间 / 经纪人+资源胶囊
@@ -929,13 +949,40 @@ function BuildUI()
             overflow = "visible",
             pointerEvents = "box-none",
             children = {
-                AvatarPortrait {
-                    appearance = managerAppearance,
-                    width = 56, height = 56,
+                -- 头像 + 等级徽章（胶囊叠在头像右下角）
+                UI.Panel {
+                    width = 54, height = 54,
                     flexShrink = 0,
-                    maskColor = COLORS.topbar,
                     pointerEvents = "auto",
-                    onClick = function() OpenProfilePopup() end,
+                    children = {
+                        AvatarPortrait {
+                            appearance = managerAppearance,
+                            width = 54, height = 54,
+                            flexShrink = 0,
+                            maskColor = COLORS.topbar,
+                            pointerEvents = "auto",
+                            onClick = function() OpenProfilePopup() end,
+                        },
+                        -- 公司等级徽章：头像下方水平居中
+                        UI.Panel {
+                            position = "absolute",
+                            bottom = -10,
+                            left = 0,
+                            right = 0,
+                            flexDirection = "row",
+                            justifyContent = "center",
+                            alignItems = "center",
+                            pointerEvents = "auto",
+                            onClick = function()
+                                if M2Pages.OpenCompanyPanel then
+                                    M2Pages.OpenCompanyPanel(GetM2Context())
+                                end
+                            end,
+                            children = {
+                                CompanyLevelBadge(companyGrowth and companyGrowth.level or 1),
+                            },
+                        },
+                    },
                 },
                 UI.Panel {
                     flexGrow = 1,
@@ -947,16 +994,42 @@ function BuildUI()
                             flexDirection = "row",
                             alignItems = "center",
                             justifyContent = "space-between",
-                            gap = 8,
+                            gap = 6,
                             children = {
-                                UI.Label {
-                                    text = companyName,
+                                -- 公司名 + 评级徽章（紧贴名字后面）
+                                UI.Panel {
+                                    flexDirection = "row",
+                                    alignItems = "center",
+                                    gap = 4,
                                     flexGrow = 1,
                                     flexShrink = 1,
-                                    fontSize = 16,
-                                    fontWeight = "bold",
-                                    fontColor = COLORS.white,
-                                    maxLines = 1,
+                                    children = {
+                                        UI.Label {
+                                            text = companyName,
+                                            flexShrink = 1,
+                                            fontSize = 16,
+                                            fontWeight = "bold",
+                                            fontColor = COLORS.white,
+                                            maxLines = 1,
+                                        },
+                                        UI.Panel {
+                                            id = "hud_rating_badge_wrap",
+                                            flexDirection = "row",
+                                            alignItems = "center",
+                                            gap = 4,
+                                            flexShrink = 0,
+                                            visible = companyRatingId ~= "none",
+                                            pointerEvents = "auto",
+                                            onClick = function()
+                                                if M2Pages.OpenCompanyPanel then
+                                                    M2Pages.OpenCompanyPanel(GetM2Context())
+                                                end
+                                            end,
+                                            children = {
+                                                CompanyRatingBadge(companyRatingId),
+                                            },
+                                        },
+                                    },
                                 },
                                 UI.Label {
                                     id = "hud_clock",
@@ -981,23 +1054,15 @@ function BuildUI()
                                     fontColor = COLORS.heroSub,
                                     maxLines = 1,
                                 },
-                                ResourceCapsule("资金", FormatNumber(resources.cash), "hud_cash"),
-                                ResourceCapsule("粉丝", FormatNumber(resources.fans), "hud_fans"),
-                                ResourceCapsule("灵感", FormatNumber(resources.inspiration), "hud_inspiration"),
+                                ResourceCapsule("资金", FormatNumber(resources.cash), "hud_cash", function() OpenResourceModal("cash") end),
+                                ResourceCapsule("星光", FormatNumber(resources.starlight or 0), "hud_starlight", function() OpenResourceModal("starlight") end),
+                                ResourceCapsule("粉丝", FormatNumber(resources.fans), "hud_fans", function() OpenResourceModal("fans") end),
+                                ResourceCapsule("灵感", FormatNumber(resources.inspiration), "hud_inspiration", function() OpenResourceModal("inspiration") end),
                             },
                         },
                     },
                 },
             },
-        },
-        -- 底栏：纯文字填满
-        UI.Panel {
-            position = "absolute", left = 0, right = 0, bottom = 0, height = 60,
-            flexDirection = "row", gap = 0, padding = { 4, 0 },
-            backgroundColor = COLORS.surface,
-            boxShadow = { { x = 0, y = -4, blur = 16, color = { 40, 20, 40, 28 } } },
-            pointerEvents = "box-none",
-            children = navButtons,
         },
     }
 
@@ -1044,17 +1109,44 @@ function BuildUI()
             },
         })
 
+        -- 检测当前房间是否有进行中的任务（练习/上课/录音/MV/休息）。
+        -- 有任务时会显示进度条，将底部操作卡与房间场景整体上抬，避免挤压下方按钮。
+        local hasActiveTask = false
+        if activeRoom_ == "practice" or activeRoom_ == "classroom" then
+            local targetRoomId = activeRoom_ == "practice" and (Shared.ui.selectedPracticeRoomId or "practice_1") or "classroom"
+            hasActiveTask = simulation_:GetActiveRoomSchedule(targetRoomId) ~= nil
+        elseif activeRoom_ == "studio" then
+            for _, song in pairs(simulation_.state.songs or {}) do
+                if song.state == "recording" or song.mvState == "shooting" then
+                    hasActiveTask = true
+                    break
+                end
+            end
+        elseif activeRoom_ == "lounge" then
+            for _, schedule in ipairs(simulation_.state.schedules or {}) do
+                if schedule.kind == "rest" and (tonumber(schedule.endsAt) or 0) > (simulation_.state.now or 0) then
+                    hasActiveTask = true
+                    break
+                end
+            end
+        end
+        taskLiftPx_ = hasActiveTask and TASK_LIFT_PX or 0
+        local _, logicalHeight = GetLogicalScreenSize()
+        local liftRatio = logicalHeight and logicalHeight > 0 and (taskLiftPx_ / logicalHeight) or 0
+        local sceneBottomPct = (1 - ROOM_CARD_TOP_RATIO + liftRatio) * 100
+        local cardTopPct = (ROOM_CARD_TOP_RATIO - liftRatio) * 100
+
         -- 中间场景透传
         table.insert(children, UI.Panel {
-            position = "absolute", left = 0, right = 0, top = headerBottom + 8, bottom = "24%",
+            position = "absolute", left = 0, right = 0, top = headerBottom + 8, bottom = string.format("%.2f%%", sceneBottomPct),
             backgroundColor = { 0, 0, 0, 0 },
             pointerEvents = "none",
             children = {},
         })
 
-        -- 底部操作卡随房间略上移
+        -- 底部操作卡：有进行中任务时整体上抬（进度条显示在卡内，按钮不被向下挤压）
         table.insert(children, UI.Panel {
-            position = "absolute", left = 0, right = 0, top = "76%", bottom = 60,
+            position = "absolute", left = 0, right = 0, top = string.format("%.2f%%", cardTopPct), bottom = 60,
             padding = { 14, 16, 10, 16 }, gap = 8,
             backgroundColor = COLORS.surface,
             borderRadius = { 24, 24, 0, 0 },
@@ -1063,11 +1155,6 @@ function BuildUI()
             pointerEvents = "auto",
             children = {
                 M2Pages.BuildRoomActionGrid(GetM2Context(), activeRoom_),
-                UI.Label {
-                    id = "hud_notice",
-                    text = simulation_:GetNotice() or "",
-                    fontSize = 9, fontColor = COLORS.caption, maxLines = 1, whiteSpace = "normal",
-                },
             },
         })
     elseif activePage_ == "character" then
@@ -1088,7 +1175,7 @@ function BuildUI()
             },
         })
     else
-        -- 内容区紧贴顶栏底部，避免露出底层深色缝
+        -- 业务页面由 UI 内容区负责绘制；这里用透明层承接底部结构，不让 NanoVG 房间场景覆盖上方页面。
         table.insert(children, UI.Panel {
             position = "absolute", left = 0, right = 0, top = TOPBAR_HEIGHT, bottom = 60,
             backgroundColor = COLORS.canvas,
@@ -1096,7 +1183,7 @@ function BuildUI()
             children = {},
         })
         table.insert(children, UI.Panel {
-            position = "absolute", left = 12, right = 12, top = TOPBAR_HEIGHT + 8, bottom = 68,
+            position = "absolute", left = 12, right = 12, top = TOPBAR_HEIGHT + 8, bottom = 60,
             padding = 4, gap = 6,
             backgroundColor = COLORS.canvas,
             overflow = "hidden", pointerEvents = "auto",
@@ -1106,14 +1193,11 @@ function BuildUI()
                     showScrollbar = false, gap = 10,
                     children = BuildPageContent(),
                 },
-                UI.Label {
-                    id = "hud_notice",
-                    text = simulation_:GetNotice() or "",
-                    fontSize = 9, fontColor = COLORS.caption, maxLines = 1,
-                },
             },
         })
     end
+
+    -- 底部导航放在 SafeAreaView 外层，避免页面 ScrollView 截获全局导航点击。
 
     -- 根节点透明：房间场景由 NanoVG 在底层绘制
     uiRoot_ = UI.Panel {
@@ -1136,6 +1220,7 @@ function BuildUI()
                 pointerEvents = "box-none",
                 children = children,
             },
+            bottomNavigation,
         },
     }
     if activePage_ == "recruit" then
@@ -1150,12 +1235,14 @@ function BuildUI()
         producePageSignature_ = GetProducePageSignature()
     elseif activePage_ == "report" then
         reportPageSignature_ = GetReportPageSignature()
+    elseif activePage_ == "weibo" then
+        weiboPageSignature_ = GetWeiboPageSignature()
     end
     hudSignature_ = GetHudSignature()
     UI.SetRoot(uiRoot_, true)
 end
 
-function BuildRootUI()
+local function BuildRootUI()
     if onboarding_ and onboarding_:IsBlocking() then
         uiRoot_ = OnboardingUI.Build(onboarding_)
         UI.SetRoot(uiRoot_, true)
@@ -1234,9 +1321,9 @@ GetHudSignature = function()
     return table.concat({
         simulation_:GetClockText() or "",
         FormatNumber(resources.cash),
+        FormatNumber(resources.starlight or 0),
         FormatNumber(resources.fans),
         FormatNumber(resources.inspiration),
-        simulation_:GetNotice() or "",
         tostring((badges.pendingShows or 0) + (badges.endingSoon or 0) + (badges.demoReady or 0)),
     }, "|")
 end
@@ -1286,6 +1373,17 @@ GetRankPageSignature = function()
             table.insert(parts, tostring(release.id) .. ":" .. tostring(release.state))
         end
     end
+    -- 日常活动档期变化也触发活动页刷新
+    for _, schedule in ipairs(simulation_.state.schedules or {}) do
+        if schedule.kind == "activity" then
+            table.insert(parts, table.concat({
+                tostring(schedule.id or ""),
+                tostring(schedule.activityId or ""),
+                tostring(schedule.groupId or ""),
+                tostring(schedule.endsAt or ""),
+            }, ":"))
+        end
+    end
     return table.concat(parts, "|")
 end
 
@@ -1326,6 +1424,28 @@ GetReportPageSignature = function()
             tostring(item.bookedShows or 0),
         }, ":"))
     end
+    -- 回归档案：回归结束时新增记录，触发报告页重建
+    local archive = simulation_.GetReleaseArchive and simulation_:GetReleaseArchive() or {}
+    for _, rel in ipairs(archive) do
+        local s = rel.summary or {}
+        table.insert(parts, "a:" .. tostring(rel.id) .. ":" .. tostring(s.endedAt or 0))
+    end
+    return table.concat(parts, "|")
+end
+
+GetWeiboPageSignature = function()
+    local parts = {}
+    -- 只包含「排序后的热搜条目序列」：热度等比衰减不改变相对顺序，
+    -- 因此微衰减不会触发重建；只有进榜/出榜/排名变化才需要重建
+    local hot = simulation_.GetWeiboHot and simulation_:GetWeiboHot() or {}
+    for _, item in ipairs(hot) do
+        table.insert(parts, "h:" .. tostring(item.id))
+    end
+    table.insert(parts, "seg:" .. tostring(Shared.ui.weiboSeg or "trend"))
+    local posts = simulation_.GetWeiboPosts and simulation_:GetWeiboPosts() or {}
+    for _, post in ipairs(posts) do
+        table.insert(parts, "p:" .. tostring(post.id) .. ":" .. tostring(#(post.comments or {})))
+    end
     return table.concat(parts, "|")
 end
 
@@ -1365,12 +1485,13 @@ end
 -- 制作室任务进度（录音/MV）：房间页就地刷新倒计时与进度条
 local function RefreshStudioLiveTexts()
     local Catalogs = require("IdolCompany.Data.Catalogs")
-    local now = simulation_.state.now or 0
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    local now = GetDisplayNow()
     local songs = simulation_.state.songs or {}
     local subTab = Shared.ui.studioSubTab or "record"
     local endsAt, totalHours
     if subTab == "mv" then
-        totalHours = (Catalogs.MV and Catalogs.MV.hours) or 6
+        totalHours = RoomService.MvHours(simulation_.state)
         for _, s in pairs(songs) do
             if s.mvState == "shooting" and s.mvEndsAt then
                 endsAt = s.mvEndsAt
@@ -1378,7 +1499,7 @@ local function RefreshStudioLiveTexts()
             end
         end
     else
-        totalHours = Catalogs.RECORDING.hours
+        totalHours = RoomService.RecordHours(simulation_.state)
         for _, s in pairs(songs) do
             if s.state == "recording" and s.recordEndsAt then
                 endsAt = s.recordEndsAt
@@ -1397,8 +1518,9 @@ end
 
 -- 专辑详情弹窗内曲目双标签的实时刷新（录音/MV 倒计时与完成态）
 local function RefreshModalLiveTexts()
+    if not IsModalOpen() then return end
     if activeModalKey_ ~= "album_detail" then return end
-    local now = simulation_.state.now or 0
+    local now = GetDisplayNow()
     for _, song in pairs(simulation_.state.songs or {}) do
         local recText, recColor = Shared.SongRecordTag(song, now, COLORS)
         SetLabelText("album_rec_" .. tostring(song.id), recText, recColor)
@@ -1415,9 +1537,24 @@ local function RefreshHudInPlace()
     local reportLabel = reportCount > 0 and ("报告 " .. tostring(reportCount)) or "报告"
     SetLabelText("hud_clock", simulation_:GetClockText())
     SetLabelText("hud_cash", FormatNumber(resources.cash))
+    SetLabelText("hud_starlight", FormatNumber(resources.starlight or 0))
     SetLabelText("hud_fans", FormatNumber(resources.fans))
     SetLabelText("hud_inspiration", FormatNumber(resources.inspiration))
-    SetLabelText("hud_notice", simulation_:GetNotice() or "")
+    -- 公司等级/评级徽章实时刷新（无奖牌时隐藏评级徽章）
+    local growth = simulation_.GetCompanyGrowth and simulation_:GetCompanyGrowth() or nil
+    if growth then
+        SetLabelText("hud_company_level", "Lv." .. tostring(growth.level or 1))
+        local ratingId = growth.rating or "none"
+        local wrap = uiRoot_ and uiRoot_:FindById("hud_rating_badge_wrap")
+        if wrap and wrap.SetVisible then
+            wrap:SetVisible(ratingId ~= "none")
+        end
+        if ratingId ~= "none" then
+            SetLabelText("hud_company_rating",
+                COMPANY_RATING_SHORT[ratingId] or "金",
+                COMPANY_RATING_COLORS[ratingId] or COMPANY_RATING_COLORS.gold)
+        end
+    end
     local report = uiRoot_:FindById("hud_report")
     if report and report.SetText then
         report:SetText(reportLabel)
@@ -1427,6 +1564,7 @@ local function RefreshHudInPlace()
 end
 
 local function ShouldRebuildForCurrentPage()
+    if IsModalOpen() then return false end
     if activePage_ == "recruit" then
         return recruitListSignature_ ~= GetRecruitListSignature()
     end
@@ -1445,6 +1583,9 @@ local function ShouldRebuildForCurrentPage()
     if activePage_ == "report" then
         return reportPageSignature_ ~= GetReportPageSignature()
     end
+    if activePage_ == "weibo" then
+        return weiboPageSignature_ ~= GetWeiboPageSignature()
+    end
     return false
 end
 
@@ -1457,6 +1598,16 @@ RefreshLiveTexts = function()
         RefreshStudioLiveTexts()
     end
     if activePage_ == "groups" then
+        -- 组合页筹备状态板的曲目录音/MV 双标签就地刷新（倒计时与完成态）
+        for _, song in pairs(simulation_.state.songs or {}) do
+            if song.state == "recording" or song.mvState == "shooting" or song.recordedAt or song.hasMv == true then
+                local now = GetDisplayNow()
+                local recText, recColor = Shared.SongRecordTag(song, now, COLORS)
+                SetLabelText("group_rec_" .. tostring(song.id), recText, recColor)
+                local mvText, mvColor = Shared.SongMvTag(song, now, COLORS)
+                SetLabelText("group_mv_" .. tostring(song.id), mvText, mvColor)
+            end
+        end
         for _, group in ipairs(simulation_:GetGroups()) do
             local release = simulation_:GetActiveRelease(group.id)
             local status = nil
@@ -1484,9 +1635,10 @@ RefreshLiveTexts = function()
         end
     elseif activePage_ == "produce" or activePage_ == "production" or activePage_ == "inventory" then
         local soonest, left
+        local displayNow = GetDisplayNow()
         for _, song in pairs(simulation_.state.songs or {}) do
             if song.state == "producing" and song.produceEndsAt then
-                local remain = math.max(0, song.produceEndsAt - simulation_.state.now)
+                local remain = math.max(0, song.produceEndsAt - displayNow)
                 if not left or remain < left then
                     soonest = song
                     left = remain
@@ -1531,95 +1683,47 @@ RefreshLiveTexts = function()
     end
 end
 
-local function CountGroups(state)
-    if type(state) ~= "table" or type(state.groups) ~= "table" then return 0 end
-    local count = 0
-    for _ in pairs(state.groups) do count = count + 1 end
-    return count
-end
-
-local function ReplayLocalGroupsToServer()
-    if not (isOnlineMode_ and companySession_ and companySession_:IsOnline()) then return end
-    local localSave = companySession_.PeekLocalSave and companySession_:PeekLocalSave() or nil
-    if type(localSave) ~= "table" then return end
-    local payloads = simulation_:BuildRestoreGroupPayloads(localSave)
-    if #payloads == 0 then return end
-    print(string.format("[GROUP] 准备向服务器补交 %d 个本地组合", #payloads))
-    for _, payload in ipairs(payloads) do
-        RunCommand("CreateGroup", payload, function(ok, message)
-            print("[GROUP] 补交 " .. tostring(payload.name) .. "：" .. tostring(ok) .. " " .. tostring(message))
-            if ok then SaveGameProgress(false) end
-        end)
-    end
-end
-
 local function SetupCompanySession(profile)
-    if companySession_ then return end
-    if isOnlineMode_ and not profile then return end
-    if not isOnlineMode_ then
-        companySession_ = LocalCompanySession.New(simulation_, PlayerProfile, { rivalRankAvatars = rivalRankAvatars_ })
-        rankingProvider_ = companySession_:GetRankingProvider()
-        companySession_:Start(profile)
-        return
+    if not sessionController_ then
+        sessionController_ = ClientSessionController.New({
+            IsOnlineMode = function() return isOnlineMode_ end,
+            GetSimulation = function() return simulation_ end,
+            CreateLocalSession = function(simulation)
+                return LocalCompanySession.New(simulation, PlayerProfile, { rivalRankAvatars = rivalRankAvatars_ })
+            end,
+            CreateRemoteSession = function() return RemoteCompanySessionAdapter.New() end,
+            SetNotice = SetNotice,
+            SetServerTimeBase = function(serverTime, stateNow)
+                serverNowBase_ = tonumber(serverTime)
+                stateNowBase_ = stateNow
+            end,
+            SetPlayerProfile = function(profileData) playerProfile_ = profileData end,
+            SyncOfficeManager = SyncOfficeManager,
+            MarkSaveClean = function()
+                saveDirty_ = false
+                saveAccumulator_ = 0
+            end,
+            MarkSaveDirty = MarkGameSaveDirty,
+            HasActiveModal = function() return IsModalOpen() end,
+            ShouldRebuildPage = ShouldRebuildForCurrentPage,
+            BuildUI = BuildUI,
+            RefreshLiveTexts = RefreshLiveTexts,
+            SetSelectedPracticeRoom = function(roomId)
+                Shared.ui.selectedPracticeRoomId = roomId
+                print("[ROOM] 扩建成功，切到 " .. tostring(roomId))
+            end,
+        })
     end
-
-    local localFallback = LocalCompanySession.New(simulation_, PlayerProfile, { rivalRankAvatars = rivalRankAvatars_ })
-    localFallback:Start(profile)
-    companySession_ = RemoteCompanySessionAdapter.New(localFallback)
-    rankingProvider_ = companySession_:GetRankingProvider()
-    companySession_:SetStateListener(function(snapshot)
-        local incomingGroups = CountGroups(snapshot and snapshot.state)
-        local localGroups = simulation_.GetGroups and simulation_:GetGroups() or {}
-        if incomingGroups == 0 and #localGroups > 0 then
-            print(string.format("[NETWORK] 服务器空档，保留本地 %d 个组合并等待补交", #localGroups))
-            ReplayLocalGroupsToServer()
-            BuildUI()
-            return
-        end
-        local ok, message = simulation_:ImportSaveData(snapshot.state)
-        if not ok then
-            print("[NETWORK] 权威状态导入失败：" .. tostring(message) .. "，保留本地经营档")
-            SetNotice("服务器旧档无法导入，已保留本地组合。")
-            ReplayLocalGroupsToServer()
-            BuildUI()
-            return
-        end
-        if type(snapshot.profile) == "table" then
-            playerProfile_ = snapshot.profile
-            simulation_:SetPlayerProfile(playerProfile_)
-            SyncOfficeManager(playerProfile_)
-        end
-        ReplayLocalGroupsToServer()
-        saveDirty_ = false
-        SetNotice("服务器经营状态已同步，版本 " .. tostring(snapshot.revision or 0)
-            .. "，竞争池 " .. tostring(snapshot.competitionPoolId or "未分配") .. "。")
-        if ShouldRebuildForCurrentPage() then
-            BuildUI()
-        else
-            RefreshLiveTexts()
-        end
-    end)
-    companySession_:SetRankingListener(function()
-        -- 活动页现在是节目单，不再因排行榜心跳整页闪。
-    end)
-    companySession_:SetStatusListener(function(status, message)
-        print("[NETWORK] " .. status .. "：" .. message)
-        if status == "disconnected" or status == "unavailable" then
-            SetNotice(message)
-        elseif status == "command_rejected" then
-            SetNotice(message)
-            BuildUI()
-        end
-    end)
-    companySession_:Start(profile)
+    sessionController_:Start(profile)
 end
 
 -- 清除全部本地存档并回到经纪人创建流程（重新开始游戏）。
 local function RestartWithClearedSave()
-    if companySession_ then
-        companySession_:Stop()
-        companySession_ = nil
+    if sessionController_ then
+        sessionController_:Stop()
     end
+    serverNowBase_ = nil
+    stateNowBase_ = nil
     PlayerProfile.ClearSave()
     simulation_ = Simulation.New()
     onboarding_ = Onboarding.New(characterEditor_, {
@@ -1752,26 +1856,143 @@ OpenProfilePopup = function()
     local managerName = (manager and manager.name) or "经纪人"
     local companyName = (company and company.name) or "事务所"
     local appearance = (manager and manager.appearance) or nil
+    -- 公司等级/经验/评级
+    local Catalogs = require("IdolCompany.Data.Catalogs")
+    local growth = simulation_.GetCompanyGrowth and simulation_:GetCompanyGrowth() or nil
+    local level = growth and growth.level or 1
+    local isMax = growth and growth.isMax or false
+    local expNow = growth and growth.exp or 0
+    local expNext = growth and growth.expToNext or 0
+    local ratingId = growth and growth.rating or "none"
+    local ratingDef = (Catalogs.RatingDef and ratingId ~= "none") and Catalogs.RatingDef(ratingId) or nil
+
+    -- 评级徽章：金/银/铜胶囊；未上榜为灰色
+    local function ratingBadge()
+        if ratingId == "none" or not ratingDef then
+            return UI.Panel {
+                flexDirection = "row", alignItems = "center",
+                height = 28, padding = { 0, 14 },
+                borderRadius = 999,
+                backgroundColor = COLORS.disabled,
+                children = {
+                    UI.Label { text = "未上榜", fontSize = 12, fontWeight = "bold", fontColor = COLORS.caption, maxLines = 1 },
+                },
+            }
+        end
+        return UI.Panel {
+            flexDirection = "row", alignItems = "center",
+            height = 28, padding = { 0, 14 },
+            borderRadius = 999,
+            backgroundColor = ratingDef.color,
+            children = {
+                UI.Label { text = ratingDef.label, fontSize = 12, fontWeight = "bold", fontColor = { 60, 40, 20, 255 }, maxLines = 1 },
+            },
+        }
+    end
+
     OpenPrototypeModal({
         key = "profile",
         title = "档案",
-        modalSize = "sm",
+        modalSize = "fullscreen",
+        titleFontSize = 20,
+        contentPadding = 20,
         body = function()
             return UI.Panel {
-                gap = 16,
-                alignItems = "center",
+                gap = 14,
                 children = {
-                    AvatarPortrait {
-                        appearance = appearance,
-                        width = 96, height = 96,
-                        maskColor = COLORS.surface,
-                    },
+                    -- 经纪人卡（白底 + 细边框 + 轻阴影，头像居中）
                     UI.Panel {
+                        gap = 12,
+                        padding = 22,
                         alignItems = "center",
-                        gap = 4,
+                        borderRadius = 18,
+                        backgroundColor = COLORS.surface,
+                        borderColor = COLORS.line,
+                        borderWidth = 1,
+                        boxShadow = PANEL_SHADOW,
                         children = {
-                            UI.Label { text = managerName, fontSize = 18, fontWeight = "bold", fontColor = COLORS.text },
-                            UI.Label { text = companyName, fontSize = 13, fontColor = COLORS.muted },
+                            AvatarPortrait {
+                                appearance = appearance,
+                                width = 108, height = 108,
+                                maskColor = COLORS.surface,
+                            },
+                            UI.Panel {
+                                alignItems = "center",
+                                gap = 4,
+                                children = {
+                                    UI.Label { text = managerName, fontSize = 20, fontWeight = "bold", fontColor = COLORS.text },
+                                    UI.Label { text = companyName, fontSize = 13, fontColor = COLORS.muted },
+                                },
+                            },
+                        },
+                    },
+                    -- 公司成长卡（白底：等级 / 经验条 / 本周评级）
+                    UI.Panel {
+                        gap = 10,
+                        padding = 16,
+                        borderRadius = 18,
+                        backgroundColor = COLORS.surface,
+                        borderColor = COLORS.line,
+                        borderWidth = 1,
+                        boxShadow = PANEL_SHADOW,
+                        children = {
+                            UI.Panel {
+                                flexDirection = "row",
+                                alignItems = "center",
+                                justifyContent = "space-between",
+                                gap = 10,
+                                children = {
+                                    UI.Label { text = "公司等级", fontSize = 14, fontWeight = "bold", fontColor = COLORS.muted, maxLines = 1 },
+                                    UI.Label { text = "Lv." .. tostring(level), fontSize = 18, fontWeight = "bold", fontColor = COLORS.primary, maxLines = 1 },
+                                },
+                            },
+                            UI.Panel { height = 1, backgroundColor = COLORS.line },
+                            -- 经验行（与公司等级同格式：标签左 / 数值右，下方进度条）
+                            UI.Panel {
+                                flexDirection = "row",
+                                alignItems = "center",
+                                justifyContent = "space-between",
+                                gap = 10,
+                                children = {
+                                    UI.Label { text = "经验", fontSize = 14, fontWeight = "bold", fontColor = COLORS.muted, maxLines = 1 },
+                                    UI.Label {
+                                        text = isMax and "已满级" or string.format("%d / %d", expNow, expNext),
+                                        fontSize = 18, fontWeight = "bold", fontColor = COLORS.primary, maxLines = 1,
+                                    },
+                                },
+                            },
+                            -- 经验进度条（Panel 嵌套自绘：浅灰底可见 + 粉色填充）
+                            UI.Panel {
+                                width = "100%",
+                                height = 10,
+                                borderRadius = 5,
+                                backgroundColor = COLORS.disabled,
+                                overflow = "hidden",
+                                children = (function()
+                                    local pct = growth and growth.pct or 0
+                                    local fill = {}
+                                    if pct > 0.001 then
+                                        table.insert(fill, UI.Panel {
+                                            width = string.format("%d%%", math.floor(pct * 100)),
+                                            height = "100%",
+                                            borderRadius = 5,
+                                            backgroundColor = COLORS.primary,
+                                        })
+                                    end
+                                    return fill
+                                end)(),
+                            },
+                            UI.Panel { height = 1, backgroundColor = COLORS.line },
+                            UI.Panel {
+                                flexDirection = "row",
+                                alignItems = "center",
+                                justifyContent = "space-between",
+                                gap = 10,
+                                children = {
+                                    UI.Label { text = "本周评级", fontSize = 14, fontWeight = "bold", fontColor = COLORS.muted, maxLines = 1 },
+                                    ratingBadge(),
+                                },
+                            },
                         },
                     },
                 },
@@ -1782,6 +2003,9 @@ OpenProfilePopup = function()
                 text = "设置",
                 variant = "primary",
                 width = "100%",
+                height = 48,
+                fontSize = 15,
+                borderWidth = 0,
                 onClick = function()
                     close()
                     OpenSettingsPopup()
@@ -1800,7 +2024,18 @@ function Start()
     fontId_ = nvgCreateFont(nvgContext_, "lumen", "Fonts/AlimamaFangYuanTi-Regular.ttf")
     if fontId_ == -1 then print("ERROR: 无法加载 Fonts/AlimamaFangYuanTi-Regular.ttf") return end
 
+    roomInteraction_ = RoomInteraction.New({
+        GetActivePage = function() return activePage_ end,
+        GetActiveRoom = function() return activeRoom_ end,
+        ToLogical = GetLogicalPointer,
+        GetLogicalScreenSize = GetLogicalScreenSize,
+        GetRoomViewport = GetRoomViewport,
+        GetPracticeSimulation = function() return practiceRoomSimulation_ end,
+        GetOfficeSimulation = function() return officeManagerSimulation_ end,
+        floorRatio = FLOOR_RATIO,
+    })
     UI.Init({ theme = LUMEN_THEME, scale = UI.Scale.DEFAULT, autoEvents = { input = true, update = true, render = true } })
+    modalController_ = ModalController.New({ UI = UI, COLORS = COLORS, MODAL_SHADOW = MODAL_SHADOW })
     onboarding_ = Onboarding.New(characterEditor_, {
         onChanged = function() BuildRootUI() end,
         onCompleted = function(profile)
@@ -1848,10 +2083,8 @@ function Start()
 end
 
 function Stop()
-    if companySession_ then
-        if companySession_.Save then companySession_:Save(false) end
-        companySession_:Stop()
-        companySession_ = nil
+    if sessionController_ then
+        sessionController_:Stop()
     end
     UI.Shutdown()
     if nvgContext_ then nvgDelete(nvgContext_) nvgContext_ = nil end
@@ -1862,8 +2095,8 @@ end
 function HandleUpdate(eventType, eventData)
     local rawDelta = eventData:GetFloat("TimeStep")
     local delta = rawDelta
-    if companySession_ and not (onboarding_ and onboarding_:IsBlocking()) then
-        delta = select(1, companySession_:Update(rawDelta))
+    if sessionController_ and not (onboarding_ and onboarding_:IsBlocking()) then
+        delta = select(1, sessionController_:Update(rawDelta))
     end
     elapsed_ = elapsed_ + delta
     if onboarding_ and onboarding_:IsBlocking() then
@@ -1871,8 +2104,8 @@ function HandleUpdate(eventType, eventData)
         return
     end
 
-    if companySession_ and not companySession_:IsOnline() then
-        saveDirty_ = companySession_.saveDirty == true
+    if sessionController_ and not sessionController_:IsOnline() then
+        saveDirty_ = sessionController_:IsSaveDirty()
         saveAccumulator_ = 0
     end
     if stressActorCount_ <= 3 then
@@ -1911,9 +2144,11 @@ function HandleUpdate(eventType, eventData)
             end
             practiceRoomSimulation_:SyncMembers(filtered, nil)
         elseif activeRoom_ == "studio" then
+            -- 制作室按子页签区分：录音棚 record / 摄影棚 mv（旧档无 studioZone 默认录音棚）
+            local zone = Shared.ui.studioSubTab or "record"
             local filtered = {}
             for _, idol in ipairs(idols) do
-                if idol.roomId == "studio" then
+                if idol.roomId == "studio" and (idol.studioZone or "record") == zone then
                     table.insert(filtered, idol)
                 end
             end
@@ -1937,7 +2172,7 @@ function HandleUpdate(eventType, eventData)
 
     refreshAccumulator_ = refreshAccumulator_ + delta
     -- 原型/房间模态打开期间：禁止整页每帧重绘（防丢点击、闪烁）
-    if activeModal_ and activeModalKey_ then
+    if IsModalOpen() then
         if refreshAccumulator_ >= 1 then
             refreshAccumulator_ = 0
             -- 专辑详情弹窗内录音/MV 双标签倒计时就地刷新
@@ -1969,43 +2204,76 @@ end
 ---@param eventData MouseButtonDownEventData
 function HandlePracticeMouseDown(eventType, eventData)
     if eventData:GetInt("Button") ~= MOUSEB_LEFT then return end
-    BeginRoomActorDrag(eventData:GetInt("X"), eventData:GetInt("Y"))
+    if DecorMode.IsActive() then
+        local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
+        local w, h = GetLogicalScreenSize()
+        DecorMode.BeginDrag(lx, ly, w, h)
+        return
+    end
+    if roomInteraction_ then roomInteraction_:BeginDrag(eventData:GetInt("X"), eventData:GetInt("Y")) end
 end
 
 ---@param eventType string
 ---@param eventData MouseMoveEventData
 function HandlePracticeMouseMove(eventType, eventData)
-    UpdateRoomActorDrag(eventData:GetInt("X"), eventData:GetInt("Y"))
+    if DecorMode.IsActive() then
+        local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
+        DecorMode.UpdateDrag(lx, ly)
+        return
+    end
+    if roomInteraction_ then roomInteraction_:UpdateDrag(eventData:GetInt("X"), eventData:GetInt("Y")) end
 end
 
 ---@param eventType string
 ---@param eventData MouseButtonUpEventData
 function HandlePracticeMouseUp(eventType, eventData)
-    if eventData:GetInt("Button") == MOUSEB_LEFT then EndRoomActorDrag() end
+    if eventData:GetInt("Button") ~= MOUSEB_LEFT then return end
+    if DecorMode.IsActive() then
+        local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
+        local w, h = GetLogicalScreenSize()
+        DecorMode.EndDrag(lx, ly, w, h)
+        return
+    end
+    if roomInteraction_ then roomInteraction_:EndDrag() end
 end
 
 ---@param eventType string
 ---@param eventData TouchBeginEventData
 function HandlePracticeTouchBegin(eventType, eventData)
-    if activeDragTouchId_ ~= nil then return end
-    if BeginRoomActorDrag(eventData:GetInt("X"), eventData:GetInt("Y")) then
-        activeDragTouchId_ = eventData:GetInt("TouchID")
+    if DecorMode.IsActive() then
+        local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
+        local w, h = GetLogicalScreenSize()
+        DecorMode.BeginDrag(lx, ly, w, h)
+        return
+    end
+    if roomInteraction_ then
+        roomInteraction_:BeginTouch(eventData:GetInt("TouchID"), eventData:GetInt("X"), eventData:GetInt("Y"))
     end
 end
 
 ---@param eventType string
 ---@param eventData TouchMoveEventData
 function HandlePracticeTouchMove(eventType, eventData)
-    if eventData:GetInt("TouchID") ~= activeDragTouchId_ then return end
-    UpdateRoomActorDrag(eventData:GetInt("X"), eventData:GetInt("Y"))
+    if DecorMode.IsActive() then
+        local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
+        DecorMode.UpdateDrag(lx, ly)
+        return
+    end
+    if roomInteraction_ then
+        roomInteraction_:MoveTouch(eventData:GetInt("TouchID"), eventData:GetInt("X"), eventData:GetInt("Y"))
+    end
 end
 
 ---@param eventType string
 ---@param eventData TouchEndEventData
 function HandlePracticeTouchEnd(eventType, eventData)
-    if eventData:GetInt("TouchID") ~= activeDragTouchId_ then return end
-    activeDragTouchId_ = nil
-    EndRoomActorDrag()
+    if DecorMode.IsActive() then
+        local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
+        local w, h = GetLogicalScreenSize()
+        DecorMode.EndDrag(lx, ly, w, h)
+        return
+    end
+    if roomInteraction_ then roomInteraction_:EndTouch(eventData:GetInt("TouchID")) end
 end
 
 function HandleNanoVGRender(eventType, eventData)
@@ -2020,9 +2288,21 @@ function HandleNanoVGRender(eventType, eventData)
         -- 非捏脸步骤使用 UI 组件中的圆形头像预览，不绘制房间背景。
     elseif activePage_ == "character" then
         characterEditor_:Draw(nvgContext_, fontId_, logicalWidth, logicalHeight, elapsed_)
-    else
+    elseif activePage_ == "rooms" or activePage_ == "lobby" then
+        -- 房间页由 NanoVG 绘制场景；其他业务页完全交给 UI 层，避免残留黑色场景层。
+        RoomRenderer.ROOM_VIEWPORT = GetRoomViewport()
         RoomRenderer.Draw(nvgContext_, fontId_, logicalWidth, logicalHeight, simulation_, activeRoom_, elapsed_,
-            activePage_ == "rooms" or activePage_ == "lobby", practiceRoomSimulation_, officeManagerSimulation_)
+            true, practiceRoomSimulation_, officeManagerSimulation_)
+        if DecorMode.IsActive() then
+            DecorMode.ClampScroll(logicalWidth)
+            DecorMode.Draw(nvgContext_, fontId_, logicalWidth, logicalHeight)
+        end
+    else
+        -- NanoVG 帧默认底色为黑色；业务页不绘制房间时显式铺满 UI 背景，避免页面顶部露黑。
+        nvgBeginPath(nvgContext_)
+        nvgRect(nvgContext_, 0, 0, logicalWidth, logicalHeight)
+        nvgFillColor(nvgContext_, nvgRGBA(COLORS.canvas[1], COLORS.canvas[2], COLORS.canvas[3], COLORS.canvas[4]))
+        nvgFill(nvgContext_)
     end
     nvgEndFrame(nvgContext_)
 end

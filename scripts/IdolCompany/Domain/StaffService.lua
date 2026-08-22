@@ -16,12 +16,6 @@ local function CountStaff(state)
     return n
 end
 
-local function EnsureStudio(state)
-    state.studio = state.studio or { level = 1 }
-    if not state.studio.level then state.studio.level = 1 end
-    return state.studio
-end
-
 local function NormalizeStaffRecord(staff)
     if not staff then return nil end
     staff.attrs = Schema.NormalizeStaffAttrs(staff.attrs, staff.job)
@@ -37,45 +31,99 @@ end
 function StaffService.NormalizeState(sim)
     local state = sim.state
     if not state then return end
-    EnsureStudio(state)
     for _, staff in pairs(state.staff or {}) do
         NormalizeStaffRecord(staff)
     end
 end
 
 function StaffService.GetCapacity(sim)
-    EnsureStudio(sim.state)
     local cap = Schema.GetStudioCapacity(sim.state)
-    local nextLevel = (cap.level or 1) + 1
-    local nextDef = Catalogs.StudioLevelDef(nextLevel)
-    if nextDef and nextDef.level == nextLevel then
-        cap.nextFee = nextDef.upgradeFee
-        cap.nextLevel = nextLevel
+    -- 下一级信息（办公室等级扩展后最高 5 级）
+    if (cap.level or 1) < (cap.maxLevel or 1) then
+        cap.nextLevel = (cap.level or 1) + 1
+        local RoomService = require("IdolCompany.Domain.RoomService")
+        cap.nextFee = Catalogs.RoomLevelDef("office", cap.nextLevel).fee
     end
+    -- 公司等级加成：每 5 级 +1 个额外工位
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    local growth = CompanyGrowthService.NormalizeState(sim)
+    local levelBonus = CompanyGrowthService.StaffSlotsBonus(growth.level)
+    cap.baseStaffSlots = cap.staffSlots
+    cap.staffSlots = (cap.staffSlots or 1) + levelBonus
+    cap.staffSlotsFromLevel = levelBonus
+    cap.companyLevel = growth.level
     cap.staffCount = CountStaff(sim.state)
     return cap
+end
+
+local STAFF_RECRUIT_POOL_SIZE = 3
+
+local STAFF_JOBS = { "producer", "composer", "lyricist" }
+
+--- 生成本次招聘的候选人池（不入编，供玩家挑选后录用）。
+--- 参考试镜机制：先开卡看人，再确认签约。
+function StaffService.StartStaffRecruit(sim, payload)
+    payload = payload or {}
+    StaffService.NormalizeState(sim)
+    local cap = StaffService.GetCapacity(sim)
+    if CountStaff(sim.state) >= (cap.staffSlots or 1) then
+        return Shared.Fail(string.format("工位已满（%d/%d），请到「房间」页升级办公室后再招聘", CountStaff(sim.state), cap.staffSlots or 1))
+    end
+    local channel = Catalogs.HireChannel(payload.channel or "normal")
+    if not channel then return Shared.Fail("未知招聘渠道") end
+
+    local candidates = {}
+    for i = 1, STAFF_RECRUIT_POOL_SIZE do
+        local job = STAFF_JOBS[math.random(1, #STAFF_JOBS)]
+        table.insert(candidates, Schema.CreateStaff(job, { boost = channel.boost }))
+    end
+    sim.state.staffHire = {
+        channel = channel.id,
+        fee = channel.fee,
+        candidates = candidates,
+    }
+    sim:_SyncLegacyViews()
+    return Shared.Ok(string.format("%s候选已就绪，共 %d 人", channel.label, #candidates), sim.state.staffHire)
 end
 
 function StaffService.HireStaff(sim, payload)
     payload = payload or {}
     StaffService.NormalizeState(sim)
-    local cap = StaffService.GetCapacity(sim)
-    if CountStaff(sim.state) >= (cap.staffSlots or 1) then
-        return Shared.Fail(string.format("工位已满（%d/%d），请先升级工作室", CountStaff(sim.state), cap.staffSlots or 1))
-    end
     local channel = Catalogs.HireChannel(payload.channel or "normal")
     if not channel then return Shared.Fail("未知招聘渠道") end
+
+    -- 从候选人池中挑选录用（推荐交互：先看人，再确认）；池失效优先提示，避免被容量/资金信息掩盖
+    local candidate = nil
+    local pool = sim.state.staffHire
+    if payload.candidateIndex ~= nil then
+        if not pool or pool.channel ~= channel.id then
+            return Shared.Fail("候选人已失效，请重新打开招聘")
+        end
+        candidate = pool.candidates[tonumber(payload.candidateIndex)]
+        if not candidate then return Shared.Fail("候选人已失效，请重新打开招聘") end
+    end
+
+    local cap = StaffService.GetCapacity(sim)
+    if CountStaff(sim.state) >= (cap.staffSlots or 1) then
+        return Shared.Fail(string.format("工位已满（%d/%d），请到「房间」页升级办公室后再招聘", CountStaff(sim.state), cap.staffSlots or 1))
+    end
     if sim.state.resources.cash < channel.fee then
         return Shared.Fail("资金不足，招聘费 " .. tostring(channel.fee))
     end
-    local jobs = { "producer", "composer", "lyricist" }
-    local job = payload.job or jobs[math.random(1, #jobs)]
-    if not Catalogs.STAFF_JOBS[job] then job = "composer" end
 
     sim.state.resources.cash = sim.state.resources.cash - channel.fee
-    local staff = Schema.CreateStaff(job, { boost = channel.boost })
+    local staff
+    if candidate then
+        staff = NormalizeStaffRecord(candidate)
+    else
+        -- 旧路径兼容：未指定候选时直接随机招聘
+        local job = payload.job or STAFF_JOBS[math.random(1, #STAFF_JOBS)]
+        if not Catalogs.STAFF_JOBS[job] then job = "composer" end
+        staff = Schema.CreateStaff(job, { boost = channel.boost })
+    end
+    sim.state.staffHire = nil
     sim.state.staff[staff.id] = staff
-    Shared.PushNotice(sim.state, string.format("招聘成功：%s · %s · %s", staff.name, Catalogs.STAFF_JOBS[job].label, channel.label))
+    Shared.PushNotice(sim.state, string.format("招聘成功：%s · %s · %s", staff.name, Catalogs.STAFF_JOBS[staff.job].label, channel.label))
     sim:_SyncLegacyViews()
     return Shared.Ok("已招聘", staff)
 end
@@ -99,26 +147,10 @@ function StaffService.FireStaff(sim, payload)
     return Shared.Ok("已解雇", { fireFee = fee })
 end
 
+--- 旧版「升级工作室」命令：等价于升级办公室（房间等级体系）
 function StaffService.UpgradeStudio(sim, payload)
-    payload = payload or {}
-    StaffService.NormalizeState(sim)
-    local studio = EnsureStudio(sim.state)
-    local current = Catalogs.StudioLevelDef(studio.level or 1)
-    local nextLevel = (current.level or 1) + 1
-    if nextLevel > Catalogs.MaxStudioLevel() then
-        return Shared.Fail("工作室已满级")
-    end
-    local nextDef = Catalogs.StudioLevelDef(nextLevel)
-    local fee = nextDef.upgradeFee or 0
-    if sim.state.resources.cash < fee then
-        return Shared.Fail("资金不足，升级费 " .. tostring(fee))
-    end
-    sim.state.resources.cash = sim.state.resources.cash - fee
-    studio.level = nextDef.level
-    Shared.PushNotice(sim.state, string.format("工作室升至 %d 级：工位 %d · 同时制作 %d",
-        nextDef.level, nextDef.staffSlots, nextDef.produceSlots))
-    sim:_SyncLegacyViews()
-    return Shared.Ok("工作室已升级", studio)
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    return RoomService.UpgradeStudio(sim, payload)
 end
 
 function StaffService.SetStaffAssignment(sim, payload)
@@ -250,12 +282,8 @@ function StaffService.ProduceDailyTag(sim, payload)
     end
     local picked = candidates[math.random(1, #candidates)] or pool[1]
 
-    local result
-    if axis == "mood" then
-        result = Schema.EnsureMoodTag(sim.state.tags, picked)
-    else
-        result = Schema.AddConsumableTag(sim.state.tags, axis, picked)
-    end
+    -- 情绪不走发现词条（公司等级 + 资金解锁），这里只产出消耗轴
+    local result = Schema.AddConsumableTag(sim.state.tags, axis, picked)
 
     Shared.PushNotice(sim.state, string.format("今日词条：%s 产出【%s/%s】", staff.name, axis, picked.name))
     sim:_SyncLegacyViews()
@@ -265,10 +293,13 @@ end
 function StaffService.AdvanceResearch(sim, hours)
     local state = sim.state
     StaffService.NormalizeState(sim)
+    -- 办公室装饰提供额外灵感/小时（全额，仅办公室生效）
+    local DecorService = require("IdolCompany.Domain.DecorService")
+    local decorRate = DecorService.GetInspirationRate(state)
     for _, staff in pairs(state.staff or {}) do
         if not Schema.IsStaffBusy(staff, state.now) then
             local rate = Schema.StaffInspirationPerHour(staff)
-            state.resources.inspiration = (state.resources.inspiration or 0) + rate * hours
+            state.resources.inspiration = (state.resources.inspiration or 0) + (rate + decorRate) * hours
         end
     end
 end

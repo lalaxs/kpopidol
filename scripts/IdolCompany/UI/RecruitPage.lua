@@ -19,25 +19,77 @@ function M2Pages.BuildRecruit(ctx)
     local children = {}
 
     if not active then
-        table.insert(children, Hero(UI, COLORS, PANEL_SHADOW, "试镜",
-            "试镜发掘更多练习生",
-            nil, nil))
+        -- 试镜入口：黑色底图上放"开始试镜"按钮（与制作页"制作歌曲"同款），点击后在弹窗中选择三档试镜方式。
+        local function openAuditionModal()
+            local unlocks = sim.GetCompanyUnlocks and sim:GetCompanyUnlocks() or nil
+            local tiers = { { id = "normal", variant = "primary" }, { id = "high", variant = "primary" }, { id = "star", variant = "primary" } }
+            local buttons = {}
+            for _, item in ipairs(tiers) do
+                local tier = Catalogs.AUDITION[item.id]
+                if tier then
+                    local locked = unlocks and unlocks.audition and not unlocks.audition[item.id].unlocked
+                    local requireLevel = tier.unlockLevel or 1
+                    local text = locked
+                        and string.format("%s\n公司 Lv.%d 解锁", tier.label, requireLevel)
+                        or string.format("%s\n花费 %d 星光", tier.label, tonumber(tier.starFee) or 0)
+                    table.insert(buttons, UI.Button {
+                        text = text,
+                        variant = item.variant,
+                        disabled = locked,
+                        width = "100%",
+                        height = 64,
+                        fontSize = 12,
+                        borderRadius = 18,
+                        borderWidth = 0,
+                        onClick = function()
+                            local ok = run("StartAudition", { tier = item.id })
+                            if ok and ctx.CloseModal then ctx.CloseModal() end
+                            if ok and ctx.Rebuild then ctx.Rebuild() end
+                        end,
+                    })
+                end
+            end
+            if ctx.OpenModal then
+                ctx.OpenModal({
+                    key = "audition_choose",
+                    title = "选择试镜方式",
+                    subtitle = "试镜发掘更多练习生。高潜/星级试镜随公司等级解锁。",
+                    body = function()
+                        return UI.Panel {
+                            gap = 8,
+                            children = buttons,
+                        }
+                    end,
+                })
+            end
+        end
+
+        -- 黑色底图（试镜标题 + 描述 + 开始试镜按钮）
         table.insert(children, UI.Panel {
-            flexDirection = "row", gap = 10,
+            padding = 14,
+            gap = 10,
+            backgroundColor = COLORS.hero,
+            borderColor = COLORS.line,
+            borderWidth = 1,
+            boxShadow = PANEL_SHADOW,
             children = {
-                UI.Button {
-                    text = "普通\n花费 18,000",
-                    variant = "secondary",
-                    height = 64, fontSize = 12, flexGrow = 1,
-                    borderRadius = 18, borderWidth = 0,
-                    onClick = function() run("StartAudition", { tier = "normal" }) end,
+                UI.Label { text = "试镜", fontSize = 18, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
+                UI.Label {
+                    text = "试镜发掘更多练习生。高潜/星级试镜随公司等级解锁。",
+                    fontSize = 10,
+                    fontColor = COLORS.heroSub,
+                    whiteSpace = "normal",
                 },
-                UI.Button {
-                    text = "高级\n花费 42,000",
-                    variant = "primary",
-                    height = 64, fontSize = 12, flexGrow = 1,
-                    borderRadius = 18, borderWidth = 0,
-                    onClick = function() run("StartAudition", { tier = "high" }) end,
+                UI.Panel {
+                    flexDirection = "row",
+                    gap = 8,
+                    children = {
+                        UI.Button {
+                            text = "开始试镜", variant = "primary",
+                            height = 48, fontSize = 13, flexGrow = 1, borderWidth = 0, borderRadius = 14,
+                            onClick = function() openAuditionModal() end,
+                        },
+                    },
                 },
             },
         })

@@ -50,7 +50,8 @@ local function ToggleMember(id)
         if ui.createRoles then ui.createRoles[id] = nil end
         return false
     end
-    if #ui.createMemberIds >= 5 then return nil end
+    local cap = ui.groupSizeCap or 5
+    if #ui.createMemberIds >= cap then return nil end
     table.insert(ui.createMemberIds, id)
     return true
 end
@@ -142,9 +143,13 @@ function M2Pages.BuildCreateWizardBody(ctx)
             })
         end
         table.insert(kids, UI.Panel { flexDirection = "row", gap = 6, children = styleRow })
+        -- 组合规模上限随公司等级动态变化
+        local unlocks = sim.GetCompanyUnlocks and sim:GetCompanyUnlocks() or nil
+        ui.groupSizeCap = unlocks and unlocks.groupSize and unlocks.groupSize.cap or 5
+        local groupCap = ui.groupSizeCap
         ui.createMemberHint = UI.Label {
             id = "create_member_hint",
-            text = string.format("选择成员（1～5）· 已选 %d 人", #ui.createMemberIds),
+            text = string.format("选择成员（1～%d）· 已选 %d 人", groupCap, #ui.createMemberIds),
             fontSize = 12,
             fontWeight = "bold",
             fontColor = COLORS.text,
@@ -164,14 +169,14 @@ function M2Pages.BuildCreateWizardBody(ctx)
                     onClick = function()
                         local nowSelected = ToggleMember(idolId)
                         if nowSelected == nil then
-                            ctx.SetNotice("最多选择 5 名成员")
+                            ctx.SetNotice("最多选择 " .. tostring(groupCap) .. " 名成员")
                             return
                         end
                         ApplyMemberCardSelected(ui.createMemberCards[idolId], COLORS, nowSelected)
                         local modal = ctx.GetActiveModal and ctx.GetActiveModal() or ctx.activeModal
                         local hint = (modal and modal.FindById and modal:FindById("create_member_hint")) or ui.createMemberHint
                         if hint and hint.SetText then
-                            hint:SetText(string.format("选择成员（1～5）· 已选 %d 人", #ui.createMemberIds))
+                            hint:SetText(string.format("选择成员（1～%d）· 已选 %d 人", groupCap, #ui.createMemberIds))
                         end
                     end,
                 })

@@ -3,7 +3,10 @@ local CompanyServer = {}
 local SimulationFacade = require("IdolCompany.Domain.SimulationFacade")
 local CompanyProtocol = require("IdolCompany.Net.CompanyProtocol")
 local ServerCompanyRepository = require("IdolCompany.Persistence.ServerCompanyRepository")
+local WeiboService = require("IdolCompany.Domain.WeiboService")
+local Time = require("IdolCompany.Core.Time")
 
+local started_ = false
 local scene_ = nil
 local repository_ = nil
 local sessions_ = {}
@@ -13,6 +16,11 @@ local nextSessionId_ = 0
 local serverEpoch_ = tostring(os.time()) .. "-" .. tostring({})
 local AUTOSAVE_SECONDS = 15
 local REQUEST_CACHE_LIMIT = 64
+
+-- 全局共享热搜榜：所有玩家的游戏事件（出道/回归/一位/舞台/销量）都竞争这张榜。
+-- 客户端快照时把榜单注入 state.weibo.hot，所有玩家看到同一张热搜榜。
+local sharedHot_ = WeiboService.InitializeDefaultHot({ entries = {}, _seq = 0 })
+local sharedHotLastAt_ = nil  -- 驱动衰减的游戏时间基准（秒）
 
 local function ConnectionKey(connection)
     return tostring(connection)
@@ -33,6 +41,31 @@ local function SendJson(connection, eventName, fieldName, payload)
     local eventData = VariantMap()
     eventData[fieldName] = Variant(cjson.encode(payload))
     connection:SendRemoteEvent(eventName, true, eventData)
+end
+
+-- 事件热搜提交器：WeiboService 的事件提交到全局共享榜（所有玩家竞争同一热搜词位）
+local function SubmitGlobalHot(_, candidate)
+    return WeiboService.ApplyHotEntry(sharedHot_, candidate)
+end
+
+-- 当前全局热搜榜快照（引用共享表，仅序列化读取）
+local function SnapshotGlobalHot()
+    return sharedHot_.entries
+end
+
+-- 用活跃会话的游戏时间驱动全局热搜热度衰减
+local function AdvanceSharedHot(sim)
+    if not sim or not sim.state then return end
+    local now = sim.state.now or 0
+    if sharedHotLastAt_ and now > sharedHotLastAt_ then
+        local elapsedHours = (now - sharedHotLastAt_) / Time.HOUR
+        if elapsedHours > 0.05 then
+            WeiboService.DecayBoard(sharedHot_, now, elapsedHours)
+            sharedHotLastAt_ = now
+        end
+    else
+        sharedHotLastAt_ = now
+    end
 end
 
 local function IsCurrentSession(session)
@@ -60,6 +93,10 @@ local function SendSnapshot(session)
     if not IsCurrentSession(session) then return end
     session.reconnectSnapshotPending = false
     session.snapshotSequence = session.snapshotSequence + 1
+    local state = session.simulation:ExportSaveData()
+    -- 注入全局共享热搜榜：所有玩家看到同一张热搜榜（竞争结果）
+    state.weibo = state.weibo or {}
+    state.weibo.hot = SnapshotGlobalHot()
     SendJson(session.connection, CompanyProtocol.EVENTS.STATE_SNAPSHOT, "Snapshot", {
         protocolVersion = CompanyProtocol.VERSION,
         seasonId = CompanyProtocol.SEASON_ID,
@@ -69,7 +106,7 @@ local function SendSnapshot(session)
         snapshotSequence = session.snapshotSequence,
         serverTime = os.time(),
         competitionPoolId = session.competitionPoolId,
-        state = session.simulation:ExportSaveData(),
+        state = state,
         profile = session.profile,
     })
 end
@@ -162,8 +199,10 @@ end
 local function CreateSession(connection, userId, profile)
     local sim = SimulationFacade.New()
     sim:SetPlayerProfile(profile)
-    -- Authority server defaults to debug seed so main loop is testable.
-    sim:BootstrapNewGame({ debugSeed = true })
+    -- 事件热搜提交到全局共享榜（所有玩家竞争同一热搜词位）
+    sim:SetHotSubmitter(SubmitGlobalHot)
+    -- 新会话默认正式开局（情绪按等级解锁）；调试种子由客户端显式切换
+    sim:BootstrapNewGame({ debugSeed = false })
     local poolNumber = math.abs(tonumber(userId) or 0) % CompanyProtocol.COMPETITION_POOL_COUNT + 1
     nextSessionId_ = nextSessionId_ + 1
     return {
@@ -195,9 +234,45 @@ local function CreateSession(connection, userId, profile)
     }
 end
 
-local function LoadSession(session)
+local function ResetSession(session, profile)
+    session.profile = CompanyProtocol.SanitizeProfile(profile)
+    session.simulation:SetPlayerProfile(session.profile)
+    -- 重置后保持事件热搜提交到全局共享榜
+    session.simulation:SetHotSubmitter(SubmitGlobalHot)
+    session.simulation:BootstrapNewGame({ debugSeed = false })
+    session.simulation:MaybeDailyLogin()
+    session.revision = 0
+    session.snapshotSequence = 0
+    session.responses = {}
+    session.responseOrder = {}
+    session.lastServerTime = os.time()
+    session.ready = true
+    session.loading = false
+    session.dirty = true
+    session.reconnectSnapshotPending = false
+    print("[COMPANY SERVER] 检测到新档，重置权威经营状态 userId=" .. tostring(session.userId))
+    PersistSession(session, "reset save", function(saved)
+        if IsCurrentSession(session) and not session.commandBusy then
+            SendSnapshot(session)
+        end
+    end)
+end
+
+local function LoadSession(session, clientProfile)
     repository_:Load(session.userId, {
         ok = function(state, revision)
+            -- 客户端携带了新档标识且云端档案属于旧档：作废旧档，直接开新档
+            if clientProfile and clientProfile.profileId and clientProfile.profileId ~= "" then
+                local loadedProfileId = ""
+                if type(state) == "table" and type(state.profile) == "table" then
+                    loadedProfileId = state.profile.profileId or ""
+                end
+                if loadedProfileId ~= "" and loadedProfileId ~= clientProfile.profileId then
+                    print("[COMPANY SERVER] 云端为旧档，切换到新档 userId=" .. tostring(session.userId))
+                    ResetSession(session, clientProfile)
+                    return
+                end
+            end
             local needsBootstrapSave = false
             if type(state) == "table" then
                 local simulationState = type(state.simulation) == "table" and state.simulation or state
@@ -211,9 +286,12 @@ local function LoadSession(session)
                 local imported, message = session.simulation:ImportSaveData(simulationState)
                 if imported then
                     if offlineSeconds > 0 then session.simulation:Tick(offlineSeconds) end
+                    -- 每日登录星光奖励：按现实日期判定，服务器权威发放
+                    session.simulation:MaybeDailyLogin()
                 else
                     print("[COMPANY SERVER] import failed, rebuild save: " .. tostring(message))
-                    session.simulation:BootstrapNewGame({ debugSeed = true })
+                    session.simulation:BootstrapNewGame({ debugSeed = false })
+                    session.simulation:MaybeDailyLogin()
                     session.simulation:SetPlayerProfile(session.profile)
                     needsBootstrapSave = true
                 end
@@ -291,13 +369,21 @@ local function HandleClientReady(_, eventData)
     local key = ConnectionKey(connection)
     local active = sessionsByUserId_[userId]
     if active and active.connection and active.connection ~= connection then
-        SendJson(connection, CompanyProtocol.EVENTS.COMMAND_RESPONSE, "Response", {
-            ok = false,
-            requestId = "bootstrap",
-            retryable = true,
-            message = "该账号已在另一处运行，请先关闭旧会话后重试。",
+        -- 先移除旧连接索引，再显式断开。这样迟到的 ClientDisconnected
+        -- 无法把刚转交给新连接的会话误清理掉。
+        local oldConnection = active.connection
+        local oldKey = ConnectionKey(oldConnection)
+        if oldKey and sessions_[oldKey] == active then
+            sessions_[oldKey] = nil
+        end
+        SendJson(oldConnection, CompanyProtocol.EVENTS.SESSION_REPLACED, "Notice", {
+            message = "该账号已在其他设备登录，当前会话已退出。",
         })
-        return
+        if oldConnection:IsConnected() then
+            oldConnection:Disconnect()
+        end
+        active.pendingDisconnect = false
+        active.connection = nil
     end
     if active then
         sessions_[key] = active
@@ -307,6 +393,13 @@ local function HandleClientReady(_, eventData)
         active.sessionEpoch = serverEpoch_ .. "-" .. tostring(nextSessionId_)
         active.snapshotSequence = 0
         connection.scene = scene_
+        -- 客户端创建了新档（清除存档后重新开始）：重置服务器权威经营状态，避免旧档回灌覆盖新档。
+        local newProfileId = profile.profileId
+        local oldProfileId = active.profile and active.profile.profileId or ""
+        if newProfileId ~= "" and oldProfileId ~= "" and newProfileId ~= oldProfileId then
+            ResetSession(active, profile)
+            return
+        end
         if active.ready and not active.saving and not active.commandBusy then
             active.reconnectSnapshotPending = false
             SendSnapshot(active)
@@ -318,7 +411,7 @@ local function HandleClientReady(_, eventData)
     local session = CreateSession(connection, userId, profile)
     sessions_[key] = session
     sessionsByUserId_[userId] = session
-    LoadSession(session)
+    LoadSession(session, profile)
 end
 
 local function HandleCommandRequest(_, eventData)
@@ -496,12 +589,18 @@ end
 local function HandleUpdate(_, eventData)
     local delta = eventData:GetFloat("TimeStep")
     autosaveElapsed_ = autosaveElapsed_ + delta
+    local firstReady = nil
     for _, session in pairs(sessionsByUserId_) do
         if session.ready and not session.commandBusy and not session.saving then
             -- Tick 返回 true 才表示有实质推进/结算；勿每帧标脏（HasActiveSaveData 对新档恒 true）
             local changed = session.simulation:Tick(delta)
             if changed then session.dirty = true end
+            if not firstReady then firstReady = session end
         end
+    end
+    -- 用任一活跃会话的游戏时间驱动全局热搜衰减（所有会话共用同一张榜）
+    if firstReady then
+        AdvanceSharedHot(firstReady.simulation)
     end
     if autosaveElapsed_ >= AUTOSAVE_SECONDS then
         autosaveElapsed_ = autosaveElapsed_ - AUTOSAVE_SECONDS
@@ -517,11 +616,17 @@ local function HandleUpdate(_, eventData)
 end
 
 function CompanyServer.Start()
+    if started_ then return true end
     if not IsServerMode() then return false end
     if not serverCloud then
         print("[COMPANY SERVER] serverCloud unavailable")
         return false
     end
+    if not network then
+        print("[COMPANY SERVER] network unavailable")
+        return false
+    end
+    print("[COMPANY SERVER] initializing authority service")
     scene_ = Scene()
     repository_ = ServerCompanyRepository.New(serverCloud)
     CompanyProtocol.RegisterServerEvents()
@@ -530,17 +635,21 @@ function CompanyServer.Start()
     SubscribeToEvent(CompanyProtocol.EVENTS.LEADERBOARD_REQUEST, HandleLeaderboardRequest)
     SubscribeToEvent("ClientDisconnected", HandleClientDisconnected)
     SubscribeToEvent("Update", HandleUpdate)
+    started_ = true
     print("[COMPANY SERVER] authority service started season=" .. CompanyProtocol.SEASON_ID)
     return true
 end
 
 function CompanyServer.Stop()
+    if not started_ then return end
     for _, session in pairs(sessionsByUserId_) do
         if session.dirty and not session.saving then PersistSession(session, "stop save") end
     end
     sessions_ = {}
     sessionsByUserId_ = {}
     if scene_ then scene_:Dispose() scene_ = nil end
+    repository_ = nil
+    started_ = false
 end
 
 return CompanyServer
