@@ -122,6 +122,7 @@ function PlayerProfile.LoadGameSave()
     if data.version ~= GAME_SAVE_VERSION or type(data.simulation) ~= "table" then
         return nil, "invalid_game_save"
     end
+    -- 版本检查：不匹配即清除重建（上线前不做存档迁移，保持逻辑简单）
     if data.simulation.version ~= STATE_VERSION then
         return nil, "obsolete_state_version"
     end

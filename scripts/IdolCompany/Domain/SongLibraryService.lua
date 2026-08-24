@@ -123,8 +123,12 @@ function SongLibraryService.StartRecording(sim, payload)
     local previousState = song.state
     song.state = "recording"
     song.recordResumeState = previousState
+    local recordHours = RoomService.RecordHours(sim.state)
     song.recordStartedAt = sim.state.now
-    song.recordEndsAt = sim.state.now + RoomService.RecordHours(sim.state) * Time.HOUR
+    song.recordEndsAt = sim.state.now + recordHours * Time.HOUR
+    -- 原始计划时长与累计加速量：加速不改变总时长，进度按已消耗+加速量计算
+    song.recordTotalSeconds = recordHours * Time.HOUR
+    song.recordAcceleratedSeconds = 0
     -- 标记录音棚成员为忙碌占用（录音期间不可跨棚/移出制作室）
     local members = GetStudioMembers(sim.state, "record")
     for _, idol in ipairs(members) do
@@ -174,9 +178,9 @@ function SongLibraryService.AdvanceRecording(sim)
     local qualityMul = RoomService.RecordQuality(state)
     for _, song in pairs(state.songs) do
         if song.state == "recording" and song.recordEndsAt and state.now >= song.recordEndsAt then
-            -- 录音时长（旧档无 recordStartedAt 时回退到默认档）
-            local startedAt = song.recordStartedAt or (song.recordEndsAt - Catalogs.RECORDING.hours * Time.HOUR)
-            local hours = math.max(1, (song.recordEndsAt - startedAt) / Time.HOUR)
+            -- 录音时长（旧档无 recordStartedAt 时按当前制作室实际时长回退）
+            local startedAt = song.recordStartedAt or (song.recordEndsAt - RoomService.RecordHours(state) * Time.HOUR)
+            local hours = math.max(1/6, (song.recordEndsAt - startedAt) / Time.HOUR)
             -- 制作室成员：录音期间消耗体力/心情；心情越高录音品质越高
             local members = GetStudioMembers(state)
             local moodSum, moodCount = 0, 0
@@ -192,10 +196,11 @@ function SongLibraryService.AdvanceRecording(sim)
             if moodCount > 0 then
                 moodMul = ConditionService.MoodEfficiency(moodSum / moodCount)
             end
-            song.dims.arrange = MathUtil.Clamp((song.dims.arrange or 50) + 6 * moodMul * qualityMul, 1, 99)
-            song.dims.melody = MathUtil.Clamp((song.dims.melody or 50) + 2 * moodMul * qualityMul, 1, 99)
-            song.dims.lyric = MathUtil.Clamp((song.dims.lyric or 50) + 2 * moodMul * qualityMul, 1, 99)
-            song.dims.hook = MathUtil.Clamp((song.dims.hook or 50) + 3 * moodMul * qualityMul, 1, 99)
+            -- 品质加成随时长减半（4h→2h），保持每首曲的收益密度一致
+            song.dims.arrange = MathUtil.Clamp((song.dims.arrange or 50) + 3 * moodMul * qualityMul, 1, 99)
+            song.dims.melody = MathUtil.Clamp((song.dims.melody or 50) + 1 * moodMul * qualityMul, 1, 99)
+            song.dims.lyric = MathUtil.Clamp((song.dims.lyric or 50) + 1 * moodMul * qualityMul, 1, 99)
+            song.dims.hook = MathUtil.Clamp((song.dims.hook or 50) + 1.5 * moodMul * qualityMul, 1, 99)
             song.quality = (song.dims.melody + song.dims.lyric + song.dims.arrange + song.dims.hook) / 4
             song.grade = Schema.GradeFromQuality(song.quality)
             song.internalClass = Schema.ClassifySong(song.dims)
@@ -256,6 +261,9 @@ function SongLibraryService.StartMusicVideo(sim, payload)
     song.mvState = "shooting"
     song.mvStartedAt = sim.state.now
     song.mvEndsAt = sim.state.now + hours * Time.HOUR
+    -- 原始计划时长与累计加速量：加速不改变总时长，进度按已消耗+加速量计算
+    song.mvTotalSeconds = hours * Time.HOUR
+    song.mvAcceleratedSeconds = 0
     -- 标记摄影棚成员为忙碌占用（拍摄期间不可跨棚/移出制作室）
     local members = GetStudioMembers(sim.state, "mv")
     for _, idol in ipairs(members) do
@@ -263,7 +271,7 @@ function SongLibraryService.StartMusicVideo(sim, payload)
         idol.studioBusyUntil = song.mvEndsAt
         idol.studioBusyLabel = "拍MV"
     end
-    Shared.PushNotice(sim.state, string.format("开始拍摄 MV：《%s》· %d 小时", song.title or "未命名", math.floor(hours + 0.5)))
+    Shared.PushNotice(sim.state, string.format("开始拍摄 MV：《%s》· %s", song.title or "未命名", Time.FormatHours(hours)))
     sim:_SyncLegacyViews()
     return Shared.Ok("MV 拍摄已开始", song)
 end

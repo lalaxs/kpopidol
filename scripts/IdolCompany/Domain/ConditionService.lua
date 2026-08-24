@@ -36,7 +36,9 @@ function ConditionService.HealthLossPerHour(idol)
     elseif mood <= 30 then
         loss = loss + 0.5 -- 长期情绪低落
     end
-    return loss
+    -- 天赋：健康流失减缓（养生达人 -20%、钢铁意志 -10% 等）
+    loss = loss * (1 + Shared.TraitSum(idol and idol.traits, "healthDecay"))
+    return math.max(0, loss)
 end
 
 --- 每 tick 推进所有偶像的健康流失与退圈检查

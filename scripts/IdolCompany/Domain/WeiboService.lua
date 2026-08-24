@@ -167,10 +167,8 @@ local function MemberFeedbackScore(sim, idol, release)
     local partScore = math.max(0, math.min(100, (release.parts and release.parts[idol.id]) or 0)) * 0.18
     -- 实力辅助：表现好有一点加成，但不是主导（约 5~12 分）
     local skillScore = avg * 0.12
-    local traitBonus = 0
-    if Shared.HasTrait(idol.traits, "stage_monster") then traitBonus = traitBonus + 6 end
-    if Shared.HasTrait(idol.traits, "diehard") then traitBonus = traitBonus + 3 end
-    if Shared.HasTrait(idol.traits, "fragile") then traitBonus = traitBonus - 4 end
+    -- 天赋：个人趋势热度加减（舞台怪物/死忠磁铁 +，弱不禁风/冒失鬼 +，冷面等见各自 effects）
+    local traitBonus = Shared.TraitSum(idol.traits, "trendScore")
     return fansScore + partScore + skillScore + traitBonus
 end
 
@@ -583,6 +581,8 @@ end
 -- heat 由调用方按讨论度计算（见 PersonTrendHeat）
 local function SubmitPersonTrend(sim, idol, tone, releaseId, heat)
     if not idol then return nil end
+    -- 天赋：SNS 热度产出（社牛 +10%、社恐 -10%、天生上镜 +8% 等）
+    heat = MathUtil.Round(heat * Shared.TraitMul(idol.traits, "snsMul"))
     local source = tone == "good" and "idol_good" or "idol_bad"
     local defs = (Catalogs.WEIBO_PERSON_TRENDS or {})[source]
     if not defs or #defs == 0 then return nil end
@@ -618,7 +618,10 @@ function WeiboService.SettleTrendEffects(sim)
                 -- 黑粉压制个人吸粉；坏趋势掉粉并累积黑粉
                 local haterFactor = Shared.HaterGrowthFactor(idol.haters or 0)
                 if item.tone == "good" then
-                    Shared.AddIdolFans(idol, MathUtil.Round(6 * factor * haterFactor), "trend")
+                    local gain = MathUtil.Round(6 * factor * haterFactor)
+                    Shared.AddIdolFans(idol, gain, "trend")
+                    -- 当日涨粉累计：热搜趋势（办公室「公司概况」昨日经营报告）
+                    Shared.TrackDayFanGain(sim.state, gain, "trend")
                     idol.condition.mood = MathUtil.Clamp(mood + moodDelta, 0, 100)
                 elseif item.tone == "bad" then
                     Shared.RemoveIdolFans(idol, MathUtil.Round(9 * factor))
@@ -633,7 +636,10 @@ function WeiboService.SettleTrendEffects(sim)
                 -- 专属团粉盘：组合粉 = 成员个人粉之和 + 团粉盘；黑粉压制吸粉
                 local haterFactor = Shared.HaterGrowthFactor(Shared.GroupHaters(sim.state, group))
                 if tone == "good" then
-                    group.dedicatedFans = (group.dedicatedFans or 0) + MathUtil.Round(12 * factor * haterFactor)
+                    local gain = MathUtil.Round(12 * factor * haterFactor)
+                    group.dedicatedFans = (group.dedicatedFans or 0) + gain
+                    -- 当日涨粉累计：热搜趋势（办公室「公司概况」昨日经营报告）
+                    Shared.TrackDayFanGain(sim.state, gain, "trend")
                 elseif tone == "bad" then
                     group.dedicatedFans = math.max(0, (group.dedicatedFans or 0) - MathUtil.Round(16 * factor))
                     -- 组合坏趋势：每位成员累积黑粉

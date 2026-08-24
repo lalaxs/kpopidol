@@ -48,6 +48,10 @@ function FloatingNotice:Show(message, variant)
     print("[NOTICE] 飘字：" .. tostring(message))
 end
 
+function FloatingNotice:Clear()
+    self.active_ = nil
+end
+
 function FloatingNotice:Update(dt)
     if not self.active_ then return end
     self.active_.elapsed = self.active_.elapsed + dt

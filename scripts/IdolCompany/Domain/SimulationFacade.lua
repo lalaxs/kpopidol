@@ -24,6 +24,8 @@ local RankingService = require("IdolCompany.Domain.RankingService")
 local ActivityService = require("IdolCompany.Domain.ActivityService")
 local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
 local StarLightService = require("IdolCompany.Domain.StarLightService")
+local SpeedUpService = require("IdolCompany.Domain.SpeedUpService")
+local DecorService = require("IdolCompany.Domain.DecorService")
 
 local SimulationFacade = {}
 SimulationFacade.__index = SimulationFacade
@@ -43,8 +45,6 @@ local PrepAverage = Shared.PrepAverage
 local StyleFit = Shared.StyleFit
 local LooksEfficiency = Shared.LooksEfficiency
 local TraitFanMul = Shared.TraitFanMul
-local HasTrait = Shared.HasTrait
-
 
 function SimulationFacade.New()
     local self = setmetatable({}, SimulationFacade)
@@ -124,6 +124,7 @@ function SimulationFacade:ImportSaveData(data)
     if type(data) ~= "table" then
         return false, "存档无效"
     end
+    -- 版本检查：不匹配即清除重建（上线前不做存档迁移，保持逻辑简单）
     if data.version ~= Schema.STATE_VERSION then
         return false, "存档版本不匹配，请开新档"
     end
@@ -139,6 +140,8 @@ function SimulationFacade:ImportSaveData(data)
         self.state.lastTickAt = self.state.now or Time.Now()
     end
     StarLightService.NormalizeState(self.state)
+    SpeedUpService.NormalizeState(self.state)
+    DecorService.NormalizeState(self.state)
     if Schema.NormalizeKeyedCollections then
         Schema.NormalizeKeyedCollections(self.state)
     end
@@ -167,6 +170,21 @@ end
 --- 资金兑换星光（每日限量）
 function SimulationFacade:ExchangeStarlight(payload)
     return StarLightService.Exchange(self)
+end
+
+--- 加速道具库存（各券数量）
+function SimulationFacade:GetSpeedUpInventory()
+    return SpeedUpService.GetInventory(self)
+end
+
+--- 使用加速券加速挂机任务（制作歌曲/制作专辑/训练/录音/拍摄MV）
+function SimulationFacade:UseSpeedUpItems(payload)
+    return SpeedUpService.UseSpeedUpItems(self, payload)
+end
+
+--- 调试：发放全种类加速券
+function SimulationFacade:DebugAddSpeedUpItems(payload)
+    return SpeedUpService.DebugAddSpeedUpItems(self, payload)
 end
 
 function SimulationFacade:GetIdols()
@@ -328,6 +346,76 @@ function SimulationFacade:GetReport()
             dailyPayroll = (self:GetFinancialSummary()).dailyPayroll,
             cash = self.state.resources.cash,
         },
+    }
+end
+
+--- 昨日经营报告：日切时归档进 state.dailyReports。
+--- 开局当天尚未跨日时，回退为「当前日薪估算」，保证弹窗始终有数据展示。
+function SimulationFacade:GetYesterdayReport()
+    local state = self.state
+    ---@type table<string, any>
+    local reports = state.dailyReports or {}
+    local yesterdayKey = Time.DayKey(state.now - Time.DAY)
+    local report = reports[yesterdayKey]
+    if not report then
+        -- 倍速快进等异常推进可能跳过日切：回退到最近一次归档（排除今天），保证展示「最近一个完整经营日」
+        local todayKey = state.dayKey or Time.DayKey(state.now)
+        local bestKey, best = nil, nil
+        for key, item in pairs(reports) do
+            if key ~= todayKey and (not bestKey or key > bestKey) then
+                bestKey = key
+                best = item
+            end
+        end
+        report = best
+    end
+    if report then
+        return report
+    end
+    return {
+        dayKey = yesterdayKey,
+        payrollPaid = (self:GetFinancialSummary()).dailyPayroll,
+        fanGain = 0,
+        fanGainBySource = {},
+    }
+end
+
+--- 昨日音源榜摘要：各平台日榜我方作品最高名次（供公司概况报告）
+function SimulationFacade:GetYesterdayChartSummary()
+    local MusicChartService = require("IdolCompany.Domain.MusicChartService")
+    return MusicChartService.GetDailySummary(self, self.state.now - Time.DAY)
+end
+
+--- 排行榜上榜情况（本周榜单）：公司实力 / 团体热度 / 粉丝总榜我方名次
+function SimulationFacade:GetRankingStatus()
+    local rankings = RankingService.GetRankings(self)
+    local my = rankings.my or {}
+    local bestGroupRank, bestGroupName = nil, nil
+    for _, entry in ipairs(rankings.groupHeat or {}) do
+        if entry.me == true then
+            if not bestGroupRank or entry.rank < bestGroupRank then
+                bestGroupRank = entry.rank
+                bestGroupName = entry.name
+            end
+        end
+    end
+    local bestIdolRank, bestIdolName = nil, nil
+    for _, entry in ipairs(rankings.fans or {}) do
+        if entry.me == true then
+            if not bestIdolRank or entry.rank < bestIdolRank then
+                bestIdolRank = entry.rank
+                bestIdolName = entry.name
+            end
+        end
+    end
+    return {
+        companyRank = my.companyRank,
+        companyScore = my.companyScore,
+        stageRank = my.stageRank,
+        bestGroupRank = bestGroupRank,
+        bestGroupName = bestGroupName,
+        bestIdolRank = bestIdolRank,
+        bestIdolName = bestIdolName,
     }
 end
 
@@ -616,6 +704,11 @@ end
 
 function SimulationFacade:DebugSetCompanyLevel(payload)
     return CompanyService.DebugSetCompanyLevel(self, payload)
+end
+
+
+function SimulationFacade:DebugMaxEverything(payload)
+    return CompanyService.DebugMaxEverything(self, payload)
 end
 
 
@@ -961,6 +1054,11 @@ end
 
 function SimulationFacade:ExpandPracticeRoom(payload)
     return PracticeService.ExpandPracticeRoom(self, payload)
+end
+
+
+function SimulationFacade:ExpandLoungeRoom(payload)
+    return PracticeService.ExpandLoungeRoom(self, payload)
 end
 
 

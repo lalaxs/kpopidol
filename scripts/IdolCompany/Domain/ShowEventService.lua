@@ -4,6 +4,7 @@
 ]]
 
 local MathUtil = require("IdolCompany.Core.MathUtil")
+local Shared = require("IdolCompany.Domain.Shared")
 
 local ShowEventService = {}
 
@@ -238,6 +239,10 @@ local function EventWeight(def, idol, member, live)
     local weight = (def.baseWeight or 1) * abilityFactor
     local traitWeights = PERSONALITY_WEIGHT[idol.personality] or {}
     weight = weight * (traitWeights[def.id] or 1)
+    -- 天赋：舞台失误率（幸运星 -30% 等），仅负面事件生效
+    if isNegative then
+        weight = weight * Shared.TraitMul(idol.traits, "showRisk")
+    end
 
     if def.requiresUnsteady and (live.stability or 0) >= 72 then return 0 end
     if def.requiresLowCompletion and (member.completion or 0) >= 72 then return 0 end

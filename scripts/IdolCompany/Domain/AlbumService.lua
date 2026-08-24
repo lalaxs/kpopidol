@@ -119,12 +119,16 @@ function AlbumService.CreateAlbum(sim, payload)
         makeFee = makeFee,
         makeHours = makeHours,
         assembleEndsAt = assembling and (sim.state.now + makeHours * Time.HOUR) or nil,
+        -- 原始计划时长与累计加速量：加速不改变总时长，进度按已消耗+加速量计算
+        assembleStartedAt = assembling and sim.state.now or nil,
+        assembleTotalSeconds = assembling and (makeHours * Time.HOUR) or nil,
+        assembleAcceleratedSeconds = 0,
         createdAt = sim.state.now,
     })
     BindSongs(sim, album)
     sim.state.albums[album.id] = album
     Shared.PushNotice(sim.state, assembling
-        and string.format("开始制作专辑《%s》· %s · %d 小时", album.title, group.name, makeHours)
+        and string.format("开始制作专辑《%s》· %s · %s", album.title, group.name, Time.FormatHours(makeHours))
         or string.format("已制作专辑《%s》· 指定给 %s · 已入库", album.title, group.name))
     sim:_SyncLegacyViews()
     return Shared.Ok(assembling and "专辑制作中" or "专辑已入库", album)

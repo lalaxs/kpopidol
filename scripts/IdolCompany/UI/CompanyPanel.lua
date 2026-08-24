@@ -220,16 +220,10 @@ function M2Pages.OpenCompanyPanel(ctx)
                                 label = "员工工位",
                                 value = string.format("%d 席", (cap.staffSlots or 1)),
                                 unlocked = true,
-                                next = (unlocks.staffSlots and unlocks.staffSlots.bonus or 0) > 0
-                                    and (unlocks.staffSlots.nextBonusAt
-                                        and string.format("含等级加成 +%d，Lv.%d 再 +1", unlocks.staffSlots.bonus, unlocks.staffSlots.nextBonusAt)
-                                        or string.format("含等级加成 +%d（已达上限）", unlocks.staffSlots.bonus))
-                                    or (unlocks.staffSlots and unlocks.staffSlots.nextBonusAt
-                                        and string.format("公司 Lv.%d 解锁 +1 工位", unlocks.staffSlots.nextBonusAt)
-                                        or "公司 Lv.5 解锁 +1 工位"),
+                                next = "办公室升级最多拓展至 10 席",
                             }),
                             UnlockRow(UI, COLORS, {
-                                label = "高级试镜",
+                                label = "高潜试镜",
                                 value = (unlocks.audition and unlocks.audition.high and unlocks.audition.high.unlocked) and "已解锁" or "未解锁",
                                 unlocked = unlocks.audition and unlocks.audition.high and unlocks.audition.high.unlocked or false,
                                 next = (unlocks.audition and unlocks.audition.high and unlocks.audition.high.unlocked)
@@ -260,6 +254,15 @@ function M2Pages.OpenCompanyPanel(ctx)
                                 next = unlocks.practiceRooms and unlocks.practiceRooms.nextCapAt
                                     and string.format("公司 Lv.%d 解锁第 %d 间", unlocks.practiceRooms.nextCapAt,
                                         (unlocks.practiceRooms.cap or 1) + 1)
+                                    or "已达最大规模",
+                            }),
+                            UnlockRow(UI, COLORS, {
+                                label = "休息室",
+                                value = string.format("%d 间", unlocks.loungeRooms and unlocks.loungeRooms.cap or 1),
+                                unlocked = unlocks.loungeRooms and unlocks.loungeRooms.cap >= 1,
+                                next = unlocks.loungeRooms and unlocks.loungeRooms.nextCapAt
+                                    and string.format("公司 Lv.%d 解锁第 %d 间", unlocks.loungeRooms.nextCapAt,
+                                        (unlocks.loungeRooms.cap or 1) + 1)
                                     or "已达最大规模",
                             }),
                             UI.Label {

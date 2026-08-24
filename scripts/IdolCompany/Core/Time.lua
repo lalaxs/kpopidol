@@ -81,14 +81,24 @@ function Time.FormatHm(unix)
     return os.date("!%H:%M", shifted)
 end
 
+--- 时长文本：不足 1 小时只显示分钟；1 小时以上显示「X小时」或「X小时Y分」。
 function Time.FormatDuration(seconds)
-    seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+    -- 四舍五入到秒，避免 1/6*3600=599.99… 这类浮点误差把「10分」显示成「9分」
+    seconds = math.max(0, math.floor((tonumber(seconds) or 0) + 0.5))
     local h = math.floor(seconds / 3600)
     local m = math.floor((seconds % 3600) / 60)
-    if h > 0 then
+    if h > 0 and m > 0 then
         return string.format("%d小时%d分", h, m)
     end
+    if h > 0 then
+        return string.format("%d小时", h)
+    end
     return string.format("%d分", m)
+end
+
+--- 小时数 → 时长文本（1/6 → 「10分」，1.5 → 「1小时30分」）。
+function Time.FormatHours(hours)
+    return Time.FormatDuration((tonumber(hours) or 0) * Time.HOUR)
 end
 
 function Time.ClampOfflineDelta(rawDelta)

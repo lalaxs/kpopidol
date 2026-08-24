@@ -440,4 +440,39 @@ function MusicChartService.PlatformRankScore(sim, releaseId, platformId, timeId)
     return 0
 end
 
+--- 公司概况报告用：指定时刻日榜我方作品最高名次摘要（每平台一条）。
+--- 只统计该时刻「已公开」的作品（昨日未公开的新作不计入昨日榜），避免新作“穿越上榜”。
+---@param at number 统计时刻（默认当前时刻）
+function MusicChartService.GetDailySummary(sim, at)
+    local result = {}
+    local now = sim and sim.state and sim.state.now or Time.Now()
+    at = at or now
+    for _, platform in ipairs(PLATFORMS) do
+        local board = BuildBoard(sim, platform, "daily", at)
+        local best
+        for _, entry in ipairs(board) do
+            if entry.me == true and entry.rank and entry.rank <= 100 then
+                if entry.releaseId then
+                    local release = sim.state.releases[entry.releaseId]
+                    -- 昨日尚未公开的作品不计入昨日榜
+                    if release and (release.publishedAt or 0) > at then
+                        -- skip
+                    else
+                        if not best or entry.rank < best.rank then best = entry end
+                    end
+                else
+                    if not best or entry.rank < best.rank then best = entry end
+                end
+            end
+        end
+        result[platform.id] = best and {
+            rank = best.rank,
+            title = best.title,
+            artist = best.artist,
+            isNew = best.isNew == true,
+        } or nil
+    end
+    return result
+end
+
 return MusicChartService

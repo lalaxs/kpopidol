@@ -29,6 +29,8 @@ require("IdolCompany.UI.RoomsPanel")(M2Pages)
 require("IdolCompany.UI.CompanyPanel")(M2Pages)
 require("IdolCompany.UI.RankingBoard")(M2Pages)
 require("IdolCompany.UI.MusicChartBoard")(M2Pages)
+require("IdolCompany.UI.CompanyOverview")(M2Pages)
 require("IdolCompany.UI.WeiboPage")(M2Pages)
+require("IdolCompany.UI.SpeedUpModal")(M2Pages)
 
 return M2Pages

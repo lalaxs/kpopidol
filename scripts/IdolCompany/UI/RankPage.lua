@@ -1691,10 +1691,10 @@ local function BuildDailyBookingBody(ctx, def)
             borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
             children = {
                 UI.Label {
-                    text = string.format("%s · %d小时 · %s · 激情 +%d · 体力 -%d",
+                    text = string.format("%s · %s · %s · 激情 +%d · 体力 -%d",
                         def.scope == "group" and "整团"
                             or (def.scope == "member" and "个人" or "整团/个人"),
-                        def.durationHours or 0,
+                        Time.FormatHours(def.durationHours or 0),
                         (def.fee or 0) > 0 and ("¥" .. FormatNumber(def.fee)) or "免费",
                         def.heat or 0,
                         def.stamina or 0),

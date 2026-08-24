@@ -20,32 +20,83 @@ function M2Pages.BuildRecruit(ctx)
 
     if not active then
         -- 试镜入口：黑色底图上放"开始试镜"按钮（与制作页"制作歌曲"同款），点击后在弹窗中选择三档试镜方式。
+        -- 档位卡牌：横排 3 张，双行 Label 结构（UI.Button 的 nvgText 不支持 \n 换行，会把换行符渲染成方块）；
+        -- 用填充色区分档位层级，不使用描边。
         local function openAuditionModal()
             local unlocks = sim.GetCompanyUnlocks and sim:GetCompanyUnlocks() or nil
-            local tiers = { { id = "normal", variant = "primary" }, { id = "high", variant = "primary" }, { id = "star", variant = "primary" } }
-            local buttons = {}
-            for _, item in ipairs(tiers) do
-                local tier = Catalogs.AUDITION[item.id]
+            local tiers = { "normal", "high", "star" }
+            -- 三档配色：普通（浅粉）→ 高潜（浅紫）→ 星级（深色）
+            local tierTints = {
+                normal = {
+                    bg = COLORS.chip, fg = COLORS.text, feeFg = COLORS.primaryPressed, subFg = COLORS.caption,
+                },
+                high = {
+                    bg = { 232, 226, 255, 255 }, fg = COLORS.lavenderText, feeFg = COLORS.lavenderText, subFg = COLORS.muted,
+                },
+                star = {
+                    bg = COLORS.hero, fg = COLORS.white, feeFg = COLORS.lemon, subFg = COLORS.heroSub,
+                },
+            }
+            local lockedTint = {
+                bg = COLORS.disabled, fg = COLORS.caption, feeFg = COLORS.caption, subFg = COLORS.caption,
+            }
+            local cards = {}
+            for _, tierId in ipairs(tiers) do
+                local tier = Catalogs.AUDITION[tierId]
                 if tier then
-                    local locked = unlocks and unlocks.audition and not unlocks.audition[item.id].unlocked
-                    local requireLevel = tier.unlockLevel or 1
-                    local text = locked
-                        and string.format("%s\n公司 Lv.%d 解锁", tier.label, requireLevel)
-                        or string.format("%s\n花费 %d 星光", tier.label, tonumber(tier.starFee) or 0)
-                    table.insert(buttons, UI.Button {
-                        text = text,
-                        variant = item.variant,
-                        disabled = locked,
-                        width = "100%",
-                        height = 64,
-                        fontSize = 12,
-                        borderRadius = 18,
-                        borderWidth = 0,
-                        onClick = function()
-                            local ok = run("StartAudition", { tier = item.id })
+                    local unlockInfo = unlocks and unlocks.audition and unlocks.audition[tierId]
+                    local locked = unlockInfo and not unlockInfo.unlocked
+                    local requireLevel = (unlockInfo and unlockInfo.requireLevel) or (tier.unlockLevel or 1)
+                    local starFee = tonumber(tier.starFee) or 0
+                    local rarePct = math.floor((tonumber(tier.rareChance) or 0) * 100)
+                    local tint = locked and lockedTint or (tierTints[tierId] or tierTints.normal)
+                    table.insert(cards, UI.Panel {
+                        flexGrow = 1,
+                        flexBasis = 0,
+                        height = 252,
+                        flexShrink = 0,
+                        alignItems = "center",
+                        justifyContent = "center",
+                        gap = 9,
+                        borderRadius = 20,
+                        backgroundColor = tint.bg,
+                        boxShadow = locked and nil or PANEL_SHADOW,
+                        onClick = locked and nil or function()
+                            local ok = run("StartAudition", { tier = tierId })
                             if ok and ctx.CloseModal then ctx.CloseModal() end
                             if ok and ctx.Rebuild then ctx.Rebuild() end
                         end,
+                        children = {
+                            -- 档位名
+                            UI.Label {
+                                text = tier.label,
+                                fontSize = 17,
+                                fontWeight = "bold",
+                                fontColor = tint.fg,
+                                maxLines = 1,
+                            },
+                            -- 花费 / 锁定提示
+                            locked and UI.Label {
+                                text = string.format("Lv.%d 解锁", requireLevel),
+                                fontSize = 11,
+                                fontWeight = "bold",
+                                fontColor = COLORS.caption,
+                                maxLines = 1,
+                            } or UI.Label {
+                                text = string.format("花费 %d 星光", starFee),
+                                fontSize = 13,
+                                fontWeight = "bold",
+                                fontColor = tint.feeFg,
+                                maxLines = 1,
+                            },
+                            -- 稀有率
+                            UI.Label {
+                                text = string.format("稀有率 %d%%", rarePct),
+                                fontSize = 11,
+                                fontColor = tint.subFg,
+                                maxLines = 1,
+                            },
+                        },
                     })
                 end
             end
@@ -54,10 +105,24 @@ function M2Pages.BuildRecruit(ctx)
                     key = "audition_choose",
                     title = "选择试镜方式",
                     subtitle = "试镜发掘更多练习生。高潜/星级试镜随公司等级解锁。",
+                    -- 竖屏比例固定高度：比内容略高一点，底部留少量空隙
+                    modalSize = "md",
+                    modalFit = "portrait",
+                    modalHeightRatio = 0.46,
+                    contentPadding = { 16, 16, 20, 16 },
+                    contentGap = 12,
                     body = function()
                         return UI.Panel {
-                            gap = 8,
-                            children = buttons,
+                            flexGrow = 1,
+                            justifyContent = "center",
+                            children = {
+                                UI.Panel {
+                                    flexDirection = "row",
+                                    alignItems = "stretch",
+                                    gap = 8,
+                                    children = cards,
+                                },
+                            },
                         }
                     end,
                 })

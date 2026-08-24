@@ -11,12 +11,14 @@ CompanyProtocol.EVENTS = {
     LEADERBOARD_REQUEST = "IdolCompanyLeaderboardRequest",
     LEADERBOARD_RESPONSE = "IdolCompanyLeaderboardResponse",
     SESSION_REPLACED = "IdolCompanySessionReplaced",
+    SESSION_REPLACED_ACK = "IdolCompanySessionReplacedAck",
 }
 
 CompanyProtocol.SERVER_EVENTS = {
     CompanyProtocol.EVENTS.CLIENT_READY,
     CompanyProtocol.EVENTS.COMMAND_REQUEST,
     CompanyProtocol.EVENTS.LEADERBOARD_REQUEST,
+    CompanyProtocol.EVENTS.SESSION_REPLACED_ACK,
 }
 
 CompanyProtocol.CLIENT_EVENTS = {
@@ -63,6 +65,17 @@ local function Number(value, label, minimum, maximum, required)
         return false, (label or "数值") .. "无效"
     end
     return true, number
+end
+
+-- 练习/休息时长档位（小时）：10分/30分/1小时/2小时/4小时
+local SUPPORTED_TRAIN_HOURS = { 1/6, 1/2, 1, 2, 4 }
+local function IsSupportedHours(hours)
+    local target = tonumber(hours)
+    if not target then return false end
+    for _, h in ipairs(SUPPORTED_TRAIN_HOURS) do
+        if math.abs(h - target) < 1e-6 then return true end
+    end
+    return false
 end
 
 local function StringArray(value, label, minimum, maximum)
@@ -202,7 +215,8 @@ end
 local function NormalizeAudition(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
     local tier = params.tier
-    if tier ~= "normal" and tier ~= "high" then return false, "试镜档位无效" end
+    -- 三档试镜：普通 / 高潜 / 星级（与 Catalogs.AUDITION 档位 id 保持一致）
+    if tier ~= "normal" and tier ~= "high" and tier ~= "star" then return false, "试镜档位无效" end
     return true, { tier = tier }
 end
 
@@ -390,9 +404,9 @@ local function NormalizePractice(params)
     local intensity = BoundedString(params.intensity or "", 16)
     local roomOk, roomId = Id(params.roomId or "practice_1", "房间", true)
     if not roomOk then return false, roomId end
-    local hoursOk, hours = Number(params.hours, "时长", 1, 8, true)
-    if not hoursOk or (hours ~= 1 and hours ~= 2 and hours ~= 4 and hours ~= 6 and hours ~= 8) then
-        return false, "练习时长须为 1/2/4/6/8 小时"
+    local hoursOk, hours = Number(params.hours, "时长", 0.05, 8, true)
+    if not hoursOk or not IsSupportedHours(hours) then
+        return false, "练习时长须为 10分/30分/1小时/2小时/4小时"
     end
     if not target or target == "" or not intensity or intensity == "" then return false, "练习参数不完整" end
     local out = { target = target, intensity = intensity, roomId = roomId, hours = hours }
@@ -418,12 +432,17 @@ local function NormalizeRest(params)
     end
     local roomOk, roomId = Id(params.roomId or "lounge", "房间", true)
     if not roomOk then return false, roomId end
-    local hoursOk, hours = Number(params.hours, "时长", 1, 8, true)
-    if not hoursOk or (hours ~= 1 and hours ~= 2 and hours ~= 4 and hours ~= 6 and hours ~= 8) then
-        return false, "休息时长须为 1/2/4/6/8 小时"
+    local hoursOk, hours = Number(params.hours, "时长", 0.05, 8, true)
+    if not hoursOk or not IsSupportedHours(hours) then
+        return false, "休息时长须为 10分/30分/1小时/2小时/4小时"
     end
     out.roomId = roomId
     out.hours = hours
+    local method = BoundedString(params.method or "stamina", 16)
+    if method ~= "stamina" and method ~= "mood" and method ~= "health" then
+        return false, "休息方式无效"
+    end
+    out.method = method
     return true, out
 end
 
@@ -598,26 +617,79 @@ local function NormalizeDebugLevel(params)
     return true, out
 end
 
-local ROOM_IDS = { office = true, practice = true, studio = true, lounge = true, classroom = true }
+local function IsRoomId(roomId)
+    return roomId == "office" or roomId == "practice" or roomId == "studio" or roomId == "lounge" or roomId == "classroom"
+        or (type(roomId) == "string" and (roomId:find("^practice_") or roomId:find("^lounge_")))
+end
 
 local function NormalizePlaceDecor(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
     local roomId = type(params.roomId) == "string" and params.roomId or nil
-    if not roomId or not ROOM_IDS[roomId] then return false, "房间无效" end
-    local slotOk, slotId = Id(params.slotId, "槽位", true)
-    if not slotOk then return false, slotId end
+    if not roomId or not IsRoomId(roomId) then return false, "房间无效" end
+    local zone = type(params.zone) == "string" and params.zone or nil
+    if not zone or (zone ~= "wallpaper" and zone ~= "floor" and zone ~= "wall" and zone ~= "floor_item") then return false, "区域无效" end
     local itemOk, itemId = Id(params.itemId, "装饰", true)
     if not itemOk then return false, itemId end
-    return true, { roomId = roomId, slotId = slotId, itemId = itemId }
+    local out = { roomId = roomId, zone = zone, itemId = itemId }
+    -- 自由摆放（wall / floor_item）需要归一化坐标；墙纸/地面整面铺贴无需坐标
+    if params.x ~= nil then
+        local x = tonumber(params.x)
+        if not x or x < 0 or x > 1 then return false, "位置无效" end
+        out.x = x
+    end
+    if params.y ~= nil then
+        local y = tonumber(params.y)
+        if not y or y < 0 or y > 1 then return false, "位置无效" end
+        out.y = y
+    end
+    return true, out
 end
 
 local function NormalizeRemoveDecor(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
     local roomId = type(params.roomId) == "string" and params.roomId or nil
-    if not roomId or not ROOM_IDS[roomId] then return false, "房间无效" end
-    local slotOk, slotId = Id(params.slotId, "槽位", true)
-    if not slotOk then return false, slotId end
-    return true, { roomId = roomId, slotId = slotId }
+    if not roomId or not IsRoomId(roomId) then return false, "房间无效" end
+    local zone = type(params.zone) == "string" and params.zone or nil
+    if not zone or (zone ~= "wallpaper" and zone ~= "floor" and zone ~= "wall" and zone ~= "floor_item") then return false, "区域无效" end
+    local itemOk, itemId = Id(params.itemId, "装饰", true)
+    if not itemOk then return false, itemId end
+    return true, { roomId = roomId, zone = zone, itemId = itemId }
+end
+
+local SPEED_UP_TARGET_TYPES = {
+    song_produce = true,
+    album_assemble = true,
+    practice = true,
+    recording = true,
+    mv_shooting = true,
+}
+
+local function NormalizeUseSpeedUpItems(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local targetType = BoundedString(params.targetType or "", 24)
+    if not SPEED_UP_TARGET_TYPES[targetType] then return false, "加速目标无效" end
+    local targetOk, targetId = Id(params.targetId, "目标", true)
+    if not targetOk then return false, targetId end
+    if type(params.items) ~= "table" or next(params.items) == nil then return false, "请选择加速券" end
+    local items, count = {}, 0
+    for itemId, number in pairs(params.items) do
+        local itemName = BoundedString(itemId, 24)
+        if not itemName or itemName == "" then return false, "加速券无效" end
+        local countOk, value = Number(number, "数量", 1, 999, true)
+        if not countOk then return false, value end
+        if items[itemName] then return false, "加速券不能重复" end
+        items[itemName] = math.floor(value)
+        count = count + 1
+        if count > 8 then return false, "加速券种类过多" end
+    end
+    return true, { targetType = targetType, targetId = targetId, items = items }
+end
+
+local function NormalizeDebugSpeedUpItems(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local countOk, count = Number(params.count or 10, "数量", 1, 999, true)
+    if not countOk then return false, count end
+    return true, { count = math.floor(count) }
 end
 
 local COMMANDS = {
@@ -636,6 +708,7 @@ local COMMANDS = {
     DebugFinishMusicVideo = { method = "DebugFinishMusicVideo", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
     DebugFinishSongProduction = { method = "DebugFinishSongProduction", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
     DebugSetCompanyLevel = { method = "DebugSetCompanyLevel", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugLevel },
+    DebugMaxEverything = { method = "DebugMaxEverything", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
     DebugSettleShow = { method = "DebugSettleShow", localAllowed = true, remoteAllowed = true, normalize = function(params)
         if type(params) ~= "table" then return false, "参数格式错误" end
         local out = {}
@@ -746,6 +819,7 @@ local COMMANDS = {
     StartRest = { method = "StartRest", localAllowed = true, remoteAllowed = true, normalize = NormalizeRest },
     CancelSchedule = { method = "CancelSchedule", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("scheduleId", "日程") },
     ExpandPracticeRoom = { method = "ExpandPracticeRoom", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    ExpandLoungeRoom = { method = "ExpandLoungeRoom", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
     UpgradeRoom = { method = "UpgradeRoom", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("roomId", "房间") },
     PlaceDecor = { method = "PlaceDecor", localAllowed = true, remoteAllowed = true, normalize = NormalizePlaceDecor },
     RemoveDecor = { method = "RemoveDecor", localAllowed = true, remoteAllowed = true, normalize = NormalizeRemoveDecor },
@@ -764,6 +838,10 @@ local COMMANDS = {
     StartSongProduction = { method = "StartSongProduction", localAllowed = true, remoteAllowed = true, normalize = NormalizeSongProduction },
     StartRecording = { method = "StartRecording", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
     StartMusicVideo = { method = "StartMusicVideo", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
+
+    -- 加速道具（加速券）：挂机任务加速 + 调试发放（不支持资金购买）
+    UseSpeedUpItems = { method = "UseSpeedUpItems", localAllowed = true, remoteAllowed = true, normalize = NormalizeUseSpeedUpItems },
+    DebugAddSpeedUpItems = { method = "DebugAddSpeedUpItems", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugSpeedUpItems },
 }
 
 function CompanyProtocol.RegisterServerEvents()
@@ -859,8 +937,23 @@ function CompanyProtocol.SanitizeProfile(profile)
     }
     local sourceAppearance = manager and type(manager.appearance) == "table" and manager.appearance or {}
     for _, key in ipairs(allowedAppearance) do
-        local value = BoundedString(sourceAppearance[key], 64)
-        if value then appearance[key] = value end
+        local value = sourceAppearance[key]
+        if type(value) == "table" then
+            -- 颜色字段是 RGBA table（如 {255, 128, 64, 255}）：必须保留，cjson 会序列化为数组。
+            -- 此前误用 BoundedString 把颜色表转成 nil，导致服务器回传的形象丢失全部颜色。
+            local r, g, b = tonumber(value[1]), tonumber(value[2]), tonumber(value[3])
+            if r ~= nil and g ~= nil and b ~= nil then
+                appearance[key] = {
+                    math.max(0, math.min(255, math.floor(r))),
+                    math.max(0, math.min(255, math.floor(g))),
+                    math.max(0, math.min(255, math.floor(b))),
+                    math.max(0, math.min(255, math.floor(tonumber(value[4]) or 255))),
+                }
+            end
+        else
+            local s = BoundedString(value, 64)
+            if s then appearance[key] = s end
+        end
     end
     appearance.name = managerName
     return {

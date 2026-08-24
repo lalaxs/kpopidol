@@ -14,7 +14,8 @@ function RoomInteraction:CanDrag()
     local page = self.deps.GetActivePage()
     local room = self.deps.GetActiveRoom()
     return (page == "rooms" or page == "lobby")
-        and (room == "office" or room == "practice" or room == "classroom" or room == "lounge" or room == "studio")
+        and (room == "office" or room == "classroom" or room == "studio"
+            or (type(room) == "string" and (room:find("^practice_") or room:find("^lounge_"))))
 end
 
 function RoomInteraction:GetDragContext(physicalX, physicalY)

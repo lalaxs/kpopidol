@@ -14,6 +14,7 @@
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Schema = require("IdolCompany.Data.Schema")
 local MathUtil = require("IdolCompany.Core.MathUtil")
+local Time = require("IdolCompany.Core.Time")
 local Shared = require("IdolCompany.Domain.Shared")
 local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
 local DecorService = require("IdolCompany.Domain.DecorService")
@@ -37,12 +38,21 @@ function RoomService.NormalizeState(sim)
     return state.rooms
 end
 
---- 子房间 id（practice_1/practice_2…）归一为设施主键（practice）
+--- 子房间 id（practice_1/practice_2… / lounge_1/lounge_2…）归一为设施主键。
 local function ResolveRoomKey(roomId)
     if type(roomId) == "string" and roomId:find("^practice_") then
         return "practice"
     end
+    if type(roomId) == "string" and roomId:find("^lounge_") then
+        return "lounge"
+    end
     return roomId
+end
+
+local function RoomLabel(roomId)
+    local key = ResolveRoomKey(roomId)
+    local suffix = type(roomId) == "string" and roomId:match("_(%d+)$")
+    return (RoomService.ROOM_LABELS[key] or key) .. (suffix and (" " .. suffix) or "")
 end
 
 --- 当前房间等级（1~max）
@@ -88,15 +98,17 @@ function RoomService.GetRoomGainMul(state, roomId)
     return mul * DecorService.GetGainMul(state, roomId, kind)
 end
 
---- 房间允许的时长列表（hours = {1,2,4,...}）
+--- 房间允许的时长列表（hours = {1/6,1/2,1,...}，单位小时）
 function RoomService.GetAllowedHours(state, roomId)
     local def = RoomService.GetRoomDef(state, roomId)
-    return def and def.hours or { 1, 2, 4 }
+    return def and def.hours or { 1/6, 1/2, 1 }
 end
 
 function RoomService.IsHourAllowed(state, roomId, hours)
+    local target = tonumber(hours)
+    if not target then return false end
     for _, h in ipairs(RoomService.GetAllowedHours(state, roomId)) do
-        if h == hours then return true end
+        if math.abs(tonumber(h) - target) < 1e-6 then return true end
     end
     return false
 end
@@ -109,9 +121,9 @@ end
 
 -- ===== 休息室：恢复效率 =====
 
-function RoomService.GetLoungeRecoverMul(state)
-    local def = RoomService.GetRoomDef(state, "lounge")
-    return (tonumber(def.recoverMul) or 1) * DecorService.GetGainMul(state, "lounge", "recover")
+function RoomService.GetLoungeRecoverMul(state, roomId)
+    local def = RoomService.GetRoomDef(state, roomId or "lounge")
+    return (tonumber(def.recoverMul) or 1) * DecorService.GetGainMul(state, roomId or "lounge", "recover")
 end
 
 -- ===== 制作室：录音 / MV =====
@@ -153,9 +165,9 @@ end
 local function FormatHours(hours)
     local parts = {}
     for _, h in ipairs(hours) do
-        table.insert(parts, tostring(h))
+        table.insert(parts, Time.FormatHours(h))
     end
-    return table.concat(parts, "/") .. " 小时"
+    return table.concat(parts, " / ")
 end
 
 local function FormatMul(mul)
@@ -164,16 +176,17 @@ end
 
 --- 升级效果对比行（当前 vs 下一级），供升级弹窗展示
 local function BuildEffectRows(roomId, def, nextDef)
+    local roomKey = ResolveRoomKey(roomId)
     local rows = {}
     local function add(label, currentText, nextText)
         table.insert(rows, { label = label, current = currentText, next = nextText })
     end
-    if roomId == "office" then
+    if roomKey == "office" then
         add("组合数量上限", tostring(def.groupCap), tostring(nextDef.groupCap))
         add("员工工位", tostring(def.staffSlots), tostring(nextDef.staffSlots))
         add("偶像在册上限", tostring(def.idolCap), tostring(nextDef.idolCap))
         add("同时制作队列", tostring(def.produceSlots), tostring(nextDef.produceSlots))
-    elseif roomId == "practice" then
+    elseif roomKey == "practice" then
         add("训练收益", FormatMul(def.gainMul), FormatMul(nextDef.gainMul))
         add("可训练时长", FormatHours(def.hours), FormatHours(nextDef.hours))
         add("单间容量", tostring(def.capacity) .. " 人", tostring(nextDef.capacity) .. " 人")
@@ -183,7 +196,7 @@ local function BuildEffectRows(roomId, def, nextDef)
         add("MV 时长", FormatMul(def.mvMul), FormatMul(nextDef.mvMul))
         add("同时录音", tostring(def.recordTracks) .. " 首", tostring(nextDef.recordTracks) .. " 首")
         add("同时拍 MV", tostring(def.mvSlots) .. " 首", tostring(nextDef.mvSlots) .. " 首")
-    elseif roomId == "lounge" then
+    elseif roomKey == "lounge" then
         add("恢复效率", FormatMul(def.recoverMul), FormatMul(nextDef.recoverMul))
         add("可休息时长", FormatHours(def.hours), FormatHours(nextDef.hours))
         add("容量", tostring(def.capacity) .. " 人", tostring(nextDef.capacity) .. " 人")
@@ -199,18 +212,19 @@ end
 function RoomService.GetUpgradeInfo(sim, roomId)
     local state = sim and (sim.state or sim)
     if not state then return nil end
-    local config = Catalogs.RoomLevelConfig(roomId)
+    local roomKey = ResolveRoomKey(roomId)
+    local config = Catalogs.RoomLevelConfig(roomKey)
     if not config then return nil end
     local rooms = RoomService.NormalizeState(state)
     local level = RoomService.GetRoomLevel(state, roomId)
     local def = Catalogs.RoomLevelDef(roomId, level)
     local isMax = level >= config.maxLevel
-    local nextDef = isMax and nil or Catalogs.RoomLevelDef(roomId, level + 1)
+    local nextDef = not isMax and Catalogs.RoomLevelDef(roomId, level + 1) or nil
     local companyLevel = CompanyGrowthService.NormalizeState({ state = state }).level
     local cash = (state.resources and state.resources.cash) or 0
     return {
         roomId = roomId,
-        label = RoomService.ROOM_LABELS[roomId] or roomId,
+        label = RoomLabel(roomId),
         level = def.level,
         maxLevel = config.maxLevel,
         isMax = isMax,
@@ -229,11 +243,12 @@ end
 function RoomService.GetRoomInfo(sim, roomId)
     local state = sim and (sim.state or sim)
     if not state then return nil end
-    local config = Catalogs.RoomLevelConfig(roomId)
+    local roomKey = ResolveRoomKey(roomId)
+    local config = Catalogs.RoomLevelConfig(roomKey)
     local level = RoomService.GetRoomLevel(state, roomId)
     return {
         roomId = roomId,
-        label = RoomService.ROOM_LABELS[roomId] or roomId,
+        label = RoomLabel(roomId),
         level = level,
         maxLevel = config and config.maxLevel or 1,
         isMax = level >= (config and config.maxLevel or 1),
@@ -244,7 +259,8 @@ end
 function RoomService.UpgradeRoom(sim, payload)
     payload = payload or {}
     local roomId = payload.roomId
-    if not Catalogs.RoomLevelConfig(roomId) then
+    local roomKey = ResolveRoomKey(roomId)
+    if not Catalogs.RoomLevelConfig(roomKey) then
         return Shared.Fail("未知房间")
     end
     local info = RoomService.GetUpgradeInfo(sim, roomId)
@@ -261,7 +277,7 @@ function RoomService.UpgradeRoom(sim, payload)
     end
     local rooms = RoomService.NormalizeState(sim)
     sim.state.resources.cash = sim.state.resources.cash - info.fee
-    rooms[roomId].level = info.nextLevel
+    rooms[roomKey].level = info.nextLevel
     Shared.PushNotice(sim.state, string.format("%s升至 Lv.%d 级", info.label, info.nextLevel))
     sim:_SyncLegacyViews()
     return Shared.Ok("升级成功", {

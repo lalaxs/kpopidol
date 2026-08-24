@@ -17,18 +17,17 @@ local function GetNetworkScene()
     return networkScene_
 end
 
--- 模块级强引用服务器连接：会话 Stop()/重建期间保活连接对象，
--- 即使 network:GetServerConnection() 短暂返回 nil，只要底层连接仍存活就能继续复用握手。
+-- 获取当前服务器连接。只信任 network:GetServerConnection() 返回的活跃连接；
+-- 断线后缓存连接可能已被引擎释放（C++ 对象销毁），对其调用任何方法（如 IsConnected）
+-- 都会访问已释放内存，触发 WASM 层 "function signature mismatch" 崩溃（挂机长跑断线后必现）。
+-- 连接恢复后由 ServerReady 事件或轮询重试重新获取。
 local function GetServerConnection()
     local connection = network:GetServerConnection()
     if connection then
         networkConnection_ = connection
         return connection
     end
-    local cached = networkConnection_
-    if cached and cached:IsConnected() then
-        return cached
-    end
+    networkConnection_ = nil
     return nil
 end
 
@@ -52,6 +51,8 @@ function RemoteCompanySession.New()
     self.elapsed = 0
     self.retryPending = false
     self.replaced = false
+    self.transportState = "idle"
+    self.transportGeneration = 0
     self.profile = nil
     self.started = false
     return self
@@ -74,19 +75,23 @@ function RemoteCompanySession:NotifyStatus(status, message)
 end
 
 function RemoteCompanySession:SendReady()
-    if self.replaced then return false end
-    self.connection = GetServerConnection()
-    if not self.connection then
+    if self.replaced or not self.started or self.transportState == "closed"
+        or self.transportState == "stopped" then return false end
+    self.transportState = "connecting"
+    local connection = GetServerConnection()
+    self.connection = connection
+    if not connection then
         self.retryPending = true
         self:NotifyStatus("unavailable", "尚未连接经营服务器，将自动重试。")
         return false
     end
-    self.connection.scene = self.scene
+    connection.scene = self.scene
     local eventData = VariantMap()
     eventData["ProtocolVersion"] = Variant(CompanyProtocol.VERSION)
     eventData["Profile"] = Variant(cjson.encode(CompanyProtocol.SanitizeProfile(self.profile)))
-    self.connection:SendRemoteEvent(CompanyProtocol.EVENTS.CLIENT_READY, true, eventData)
+    connection:SendRemoteEvent(CompanyProtocol.EVENTS.CLIENT_READY, true, eventData)
     self.retryPending = false
+    self.transportState = "ready"
     self:NotifyStatus("connecting", "正在同步服务器权威经营状态。")
     return true
 end
@@ -110,8 +115,14 @@ function RemoteCompanySession:Start(profile)
     end)
     SubscribeToEvent("ServerDisconnected", function()
         if not self.started then return end
+        local wasEstablished = self.ready or self.serverUserId ~= nil or self.sessionEpoch ~= nil
+        self.transportGeneration = self.transportGeneration + 1
+        self.transportState = "closed"
         self.connection = nil
         self.ready = false
+        print("[NETWORK] ServerDisconnected replaced=" .. tostring(self.replaced)
+            .. " established=" .. tostring(wasEstablished)
+            .. " userId=" .. tostring(self.serverUserId))
         if self.sessionEpoch then
             self.retiredSessionEpochs[self.sessionEpoch] = true
         end
@@ -120,6 +131,10 @@ function RemoteCompanySession:Start(profile)
         self.lastRevision = -1
         if self.replaced then
             self:NotifyStatus("replaced", "该账号已在其他设备登录，当前会话已退出。")
+            return
+        end
+        if wasEstablished then
+            self:EnterReplacedState("该账号已在其他设备登录，当前会话已退出。")
             return
         end
         self.retryPending = true
@@ -134,14 +149,19 @@ function RemoteCompanySession:Start(profile)
     end)
     SubscribeToEvent("Update", function(_, eventData)
         if not self.started then return end
-        local delta = eventData:GetFloat("TimeStep")
-        self.elapsed = self.elapsed + delta
-        if not self.ready and (self.retryPending or not self.connection) then
-            self.retryElapsed = self.retryElapsed + delta
-            if self.retryElapsed >= 2 then
-                self.retryElapsed = 0
-                self:SendReady()
+        local ok, err = pcall(function()
+            local delta = eventData:GetFloat("TimeStep")
+            self.elapsed = self.elapsed + delta
+            if not self.ready and (self.retryPending or not self.connection) then
+                self.retryElapsed = self.retryElapsed + delta
+                if self.retryElapsed >= 2 then
+                    self.retryElapsed = 0
+                    self:SendReady()
+                end
             end
+        end)
+        if not ok then
+            print("[NETWORK] 连接维护回调异常：" .. tostring(err))
         end
     end)
 
@@ -150,6 +170,8 @@ function RemoteCompanySession:Start(profile)
 end
 
 function RemoteCompanySession:Stop()
+    self.transportGeneration = self.transportGeneration + 1
+    self.transportState = "stopped"
     self.started = false
     self.ready = false
     self.retryPending = false
@@ -175,7 +197,9 @@ end
 
 function RemoteCompanySession:Execute(command, callback, ...)
     if self.replaced then return false, "该账号已在其他设备登录，当前会话已退出。" end
-    if not self:IsReady() then return false, "经营服务器尚未就绪。" end
+    local connection = GetServerConnection()
+    if not connection or not self.ready then return false, "经营服务器尚未就绪。" end
+    self.connection = connection
     if not CompanyProtocol.IsRemoteCommandAllowed(command) then return false, "该经营命令不可在线提交。" end
     local args = { ... }
     if #args > 1 or (#args == 1 and type(args[1]) ~= "table") then
@@ -189,15 +213,17 @@ function RemoteCompanySession:Execute(command, callback, ...)
     payload.requestId = requestId
     local eventData = VariantMap()
     eventData["Request"] = Variant(cjson.encode(payload))
-    self.connection:SendRemoteEvent(CompanyProtocol.EVENTS.COMMAND_REQUEST, true, eventData)
+    connection:SendRemoteEvent(CompanyProtocol.EVENTS.COMMAND_REQUEST, true, eventData)
     return true, "命令已提交。"
 end
 
 function RemoteCompanySession:RequestLeaderboard()
-    if not self:IsReady() then return false end
+    local connection = GetServerConnection()
+    if self.replaced or not connection or not self.ready then return false end
+    self.connection = connection
     local eventData = VariantMap()
     eventData["SeasonId"] = Variant(CompanyProtocol.SEASON_ID)
-    self.connection:SendRemoteEvent(CompanyProtocol.EVENTS.LEADERBOARD_REQUEST, true, eventData)
+    connection:SendRemoteEvent(CompanyProtocol.EVENTS.LEADERBOARD_REQUEST, true, eventData)
     return true
 end
 
@@ -239,16 +265,21 @@ function RemoteCompanySession:HandleStateSnapshot(eventData)
     self.ready = true
     self.retryPending = false
     self:NotifyStatus("ready", "服务器权威经营状态已同步。")
-    if self.stateListener then self.stateListener(snapshot) end
+    if self.stateListener then
+        local okL, errL = pcall(self.stateListener, snapshot)
+        if not okL then
+            print("[NETWORK] 状态快照处理失败：" .. tostring(errL))
+        end
+    end
 end
 
-function RemoteCompanySession:HandleSessionReplaced(eventData)
-    local message = "该账号已在其他设备登录，当前会话已退出。"
-    local encoded = eventData:GetString("Notice")
-    local ok, notice = pcall(cjson.decode, encoded)
-    if ok and type(notice) == "table" and type(notice.message) == "string" and notice.message ~= "" then
-        message = notice.message
-    end
+function RemoteCompanySession:HandleTransportDisconnected(eventData)
+    print("[NETWORK] transport disconnected")
+end
+
+function RemoteCompanySession:EnterReplacedState(message)
+    if self.replaced then return end
+    print("[NETWORK] EnterReplacedState：" .. tostring(message))
     self.replaced = true
     self.connection = nil
     self.ready = false
@@ -264,6 +295,16 @@ function RemoteCompanySession:HandleSessionReplaced(eventData)
     end
     self.pending = {}
     self:NotifyStatus("replaced", message)
+end
+
+function RemoteCompanySession:HandleSessionReplaced(eventData)
+    local message = "该账号已在其他设备登录，当前会话已退出。"
+    local encoded = eventData:GetString("Notice")
+    local ok, notice = pcall(cjson.decode, encoded)
+    if ok and type(notice) == "table" and type(notice.message) == "string" and notice.message ~= "" then
+        message = notice.message
+    end
+    self:EnterReplacedState(message)
 end
 
 function RemoteCompanySession:HandleLeaderboardResponse(eventData)

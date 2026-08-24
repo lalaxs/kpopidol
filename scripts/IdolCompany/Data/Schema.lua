@@ -19,21 +19,39 @@ local function RandomPersonality()
     return Pick(Catalogs.PERSONALITIES).id
 end
 
+-- 天赋池：从 Catalogs.TRAITS 动态构建（稀有/普通分开），后续加标签无需改动此处
+local function BuildTraitPools()
+    local normal, rare = {}, {}
+    for id, def in pairs(Catalogs.TRAITS) do
+        if def.rare then
+            table.insert(rare, id)
+        else
+            table.insert(normal, id)
+        end
+    end
+    return normal, rare
+end
+
+local NORMAL_TRAIT_POOL, RARE_TRAIT_POOL = BuildTraitPools()
+
+-- 稀有率：基础 25%，随试镜档位 rareChance 提升（普通 0.31 / 高潜 0.44 / 星级 0.55）
+local function RollTraitId(rareChance)
+    local rareOdds = 0.25 + (tonumber(rareChance) or 0.12) * 0.5
+    if math.random() < rareOdds and #RARE_TRAIT_POOL > 0 then
+        return RARE_TRAIT_POOL[math.random(1, #RARE_TRAIT_POOL)]
+    end
+    return NORMAL_TRAIT_POOL[math.random(1, #NORMAL_TRAIT_POOL)]
+end
+
 local function RollTraits(rareChance)
-    local pool = { "stage_monster", "fragile", "everyman", "diehard" }
     local traits = {}
-    local first = pool[math.random(1, #pool)]
-    table.insert(traits, first)
+    table.insert(traits, RollTraitId(rareChance))
     if math.random() < 0.35 then
         local second
         repeat
-            second = pool[math.random(1, #pool)]
-        until second ~= first
+            second = RollTraitId(rareChance)
+        until second ~= traits[1]
         table.insert(traits, second)
-    end
-    -- rareChance 影响是否倾向稀有特质（简化：高潜时替换第一个为稀有）
-    if math.random() < (rareChance or 0.12) then
-        traits[1] = math.random() < 0.5 and "stage_monster" or "diehard"
     end
     return traits
 end
@@ -131,7 +149,7 @@ function Schema.StaffExpToNext(level)
 end
 
 function Schema.StaffInspirationPerHour(staff)
-    return Catalogs.StaffInspirationPerHour(staff and staff.level or 1)
+    return Catalogs.StaffInspirationPerHour(staff)
 end
 
 function Schema.StaffDailyTagLimit(staff)
@@ -227,7 +245,18 @@ function Schema.NormalizeRooms(state)
     end
     local practice = state.rooms.practice
     if type(practice.rooms) ~= "table" or #practice.rooms == 0 then
-        practice.rooms = { { id = "practice_1", capacity = 6, teacherId = nil } }
+        practice.rooms = { { id = "practice_1", capacity = 6, teacherId = nil, decor = {} } }
+    end
+    local lounge = state.rooms.lounge
+    if type(lounge.rooms) ~= "table" or #lounge.rooms == 0 then
+        lounge.rooms = { { id = "lounge_1", capacity = 6, decor = lounge.decor or {} } }
+        lounge.decor = {}
+    end
+    for _, room in ipairs(practice.rooms) do
+        room.decor = type(room.decor) == "table" and room.decor or {}
+    end
+    for _, room in ipairs(lounge.rooms) do
+        room.decor = type(room.decor) == "table" and room.decor or {}
     end
 end
 
@@ -247,7 +276,22 @@ function Schema.CreateIdol(options)
     local traits = options.traits or RollTraits(options.rareChance or 0.12)
     local signingFee, dailySalary = Schema.CalcIdolSalary(stats, traits)
     local gender = options.gender or (math.random() < 0.55 and "F" or "M")
-    local name = options.name or (Pick(Catalogs.LAST_NAMES) .. Pick(Catalogs.FIRST_NAMES))
+    -- 试镜/招募角色名字：45% 取单字名（两字姓名），55% 取双字艺名（三字姓名）
+    -- 传入 usedNames（名字集合）时自动避让重名；尝试上限防止名字空间耗尽时死循环
+    local name = options.name
+    if not name then
+        local used = options.usedNames
+        local attempts = 0
+        repeat
+            if math.random() < 0.45 then
+                local singlePool = (gender == "M" or gender == "male") and Catalogs.IDOL_MALE_SINGLE_NAMES or Catalogs.IDOL_FEMALE_SINGLE_NAMES
+                name = Pick(Catalogs.LAST_NAMES) .. Pick(singlePool)
+            else
+                name = Pick(Catalogs.LAST_NAMES) .. Pick(Catalogs.FIRST_NAMES)
+            end
+            attempts = attempts + 1
+        until (not used) or (not used[name]) or attempts >= 30
+    end
     local appearanceGender = (gender == "M" or gender == "male") and "male" or "female"
     local appearance = options.appearance
         or CharacterEditor.CreateRandomAppearance(name, appearanceGender)
@@ -301,10 +345,30 @@ function Schema.CreateStaff(job, options)
         lyric = roll(primary == "lyric"),
     }, job, { ensurePrimary = true })
     local level = options.level or 1
+    -- 员工名字：约 15% 概率生成韩式姓名（金智秀 / 朴敏浩），其余用中式自然名
+    -- 传入 usedNames（名字集合）时自动避让重名；尝试上限防止名字空间耗尽时死循环
+    local gender = options.gender or (math.random() < 0.5 and "M" or "F")
+    local name = options.name
+    if not name then
+        local used = options.usedNames
+        local attempts = 0
+        repeat
+            if math.random() < 0.15 then
+                local kPool = (gender == "M") and Catalogs.STAFF_KOREAN_MALE_NAMES or Catalogs.STAFF_KOREAN_FEMALE_NAMES
+                name = Pick(Catalogs.STAFF_KOREAN_LAST_NAMES) .. Pick(kPool)
+            else
+                -- 中式名：单字名权重 45%（两字姓名），双字名 55%（三字姓名）
+                local singlePool = (gender == "M") and Catalogs.STAFF_MALE_SINGLE_NAMES or Catalogs.STAFF_FEMALE_SINGLE_NAMES
+                local doublePool = (gender == "M") and Catalogs.STAFF_MALE_NAMES or Catalogs.STAFF_FEMALE_NAMES
+                local givenPool = (math.random() < 0.45) and singlePool or doublePool
+                name = Pick(Catalogs.LAST_NAMES) .. Pick(givenPool)
+            end
+            attempts = attempts + 1
+        until (not used) or (not used[name]) or attempts >= 30
+    end
     local staff = {
         id = options.id or Id.Next("staff"),
-        -- 与偶像一致的姓名风格：姓 + 名单池随机，避免「某编曲」式的职业名组合
-        name = options.name or (Pick(Catalogs.LAST_NAMES) .. Pick(Catalogs.FIRST_NAMES)),
+        name = name,
         job = job,
         style = options.style or RandomStyle(),
         attrs = attrs,
@@ -645,7 +709,35 @@ function Schema.NormalizeKeyedCollections(state)
     state.songs = NormalizeKeyedRecords(state.songs)
     state.albums = NormalizeKeyedRecords(state.albums)
     state.releases = NormalizeKeyedRecords(state.releases)
-    state.schedules = NormalizeKeyedRecords(state.schedules)
+    Schema.NormalizeSchedules(state)
+    return state
+end
+
+--- schedules 是数组（ipairs 遍历），加载时必须保持数组。
+--- 兼容旧档：若某版本把 schedules 误存成 keyed map（key = schedule.id），这里转回数组。
+function Schema.NormalizeSchedules(state)
+    if type(state) ~= "table" then return state end
+    local raw = state.schedules
+    if type(raw) ~= "table" then
+        state.schedules = {}
+        return state
+    end
+    if raw[1] ~= nil then
+        -- 已是数组：保持
+        state.schedules = raw
+        return state
+    end
+    -- 旧档误存为 keyed map：按开始时间排序转回数组
+    local out = {}
+    for _, schedule in pairs(raw) do
+        if type(schedule) == "table" then
+            table.insert(out, schedule)
+        end
+    end
+    table.sort(out, function(a, b)
+        return tonumber(a.startedAt or 0) < tonumber(b.startedAt or 0)
+    end)
+    state.schedules = out
     return state
 end
 
@@ -763,6 +855,15 @@ function Schema.CreateEmptyState(options)
             exchangeDay = nil,  -- 最近一次兑换的现实日期
             exchangeCount = 0,  -- 当日已兑换次数
         },
+        -- 加速道具背包（加速券：挂机行为加速消耗）
+        speedUp = {
+            items = {
+                speed_5m = options.speed5m or 0,
+                speed_10m = options.speed10m or 0,
+                speed_30m = options.speed30m or 0,
+                speed_60m = options.speed60m or 0,
+            },
+        },
         rooms = {
             office = { id = "office", level = 1 },
             practice = {
@@ -773,7 +874,13 @@ function Schema.CreateEmptyState(options)
             },
             studio = { id = "studio", level = 1 },
             classroom = { id = "classroom", level = 1 },
-            lounge = { id = "lounge", level = 1 },
+            lounge = {
+                id = "lounge",
+                level = 1,
+                rooms = {
+                    { id = "lounge_1", capacity = 6, decor = {} },
+                },
+            },
         },
         -- 公司成长：等级(1~30)/经验/评级(金/银/铜)
         company = {
@@ -809,6 +916,12 @@ function Schema.CreateEmptyState(options)
             npc = {},
         },
         notices = {},
+        -- 每日经营报告：dayStats 累积当天涨粉，日切时归档进 dailyReports（办公室「公司概况」展示昨日数据）
+        dayStats = {
+            fanGain = 0,
+            fanGainBySource = {},
+        },
+        dailyReports = {},
         flags = {
             debugSeed = options.debugSeed == true,
         },
@@ -845,22 +958,26 @@ function Schema.CreateOfficialStartState(options)
     options.cash = options.cash or 120000
     if options.fans == nil then options.fans = 0 end
     options.inspiration = options.inspiration or 2
-    -- 初始星光：3，配合首日登录奖励共 4，可开 4 次普通试镜或攒二级试镜
+    -- 初始星光：3，配合首日登录奖励共 4，可开 4 次普通试镜或攒高潜试镜
     options.starlight = options.starlight or 3
     local state = Schema.CreateEmptyState(options)
 
+    -- 开局角色（练习生 + 制作人）也避让重名
+    local usedNames = {}
     for i = 1, 2 do
         local idol = Schema.CreateIdol({
             boost = 0,
             rareChance = 0.1,
             gender = i == 1 and "F" or "M",
             roomId = "office",
+            usedNames = usedNames,
         })
         state.idols[idol.id] = idol
+        usedNames[idol.name] = true
     end
     -- 公司粉丝 = 全员个人粉之和：开局目标粉丝摊给练习生
     DistributeStartFans(state, options.fans)
-    local producer = Schema.CreateStaff("producer", { boost = 0 })
+    local producer = Schema.CreateStaff("producer", { boost = 0, usedNames = usedNames })
     state.staff[producer.id] = producer
     -- 少量普通词条起步；情绪只解锁，不养成
     for _, tag in ipairs({ Catalogs.GENRE_TAGS[1], Catalogs.GENRE_TAGS[2] }) do
@@ -891,22 +1008,26 @@ function Schema.CreateDebugSeedState(options)
     options.starlight = options.starlight or 30
     local state = Schema.CreateEmptyState(options)
 
+    local usedNames = {}
     for i = 1, 6 do
         local idol = Schema.CreateIdol({
             boost = i <= 2 and 8 or 0,
             rareChance = 0.2,
             gender = i % 2 == 0 and "F" or "M",
             roomId = "office",
+            usedNames = usedNames,
         })
         state.idols[idol.id] = idol
+        usedNames[idol.name] = true
     end
     -- 公司粉丝 = 全员个人粉之和：开局目标粉丝摊给练习生
     DistributeStartFans(state, options.fans)
 
     local jobs = { "producer", "composer", "lyricist" }
     for _, job in ipairs(jobs) do
-        local staff = Schema.CreateStaff(job, { boost = 1 })
+        local staff = Schema.CreateStaff(job, { boost = 1, usedNames = usedNames })
         state.staff[staff.id] = staff
+        usedNames[staff.name] = true
     end
 
     for i = 1, 8 do

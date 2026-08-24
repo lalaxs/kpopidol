@@ -1,3 +1,4 @@
+local Shared = require("IdolCompany.UI.Shared")
 local StaffModals = {}
 
 function StaffModals.OpenTrain(M2Pages, ctx, deps, staffId)
@@ -21,7 +22,11 @@ function StaffModals.OpenTrain(M2Pages, ctx, deps, staffId)
                 }, {
                     disabled = busy,
                     onClick = function()
-                        if run("TrainStaff", { staffId = staffId, kind = kind }) and ctx.RefreshModal then ctx.RefreshModal() end
+                        if run("TrainStaff", { staffId = staffId, kind = kind }) then
+                            -- 标记团队页需要重建，确保培训进度条出现（弹窗关闭后由 RefreshLiveTexts 处理）
+                            Shared.ui.staffTrainChanged = true
+                            if ctx.RefreshModal then ctx.RefreshModal() end
+                        end
                     end,
                 }))
             end
@@ -124,6 +129,59 @@ function StaffModals.OpenProfile(M2Pages, ctx, deps, staffId)
                 deps.AttrBar(UI, COLORS, "编曲", staff.attrs.arrange),
                 deps.AttrBar(UI, COLORS, "旋律", staff.attrs.melody),
                 deps.AttrBar(UI, COLORS, "歌词", staff.attrs.lyric),
+                -- 培训中：显示培训进度与加速入口
+                (staff.trainEndsAt and sim.state.now < staff.trainEndsAt) and (function()
+                    local Time = require("IdolCompany.Core.Time")
+                    local trainDef = deps.Catalogs.STAFF_TRAINING[staff.trainKind]
+                    local trainTotal = math.max(1, (trainDef and trainDef.hours or 2) * Time.HOUR)
+                    local remain = math.max(0, staff.trainEndsAt - sim.state.now)
+                    -- 进度按已耗时计算，时间异常时也保持 0~100% 稳定
+                    local elapsed = math.max(0, sim.state.now - (staff.trainStartedAt or (staff.trainEndsAt - trainTotal)))
+                    local trainProgress = math.max(0, math.min(1, elapsed / trainTotal))
+                    return UI.Panel {
+                        gap = 4,
+                        children = {
+                            -- 第一行：进度条 + 加速按钮
+                            UI.Panel {
+                                flexDirection = "row", alignItems = "center", gap = 8,
+                                children = {
+                                    -- 手绘进度条：轨道 + 深色填充
+                                    UI.Panel {
+                                        flexGrow = 1,
+                                        height = 12,
+                                        borderRadius = 6,
+                                        borderWidth = 1,
+                                        borderColor = COLORS.line,
+                                        backgroundColor = { 232, 226, 255, 255 },
+                                        overflow = "hidden",
+                                        children = {
+                                            UI.Panel {
+                                                width = string.format("%.1f%%", trainProgress * 100),
+                                                height = "100%",
+                                                backgroundColor = COLORS.lavenderText or { 67, 78, 133, 255 },
+                                            },
+                                        },
+                                    },
+                                    UI.Button {
+                                        text = "加速", variant = "secondary",
+                                        width = 48, height = 26, fontSize = 10,
+                                        borderWidth = 1, borderColor = COLORS.line,
+                                        backgroundColor = COLORS.surface, textColor = COLORS.text,
+                                        flexShrink = 0,
+                                        onClick = function()
+                                            if M2Pages.OpenSpeedUp then M2Pages.OpenSpeedUp(ctx, "staff_train", staffId) end
+                                        end,
+                                    },
+                                },
+                            },
+                            -- 第二行：剩余时间
+                            UI.Label {
+                                text = "培训中 · 剩余 " .. Time.FormatDuration(remain),
+                                fontSize = 11, fontWeight = "bold", fontColor = COLORS.primaryPressed,
+                            },
+                        },
+                    }
+                end)() or nil,
                 deps.ActionRow(UI, {
                     deps.ModalAction(UI, COLORS, "解雇", { outer = { "花费" .. deps.FormatNumber(fireFee) } }, {
                         disabled = busy,

@@ -16,7 +16,7 @@ local PromotionService = {}
 -- 热度量级参考：出道/回归话题约 30-70，舞台封神热搜约 50-90，一位约 90-150。
 local SNS_HEAT_CAP = 150
 
-function PromotionService.MemberCompletion(sim, idol, song, release, category)
+function PromotionService.MemberCompletion(sim, idol, song, release, category, teamMul)
     local prep = release.prep or {}
     local skill, prepFactor
     if category and category ~= "music_show" then
@@ -42,7 +42,15 @@ function PromotionService.MemberCompletion(sim, idol, song, release, category)
     end
     -- 心情越高完成度越高；健康不参与效率（只作为退圈风险）
     local moodFactor = ConditionService.MoodEfficiency(idol.condition and idol.condition.mood)
-    local traitMul = Shared.HasTrait(idol.traits, "stage_monster") and 1.08 or 1
+    -- 天赋：舞台完成度倍率（舞台怪物/天生歌者/舞林天才等）+ 综艺/电台向天赋
+    local traitMul = Shared.TraitMul(idol.traits, "stageBonus")
+    if category == "variety" then
+        traitMul = traitMul * Shared.TraitMul(idol.traits, "varietyScore")
+    elseif category == "radio" then
+        traitMul = traitMul * Shared.TraitMul(idol.traits, "radioScore")
+    end
+    -- teamMul：同队 synergy（团体催化剂）的团队加成，由调用方按全队天赋计算
+    traitMul = traitMul * (teamMul or 1)
     local completion = MathUtil.Clamp(MathUtil.Round(skill * prepFactor * moodFactor * traitMul), 1, 99)
     return completion
 end
@@ -321,6 +329,11 @@ function PromotionService.SettleShow(sim, release, show)
     local reports = {}
     local weightedComp = 0
     local totalPart = 0
+    -- synergy 团体催化剂：同队成员的天赋团队加成累乘
+    local teamMul = 1
+    for _, p in ipairs(participants) do
+        teamMul = teamMul * Shared.TraitMul(p.traits, "teamStage")
+    end
     for _, idol in ipairs(participants) do
         -- 演出消耗体力/心情（健康流失由 ConditionService 按状态持续结算）
         idol.condition = idol.condition or {}
@@ -332,7 +345,7 @@ function PromotionService.SettleShow(sim, release, show)
         else
             part = (release.parts and release.parts[idol.id]) or 0
         end
-        local baseCompletion = PromotionService.MemberCompletion(sim, idol, song, release, show.category)
+        local baseCompletion = PromotionService.MemberCompletion(sim, idol, song, release, show.category, teamMul)
         local completion = ShowEventService.MemberCompletion(show, idol.id) or baseCompletion
         weightedComp = weightedComp + completion * part
         totalPart = totalPart + part
@@ -425,11 +438,16 @@ function PromotionService.SettleShow(sim, release, show)
         StarLightService.RewardShowRank(sim, ranking.myRank, show.name)
     end
     local eco = Catalogs.ECONOMY or {}
+    -- 对数缩放加粉：公司粉丝越多单次吸粉越多，但增长率递减（不指数膨胀）
+    local companyFans = Shared.SyncCompanyFans(sim)
     local stageFans = MathUtil.Round(score * (eco.stageFansCoef or 2.8) * (show.fans or 1)
-        * (1 + (isOne and (eco.numberOneBonus or 0.2) or 0)))
+        * (1 + (isOne and (eco.numberOneBonus or 0.2) or 0))
+        + (eco.stageFansPct or 0.005) * Shared.FanScale(companyFans))
     -- 黑粉压制组合粉丝增长率
     local haterFactor = Shared.HaterGrowthFactor(Shared.GroupHaters(state, group))
     stageFans = MathUtil.Round(stageFans * haterFactor)
+    -- 当日涨粉累计：打歌舞台（办公室「公司概况」昨日经营报告）
+    Shared.TrackDayFanGain(state, stageFans, "stage")
     -- 专属团粉盘：只关注团队、不追个人的粉丝；组合粉 = 成员个人粉之和 + 团粉盘
     group.dedicatedFans = (group.dedicatedFans or 0) + MathUtil.Round(stageFans * 0.4)
     -- 舞台涨粉 = 公司粉丝增长（公司粉丝即全员个人粉之和）：
@@ -578,13 +596,19 @@ function PromotionService.StartShow(sim, release, show)
         PromotionService.SettleShow(sim, release, show)
         return true
     end
+    -- synergy 团体催化剂：同队成员的天赋团队加成累乘
+    local teamMul = 1
+    for _, idolId in ipairs(group.memberIds or {}) do
+        local p = state.idols[idolId]
+        if p then teamMul = teamMul * Shared.TraitMul(p.traits, "teamStage") end
+    end
     local initial = {}
     for _, idolId in ipairs(group.memberIds or {}) do
         local idol = state.idols[idolId]
         if idol then
             table.insert(initial, {
                 idolId = idol.id,
-                completion = PromotionService.MemberCompletion(sim, idol, song, release, show.category),
+                completion = PromotionService.MemberCompletion(sim, idol, song, release, show.category, teamMul),
             })
         end
     end
@@ -650,6 +674,8 @@ function PromotionService.AdvancePromotion(sim, release, dt)
     release.promo.sales.revenue = (release.promo.sales.revenue or 0) + revenueDelta
     state.resources.cash = state.resources.cash + revenueDelta
     local fanGain = salesDelta * (eco.salesFanCoef or 0.18)
+    -- 当日涨粉累计：专辑销量（办公室「公司概况」昨日经营报告）
+    Shared.TrackDayFanGain(state, fanGain, "sales")
     -- 黑粉压制组合粉丝增长率
     local haterFactor = Shared.HaterGrowthFactor(Shared.GroupHaters(state, group))
     group.dedicatedFans = (group.dedicatedFans or 0) + fanGain * 0.3 * haterFactor

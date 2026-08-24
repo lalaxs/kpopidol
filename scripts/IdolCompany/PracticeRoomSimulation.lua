@@ -100,7 +100,12 @@ function PracticeRoomSimulation:SyncMembers(members, project)
     if signature ~= self.memberSignature then
         self.actors = {}
         for index, member in ipairs(members or {}) do
-            local actor = self:CreateActor(member.id, member.name, self.createAppearance(member.name), index)
+            -- 优先使用成员的实际形象（idol.appearance）；旧档缺形象时才随机生成兜底
+            local appearance = member.appearance
+            if type(appearance) ~= "table" then
+                appearance = self.createAppearance(member.name)
+            end
+            local actor = self:CreateActor(member.id, member.name, appearance, index)
             actor.memberId = member.id
             self.actors[index] = actor
         end

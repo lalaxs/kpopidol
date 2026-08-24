@@ -29,6 +29,9 @@ function CompanyService.BootstrapNewGame(sim, payload)
         end
         Shared.PushNotice(sim.state, "正式开局：资金偏紧。招募 → 建团 → 制作 → 准备发行 → 手动公开。")
     end
+    -- 加速券开局礼包：四种券各 2 张（挂机任务可用加速弹窗消耗）
+    local SpeedUpService = require("IdolCompany.Domain.SpeedUpService")
+    SpeedUpService.GrantStarter(sim)
     sim:_SyncLegacyViews()
     return Shared.Ok(debugSeed and "已创建调试种子新档" or "已创建正式新档", sim.state)
 end
@@ -84,6 +87,82 @@ function CompanyService.DebugSetCompanyLevel(sim, payload)
     Shared.PushNotice(sim.state, string.format("调试：公司等级设为 Lv.%d", level))
     sim:_SyncLegacyViews()
     return Shared.Ok("公司等级已设为 Lv." .. tostring(level), c)
+end
+
+--- 调试：一键满级。公司满级、五房间满级、员工满级满属性、
+--- 偶像属性全满状态全恢复、资源给足、消耗轴词条给满（情绪留待玩家自行解锁）。
+function CompanyService.DebugMaxEverything(sim, payload)
+    payload = payload or {}
+    local state = sim.state
+
+    -- 公司满级（30）并升为金色评级
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    local c = CompanyGrowthService.NormalizeState(sim)
+    c.level = Catalogs.COMPANY_MAX_LEVEL
+    c.exp = 0
+    c.rating = "gold"
+    c.lastRating = "gold"
+
+    -- 五房间升满
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    local rooms = RoomService.NormalizeState(sim)
+    for _, roomKey in ipairs({ "office", "practice", "studio", "lounge", "classroom" }) do
+        local room = rooms[roomKey]
+        if room then
+            room.level = Catalogs.MaxRoomLevel(roomKey)
+        end
+    end
+
+    -- 员工满级满属性
+    local staffMax = Catalogs.STAFF_MAX_LEVEL or 20
+    for _, staff in pairs(state.staff or {}) do
+        staff.level = staffMax
+        staff.exp = 0
+        staff.attrs = Schema.NormalizeStaffAttrs({ arrange = 99, melody = 99, lyric = 99 }, staff.job)
+        staff.busySongId = nil
+        staff.trainEndsAt = nil
+        staff.trainKind = nil
+        staff.dailyTagLimit = Schema.StaffDailyTagLimit(staff)
+        staff.dailySalary = Schema.CalcStaffSalary(staff.job, staff.level, staff.attrs)
+    end
+
+    -- 偶像属性全满、状态全恢复
+    for _, idol in pairs(state.idols or {}) do
+        for key in pairs(idol.stats or {}) do
+            idol.stats[key] = 99
+        end
+        idol.condition = {
+            health = 100,
+            mood = 100,
+            stamina = 100,
+            injuryUntil = nil,
+        }
+        idol.busySongId = nil
+        if idol.status ~= "retired" then
+            idol.status = "idle"
+        end
+    end
+
+    -- 资源给足
+    state.resources.cash = math.max(state.resources.cash or 0, 100000000)
+    state.resources.inspiration = 9999
+    state.resources.starlight = 999
+
+    -- 词条：消耗轴给足次数；情绪不自动解锁，留给玩家自己花资金解锁
+    for _, axis in ipairs({ "genre", "theme", "texture" }) do
+        for _, def in ipairs(Catalogs.TagPool(axis) or {}) do
+            Schema.AddConsumableTag(state.tags, axis, def)
+            Schema.AddConsumableTag(state.tags, axis, def)
+        end
+    end
+
+    Shared.PushNotice(state, "调试：一键满级（公司/房间/员工/偶像/词条/资源）")
+    sim:_SyncLegacyViews()
+    return Shared.Ok("已一键满级", {
+        companyLevel = c.level,
+        cash = state.resources.cash,
+        inspiration = state.resources.inspiration,
+    })
 end
 
 function CompanyService.DebugAddPrep(sim, payload)
@@ -195,6 +274,17 @@ function CompanyService.DayRollover(sim, dayKey)
     end
     for _, staff in pairs(state.staff) do payroll = payroll + (staff.dailySalary or 0) end
     for _, teacher in pairs(state.teachers) do payroll = payroll + (teacher.dailySalary or 0) end
+    -- 归档昨日经营报告（涨粉 / 日薪支出），办公室「公司概况」展示；
+    -- 此时 state.dayKey 仍是上一日，dayStats 累积的是上一日全天的涨粉
+    state.dailyReports = state.dailyReports or {}
+    local dayStats = state.dayStats or {}
+    state.dailyReports[state.dayKey] = {
+        dayKey = state.dayKey,
+        payrollPaid = payroll,
+        fanGain = dayStats.fanGain or 0,
+        fanGainBySource = dayStats.fanGainBySource or {},
+    }
+    state.dayStats = { fanGain = 0, fanGainBySource = {} }
     state.resources.cash = state.resources.cash - payroll
     for _, staff in pairs(state.staff) do
         staff.dailyTagUsed = 0
@@ -205,6 +295,24 @@ function CompanyService.DayRollover(sim, dayKey)
         if (idol.haters or 0) > 0 then
             idol.haters = math.max(0, MathUtil.Round((idol.haters or 0) * haterDecay))
         end
+    end
+    -- 粉丝每日自然衰减（热度消退）：个人粉 + 团粉盘按比例缓慢流失，长期不运营粉丝会掉
+    local fanDecay = (Catalogs.FAN_GROWTH and Catalogs.FAN_GROWTH.decayPerDay) or 0
+    if fanDecay > 0 then
+        local keep = 1 - fanDecay
+        for _, idol in pairs(state.idols) do
+            if (idol.casualFans or 0) > 0 or (idol.loyalFans or 0) > 0 then
+                idol.casualFans = math.max(0, MathUtil.Round((idol.casualFans or 0) * keep))
+                idol.loyalFans = math.max(0, MathUtil.Round((idol.loyalFans or 0) * keep))
+                idol.personalFans = (idol.casualFans or 0) + (idol.loyalFans or 0)
+            end
+        end
+        for _, group in pairs(state.groups or {}) do
+            if (group.dedicatedFans or 0) > 0 then
+                group.dedicatedFans = math.max(0, MathUtil.Round((group.dedicatedFans or 0) * keep))
+            end
+        end
+        Shared.SyncCompanyFans(sim)
     end
     state.dayKey = dayKey
     -- 跨自然周时：先结算公司评级（用本周舞台分），再重置周舞台

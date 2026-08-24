@@ -6,6 +6,7 @@ local Shared = require("IdolCompany.UI.Shared")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Schema = require("IdolCompany.Data.Schema")
 local MathUtil = require("IdolCompany.Core.MathUtil")
+local Time = require("IdolCompany.Core.Time")
 local IdolWidgets = require("IdolCompany.UI.IdolWidgets")
 local UILib = require("urhox-libs/UI")
 
@@ -167,10 +168,19 @@ local function EnsureDefaults(sim)
     ui.prodPreset = ui.prodPreset or "genre"
     ui.prodComposerKind = ui.prodComposerKind or "staff"
     ui.prodLyricistKind = ui.prodLyricistKind or "staff"
-    ui.prodGenreId = ui.prodGenreId or FirstAvailableTagId(tags, "genre")
-    ui.prodThemeId = ui.prodThemeId or FirstAvailableTagId(tags, "theme")
-    ui.prodTextureId = ui.prodTextureId or FirstAvailableTagId(tags, "texture")
-    ui.prodMoodId = ui.prodMoodId or FirstAvailableTagId(tags, "mood")
+    -- 已选词条若已用尽/失效，自动回退到首个可用词条（未解锁情绪保持 nil）
+    local function PickUsable(axis)
+        local current = ui[AXIS_STATE[axis]]
+        local item = current and Schema.FindTag(tags, axis, current)
+        if item and (axis == "mood" or (item.count or 0) > 0) then
+            return current
+        end
+        return FirstAvailableTagId(tags, axis)
+    end
+    ui.prodGenreId = PickUsable("genre")
+    ui.prodThemeId = PickUsable("theme")
+    ui.prodTextureId = PickUsable("texture")
+    ui.prodMoodId = PickUsable("mood")
     if not ui.prodTitle or ui.prodTitle == "" then
         ui.prodTitle = Catalogs.SONG_TITLES[math.random(1, #Catalogs.SONG_TITLES)]
     end
@@ -300,11 +310,10 @@ local function SummaryBar(UI, COLORS, sim)
 end
 
 local function AxisSection(UI, COLORS, sim, axis, ctx)
+    -- 已拥有词条（NormalizeTagInventory 保证 count ≥ 0；mood 无次数概念）
     local owned = {}
     for _, item in ipairs((sim.state.tags and sim.state.tags[axis]) or {}) do
-        if axis == "mood" or (item.count or 0) > 0 then
-            owned[item.id] = item
-        end
+        owned[item.id] = item
     end
     local chips = {}
     local CHIP_H, CHIP_GAP, CHIP_PAD_X = 32, 8, 20
@@ -335,34 +344,97 @@ local function AxisSection(UI, COLORS, sim, axis, ctx)
     end
     for _, def in ipairs(AXIS_CATALOG[axis] or {}) do
         local item = owned[def.id]
-        if item then
-            local selected = ui[AXIS_STATE[axis]] == def.id
-            local chip = TagChip(UI, COLORS, {
-                id = def.id,
+        local locked = item == nil
+        local exhausted = (not locked) and axis ~= "mood" and (item.count or 0) <= 0
+        local selectable = not locked and not exhausted
+        local selected = selectable and ui[AXIS_STATE[axis]] == def.id
+        local chipName = locked and "未解锁" or def.name
+        local chipCount = (not locked and axis ~= "mood") and item.count or nil
+
+        -- 点击弹出的说明：未解锁 / 次数用尽给引导文案，可用词条展示词条说明
+        local tipDef = def
+        if locked then
+            if axis == "mood" then
+                local info = ctx.simulation and ctx.simulation.GetMoodUnlockInfo
+                    and ctx.simulation:GetMoodUnlockInfo({ moodId = def.id }) or nil
+                tipDef = {
+                    name = def.name,
+                    tip = string.format("公司等级达到 Lv.%d 后，消耗资金 ¥%s 解锁。",
+                        def.unlockLevel or 1, FormatNumber(def.unlockFee or 0)),
+                }
+                -- 等级已达标：tips 内直接提供解锁按钮
+                if info and info.levelOk and not info.unlocked then
+                    tipDef.action = {
+                        label = string.format("¥%s 解锁", FormatNumber(info.fee)),
+                        disabled = not info.canAfford,
+                        onClick = function()
+                            if not info.canAfford then
+                                if ctx.SetNotice then
+                                    ctx.SetNotice(string.format("资金不足：解锁需 ¥%s", FormatNumber(info.fee)))
+                                end
+                                return
+                            end
+                            -- RunCommand 联机下异步返回，执行结果走 onCompleted 回调；
+                            -- 命令响应先于状态快照，等本地状态同步后再刷新 modal
+                            ctx.RunCommand("UnlockMood", { moodId = def.id }, function(ok, message)
+                                if ok then
+                                    Shared.HideTagTip()
+                                    Shared.AfterCondition(function()
+                                        local bucket = sim.state and sim.state.tags and sim.state.tags.mood
+                                        if type(bucket) ~= "table" then return false end
+                                        for _, item in ipairs(bucket) do
+                                            if item.id == def.id then return true end
+                                        end
+                                        return false
+                                    end, function()
+                                        if ctx.RefreshModal then ctx.RefreshModal() end
+                                    end, 2)
+                                else
+                                    if ctx.SetNotice then ctx.SetNotice(message or "解锁失败") end
+                                end
+                            end)
+                        end,
+                    }
+                end
+            else
+                tipDef = { name = def.name, tip = "通过消耗灵感发现新词条" }
+            end
+        elseif exhausted then
+            tipDef = {
                 name = def.name,
-                count = item.count,
-                rarity = def.rarity or item.rarity,
-                tip = def.tip,
-            }, {
-                selected = selected,
-                onClick = function(widget)
-                    ui[AXIS_STATE[axis]] = def.id
-                    ui.prodJump = axis
-                    local l = widget and widget:GetAbsoluteLayoutForHitTest()
-                    Shared.ShowTagTip(def, l or nil)
-                    -- 刷新会重建滚动区域，先记录当前位置，刷新后恢复
-                    if currentScroll_ and currentScroll_.state then
-                        ui.prodScrollY = currentScroll_.state.scrollY or 0
-                    end
-                    if ctx and ctx.RefreshModal then ctx.RefreshModal() end
-                end,
-            })
-            chip.props = chip.props or {}
-            chip.props.width = ChipWidth(def.name, item.count, (def.rarity or item.rarity) == "rare")
-            chip.props.flexShrink = 0
-            chip.props.height = CHIP_H
-            table.insert(chips, chip)
+                rarity = def.rarity,
+                tip = "该词条次数已用尽，消耗灵感可再次发现。",
+            }
         end
+
+        local chip = TagChip(UI, COLORS, {
+            id = def.id,
+            name = chipName,
+            count = chipCount,
+            rarity = def.rarity or (item and item.rarity) or nil,
+            tip = def.tip,
+        }, {
+            selected = selected,
+            locked = locked,
+            exhausted = exhausted,
+            onClick = function(widget)
+                local l = widget and widget:GetAbsoluteLayoutForHitTest()
+                Shared.ShowTagTip(tipDef, l or nil)
+                if locked or exhausted then return end
+                ui[AXIS_STATE[axis]] = def.id
+                ui.prodJump = axis
+                -- 刷新会重建滚动区域，先记录当前位置，刷新后恢复
+                if currentScroll_ and currentScroll_.state then
+                    ui.prodScrollY = currentScroll_.state.scrollY or 0
+                end
+                if ctx and ctx.RefreshModal then ctx.RefreshModal() end
+            end,
+        })
+        chip.props = chip.props or {}
+        chip.props.width = ChipWidth(chipName, chipCount, (def.rarity or (item and item.rarity)) == "rare" and not locked)
+        chip.props.flexShrink = 0
+        chip.props.height = CHIP_H
+        table.insert(chips, chip)
     end
     if #chips == 0 then
         table.insert(chips, UI.Label { text = "暂无库存，请先发现词条。", fontSize = 11, fontColor = COLORS.caption })
@@ -932,7 +1004,7 @@ local function BuildStepProduce(UI, COLORS, sim, ctx)
     local descTitle = UI.Label { text = tier.name, fontSize = 14, fontWeight = "bold", fontColor = COLORS.text }
     local descBody = UI.Label { text = tier.desc or "", fontSize = 11, fontColor = COLORS.caption, whiteSpace = "normal" }
     local feeLabel = UI.Label { text = "合计 ¥" .. FormatNumber(tier.fee), fontSize = 14, fontWeight = "bold", fontColor = COLORS.text, flexGrow = 1 }
-    local hourLabel = UI.Label { text = string.format("耗时 %.1f 小时", tier.hours), fontSize = 12, fontColor = COLORS.caption }
+    local hourLabel = UI.Label { text = "耗时 " .. Time.FormatHours(tier.hours), fontSize = 12, fontColor = COLORS.caption }
     local titleLabel = UI.Label { text = ui.prodTitle or "", fontSize = 14, fontColor = COLORS.text, maxLines = 1 }
     local tierCards = {}
     local function applyTier(tierId)
@@ -941,7 +1013,7 @@ local function BuildStepProduce(UI, COLORS, sim, ctx)
         if descTitle.SetText then descTitle:SetText(nextTier.name) end
         if descBody.SetText then descBody:SetText(nextTier.desc or "") end
         if feeLabel.SetText then feeLabel:SetText("合计 ¥" .. FormatNumber(nextTier.fee)) end
-        if hourLabel.SetText then hourLabel:SetText(string.format("耗时 %.1f 小时", nextTier.hours)) end
+        if hourLabel.SetText then hourLabel:SetText("耗时 " .. Time.FormatHours(nextTier.hours)) end
         for _, item in ipairs(tierCards) do
             PaintTierCard(item.card, item.tier == tierId, COLORS)
         end

@@ -349,7 +349,7 @@ function M2Pages.OpenReleaseSongDetail(ctx, releaseId, songId)
                     if ok and ctx.RefreshModal then ctx.RefreshModal() end
                 end))
                 table.insert(kids, UI.Label {
-                    text = tostring(hours) .. " 小时",
+                    text = Time.FormatHours(hours),
                     fontSize = 11, fontColor = COLORS.caption,
                 })
             end
@@ -985,9 +985,9 @@ function M2Pages.BuildBookActivityBody(ctx, groupId)
                         },
                     },
                     UI.Label {
-                        text = string.format("%s · %d小时 · %s · 激情 +%d",
+                        text = string.format("%s · %s · %s · 激情 +%d",
                             def.scope == "group" and "整团" or (def.scope == "member" and "个人" or "整团/个人"),
-                            def.durationHours or 0,
+                            Time.FormatHours(def.durationHours or 0),
                             (def.fee or 0) > 0 and ("¥" .. FormatNumber(def.fee)) or "免费",
                             def.heat or 0),
                         fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",

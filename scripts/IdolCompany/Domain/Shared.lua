@@ -183,6 +183,15 @@ function Shared.CheckCompanyFanRequirement(sim, def)
         requirement.current, requirement.required)
 end
 
+--- 粉丝规模刻度：比例加粉绝对值 = 系数 × FanScale(基数粉丝)。
+--- 对数缩放 —— 体量越大单次吸粉越多，但增长率递减，配合每日衰减形成自然平衡点，不会指数膨胀。
+--- 基数传公司粉丝（组合收益）或个人粉（个人收益）。
+function Shared.FanScale(baseFans)
+    local base = (Catalogs.FAN_GROWTH and Catalogs.FAN_GROWTH.scaleBase) or 500000
+    local f = math.max(0, tonumber(baseFans) or 0)
+    return math.log(1 + f / base) * base
+end
+
 --- 给偶像加粉并按来源拆分路人/死忠，同步个人粉总数。
 ---@param splitKey string FAN_SPLIT 键（stage/sales/activity/trend/initial）
 function Shared.AddIdolFans(idol, amount, splitKey)
@@ -196,6 +205,18 @@ function Shared.AddIdolFans(idol, amount, splitKey)
     idol.loyalFans = (idol.loyalFans or 0) + loyal
     idol.personalFans = (idol.casualFans or 0) + (idol.loyalFans or 0)
     return amount
+end
+
+--- 累积当日涨粉（打歌/销量/活动/热搜等入口调用），日切时归档进 dailyReports。
+--- 供办公室「公司概况」昨日经营报告展示。source 建议用 FAN_SPLIT 同款键。
+function Shared.TrackDayFanGain(state, amount, source)
+    if not state or type(state) ~= "table" then return end
+    amount = math.max(0, math.floor(tonumber(amount) or 0))
+    if amount <= 0 then return end
+    state.dayStats = state.dayStats or { fanGain = 0, fanGainBySource = {} }
+    state.dayStats.fanGain = (state.dayStats.fanGain or 0) + amount
+    state.dayStats.fanGainBySource = state.dayStats.fanGainBySource or {}
+    state.dayStats.fanGainBySource[source or "other"] = (state.dayStats.fanGainBySource[source or "other"] or 0) + amount
 end
 
 --- 扣减偶像粉丝（先扣路人，路人更容易流失），同步个人粉总数。
@@ -400,13 +421,27 @@ function Shared.LooksEfficiency(looks)
     return 0.75 + (tonumber(looks) or 50) / 200
 end
 
-function Shared.TraitFanMul(traits)
-    local mul = 1
+--- 天赋效果加法求和：把该成员所有天赋里 key 对应的效果值累加。
+--- 倍率类效果用 TraitMul（1 + sum）取乘区；点数类效果（如 trendScore）直接取 sum。
+function Shared.TraitSum(traits, key)
+    local sum = 0
     for _, traitId in ipairs(traits or {}) do
-        if traitId == "everyman" then mul = mul * 1.08 end
-        if traitId == "diehard" then mul = mul * 1.05 end
+        local def = Catalogs.TRAITS[traitId]
+        if def and def.effects then
+            sum = sum + (tonumber(def.effects[key]) or 0)
+        end
     end
-    return mul
+    return sum
+end
+
+--- 天赋倍率：final = 1 + Σ effects[key]（加法乘区，防多标签相乘爆炸）
+function Shared.TraitMul(traits, key)
+    return 1 + Shared.TraitSum(traits, key)
+end
+
+--- 吸粉倍率：读天赋 effects 的 fanMul（路人缘 +8% / 死忠磁铁 +5% / 万人迷 +12% 等）
+function Shared.TraitFanMul(traits)
+    return Shared.TraitMul(traits, "fanMul")
 end
 
 function Shared.HasTrait(traits, id)

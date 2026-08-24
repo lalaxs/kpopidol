@@ -56,9 +56,33 @@ function StaffService.GetCapacity(sim)
     return cap
 end
 
-local STAFF_RECRUIT_POOL_SIZE = 3
+local STAFF_RECRUIT_POOL_SIZE = 6
 
 local STAFF_JOBS = { "producer", "composer", "lyricist" }
+
+--- 生成招聘候选池：三个职业（制作人/作曲/作词）各保底 1 名，其余随机补足，再整体洗牌。
+--- usedNames 传入名字集合时，候选彼此及与在册员工避让重名。
+local function BuildStaffRecruitPool(channel, usedNames)
+    usedNames = usedNames or {}
+    local pool = {}
+    for _, job in ipairs(STAFF_JOBS) do
+        local staff = Schema.CreateStaff(job, { boost = channel.boost, usedNames = usedNames })
+        table.insert(pool, staff)
+        usedNames[staff.name] = true
+    end
+    while #pool < STAFF_RECRUIT_POOL_SIZE do
+        local job = STAFF_JOBS[math.random(1, #STAFF_JOBS)]
+        local staff = Schema.CreateStaff(job, { boost = channel.boost, usedNames = usedNames })
+        table.insert(pool, staff)
+        usedNames[staff.name] = true
+    end
+    -- 洗牌：避免前三名职业固定，保证每次推荐顺序随机
+    for i = #pool, 2, -1 do
+        local j = math.random(1, i)
+        pool[i], pool[j] = pool[j], pool[i]
+    end
+    return pool
+end
 
 --- 生成本次招聘的候选人池（不入编，供玩家挑选后录用）。
 --- 参考试镜机制：先开卡看人，再确认签约。
@@ -71,12 +95,18 @@ function StaffService.StartStaffRecruit(sim, payload)
     end
     local channel = Catalogs.HireChannel(payload.channel or "normal")
     if not channel then return Shared.Fail("未知招聘渠道") end
-
-    local candidates = {}
-    for i = 1, STAFF_RECRUIT_POOL_SIZE do
-        local job = STAFF_JOBS[math.random(1, #STAFF_JOBS)]
-        table.insert(candidates, Schema.CreateStaff(job, { boost = channel.boost }))
+    -- 招聘会费用在开场时一次性支付，之后从候选人中录取不再收费
+    if sim.state.resources.cash < channel.fee then
+        return Shared.Fail(string.format("资金不足，招聘费 %d", channel.fee))
     end
+    sim.state.resources.cash = sim.state.resources.cash - channel.fee
+
+    -- 候选与在册员工避让重名
+    local usedNames = {}
+    for _, staff in pairs(sim.state.staff or {}) do
+        if staff.name then usedNames[staff.name] = true end
+    end
+    local candidates = BuildStaffRecruitPool(channel, usedNames)
     sim.state.staffHire = {
         channel = channel.id,
         fee = channel.fee,
@@ -107,11 +137,16 @@ function StaffService.HireStaff(sim, payload)
     if CountStaff(sim.state) >= (cap.staffSlots or 1) then
         return Shared.Fail(string.format("工位已满（%d/%d），请到「房间」页升级办公室后再招聘", CountStaff(sim.state), cap.staffSlots or 1))
     end
-    if sim.state.resources.cash < channel.fee then
-        return Shared.Fail("资金不足，招聘费 " .. tostring(channel.fee))
+    -- 招聘会费用已由 StartStaffRecruit 开场时支付（候选池仍在即已付费）；
+    -- 仅旧路径（未开招聘会直接随机录用）在此扣费
+    local paidViaRecruit = sim.state.staffHire ~= nil and payload.candidateIndex ~= nil
+    if not paidViaRecruit then
+        if sim.state.resources.cash < channel.fee then
+            return Shared.Fail("资金不足，招聘费 " .. tostring(channel.fee))
+        end
+        sim.state.resources.cash = sim.state.resources.cash - channel.fee
     end
 
-    sim.state.resources.cash = sim.state.resources.cash - channel.fee
     local staff
     if candidate then
         staff = NormalizeStaffRecord(candidate)
@@ -172,6 +207,8 @@ local function StartTimedTraining(sim, staff, kind, def)
     sim.state.resources.cash = sim.state.resources.cash - def.fee
     staff.trainKind = kind
     staff.trainEndsAt = sim.state.now + (def.hours or 5) * Time.HOUR
+    staff.trainStartedAt = sim.state.now
+    staff.trainAcceleratedSeconds = 0
     staff.trainGain = def.gain or 4
     staff.trainExp = Catalogs.StaffTrainExp(staff.level, def.expMul)
     Shared.PushNotice(sim.state, string.format("%s 开始%s，预计 %.0f 小时", staff.name, def.label, def.hours or 5))

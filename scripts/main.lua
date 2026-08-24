@@ -35,6 +35,7 @@ local FloatingNotice = require("IdolCompany.UI.FloatingNotice")
 local LumenTheme = require("IdolCompany.UI.LumenTheme")
 local RoomInteraction = require("IdolCompany.Client.RoomInteraction")
 local DecorMode = require("IdolCompany.Client.DecorMode")
+local DecorService = require("IdolCompany.Domain.DecorService")
 local ClientSessionController = require("IdolCompany.Client.ClientSessionController")
 local ModalController = require("IdolCompany.Client.ModalController")
 local Time = require("IdolCompany.Core.Time")
@@ -89,6 +90,8 @@ local editedIdolId_ = nil
 local elapsed_ = 0
 local perfLogAccumulator_ = 0
 local uiRoot_ = nil
+local sessionReplaced_ = false
+local sessionReplacedMessage_ = nil
 local refreshAccumulator_ = 0
 local saveAccumulator_ = 0
 local saveDirty_ = false
@@ -268,6 +271,160 @@ local function RefreshPrototypeModal()
     if modalController_ then modalController_:Refresh() end
 end
 
+local function EnableDragScroll(scroll)
+    if not scroll then return scroll end
+    function scroll:OnPanStart(event)
+        if not self.props.scrollX and not self.props.scrollY then return false end
+        if self.CancelSnap_ then self:CancelSnap_() end
+        self.state.isDragging = true
+        self.dragStartScrollX_ = self.state.scrollX
+        self.dragStartScrollY_ = self.state.scrollY
+        self.state.velocityX = 0
+        self.state.velocityY = 0
+        return true
+    end
+    function scroll:OnPanMove(event)
+        if not self.state.isDragging then return end
+        self:SetScroll(
+            self.dragStartScrollX_ + (self.props.scrollX and -event.totalDeltaX or 0),
+            self.dragStartScrollY_ + (self.props.scrollY and -event.totalDeltaY or 0)
+        )
+        self.state.velocityX = self.props.scrollX and -event.deltaX or 0
+        self.state.velocityY = self.props.scrollY and -event.deltaY or 0
+    end
+    function scroll:OnPanEnd(event)
+        if not self.state.isDragging then return end
+        self.state.isDragging = false
+        self.state.velocityX = 0
+        self.state.velocityY = 0
+    end
+    return scroll
+end
+
+local function OpenDecorBonusModal(roomId)
+    local totals = DecorService.GetRoomBonuses(simulation_.state, roomId)
+    local entries = DecorService.GetRoomDecorList(simulation_.state, roomId)
+    local totalRows = {}
+    local totalDefs = {
+        { key = "train", label = "训练收益", suffix = "%" },
+        { key = "teach", label = "教学收益", suffix = "%" },
+        { key = "recover", label = "恢复效率", suffix = "%" },
+        { key = "quality", label = "录音品质", suffix = "%" },
+        { key = "inspiration", label = "灵感产出", suffix = "/小时" },
+    }
+    for _, def in ipairs(totalDefs) do
+        local value = totals[def.key] or 0
+        if value > 0 then
+            local text
+            if def.key == "inspiration" then
+                text = string.format("%s  +%.1f%s", def.label, value, def.suffix)
+            else
+                text = string.format("%s  +%d%s", def.label, math.floor(value * 100 + 0.5), def.suffix)
+            end
+            table.insert(totalRows, UI.Panel {
+                flexDirection = "row", alignItems = "center", justifyContent = "space-between",
+                height = 40, padding = { 0, 10 },
+                backgroundColor = COLORS.surface,
+                borderColor = COLORS.line, borderWidth = 1,
+                children = {
+                    UI.Label { text = def.label, fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, maxLines = 1 },
+                    UI.Label { text = text:match("%+.+$") or text, fontSize = 15, fontWeight = "bold", fontColor = COLORS.primary, maxLines = 1 },
+                },
+            })
+        end
+    end
+    if #totalRows == 0 then
+        table.insert(totalRows, UI.Label {
+            text = "暂无装修增益", fontSize = 14, fontColor = COLORS.caption, textAlign = "center", width = "100%",
+        })
+    end
+
+    local itemRows = {}
+    for _, entry in ipairs(entries) do
+        local item = entry.item
+        local factor = item.roomFit == roomId and 1 or 0.5
+        local bonus = item.bonus or {}
+        local amount
+        if bonus.kind == "inspiration" then
+            amount = string.format("+%.1f 灵感产出/小时", (bonus.rate or 0) * factor)
+        else
+            amount = string.format("+%d%% %s", math.floor((bonus.pct or 0) * factor * 100 + 0.5),
+                DecorService.BonusText(item):match("%% (.+)$") or "增益")
+        end
+        table.insert(itemRows, UI.Panel {
+            flexDirection = "row", alignItems = "center", justifyContent = "space-between", gap = 10,
+            height = 46, padding = { 0, 12 },
+            backgroundColor = COLORS.surface,
+            borderColor = COLORS.line, borderWidth = 1,
+            children = {
+                UI.Label {
+                    text = item.label, fontSize = 13, fontWeight = "bold", fontColor = COLORS.text,
+                    flexGrow = 1, flexBasis = 0, flexShrink = 1, maxLines = 1,
+                },
+                UI.Label {
+                    text = amount, fontSize = 14, fontWeight = "bold", fontColor = COLORS.mintText,
+                    flexShrink = 0, maxLines = 1,
+                },
+            },
+        })
+    end
+
+    local screenHeight = (UI.GetHeight and UI.GetHeight()) or 800
+    local modalBodyHeight = math.max(320, math.floor(screenHeight * 0.82) - 92)
+    OpenPrototypeModal({
+        key = "decor_bonus_" .. tostring(roomId),
+        title = "装修增益",
+        modalSize = "fullscreen",
+        contentPadding = 16,
+        contentGap = 0,
+        body = function()
+            return UI.Panel {
+                width = "100%",
+                height = modalBodyHeight,
+                flexDirection = "column",
+                children = {
+                    UI.Label {
+                        text = "总增益",
+                        fontSize = 16,
+                        fontWeight = "bold",
+                        fontColor = COLORS.dark,
+                        marginBottom = 8,
+                    },
+                    EnableDragScroll(UI.ScrollView {
+                        width = "100%",
+                        flexGrow = 1,
+                        flexBasis = 0,
+                        flexShrink = 1,
+                        scrollX = false,
+                        scrollY = true,
+                        showScrollbar = true,
+                        scrollbarInteractive = true,
+                        bounces = true,
+                        padding = { 0, 0, 8, 0 },
+                        gap = 8,
+                        children = (function()
+                            local rows = {}
+                            for _, row in ipairs(totalRows) do table.insert(rows, row) end
+                            if #itemRows > 0 then
+                                table.insert(rows, UI.Label {
+                                    text = "装修明细",
+                                    fontSize = 15,
+                                    fontWeight = "bold",
+                                    fontColor = COLORS.dark,
+                                    marginTop = 8,
+                                    marginBottom = 2,
+                                })
+                                for _, row in ipairs(itemRows) do table.insert(rows, row) end
+                            end
+                            return rows
+                        end)(),
+                    }),
+                },
+            }
+        end,
+    })
+end
+
 
 local function SyncOfficeManager(profile)
     local actor = officeManagerSimulation_:GetActors()[1]
@@ -342,7 +499,6 @@ local function SelectPage(page)
     if DecorMode.IsActive() then DecorMode.Exit() end
     activePage_ = page
     print("[NAV] 切换页面：" .. tostring(page))
-    SetNotice("已进入「" .. PAGE_NAMES[page] .. "」。")
     BuildUI()
 end
 
@@ -353,6 +509,17 @@ local function GetPracticeRooms()
         and simulation_.state.rooms.practice.rooms
     if type(rooms) ~= "table" or #rooms == 0 then
         return { { id = "practice_1", capacity = 6, teacherId = nil } }
+    end
+    return rooms
+end
+
+local function GetLoungeRooms()
+    local rooms = simulation_ and simulation_.state
+        and simulation_.state.rooms
+        and simulation_.state.rooms.lounge
+        and simulation_.state.rooms.lounge.rooms
+    if type(rooms) ~= "table" or #rooms == 0 then
+        return { { id = "lounge_1", capacity = 6 } }
     end
     return rooms
 end
@@ -373,7 +540,23 @@ local function SelectPracticeRoom(roomId)
     if roomInteraction_ then roomInteraction_:EndDrag() end
     Shared.ui.selectedPracticeRoomId = roomId or "practice_1"
     print("[ROOM] 选中练习室：" .. tostring(Shared.ui.selectedPracticeRoomId))
-    SetNotice("已选中「练习室」。")
+    BuildUI()
+end
+
+local function EnsureSelectedLoungeRoom()
+    local rooms = GetLoungeRooms()
+    local current = Shared.ui.selectedLoungeRoomId
+    for _, room in ipairs(rooms) do
+        if room.id == current then return current end
+    end
+    Shared.ui.selectedLoungeRoomId = rooms[1].id
+    return rooms[1].id
+end
+
+local function SelectLoungeRoom(roomId)
+    if roomInteraction_ then roomInteraction_:EndDrag() end
+    Shared.ui.selectedLoungeRoomId = roomId or "lounge_1"
+    print("[ROOM] 选中休息室：" .. tostring(Shared.ui.selectedLoungeRoomId))
     BuildUI()
 end
 
@@ -381,7 +564,6 @@ local function SelectStudioSubTab(subTab)
     if roomInteraction_ then roomInteraction_:EndDrag() end
     Shared.ui.studioSubTab = subTab or "record"
     print("[ROOM] 制作室子页签：" .. tostring(Shared.ui.studioSubTab))
-    SetNotice(Shared.ui.studioSubTab == "mv" and "已切换到「摄影棚」。" or "已切换到「录音棚」。")
     BuildUI()
 end
 
@@ -390,8 +572,9 @@ local function SelectRoom(room)
     activeRoom_ = room
     if room == "practice" then
         EnsureSelectedPracticeRoom()
+    elseif room == "lounge" then
+        EnsureSelectedLoungeRoom()
     end
-    SetNotice("已进入房间「" .. (ROOM_NAMES[room] or room) .. "」。")
     BuildUI()
 end
 
@@ -399,12 +582,21 @@ end
 local function EnterDecorMode()
     if not (activePage_ == "rooms" or activePage_ == "lobby") then return end
     if IsModalOpen() then ClosePrototypeModal() end
+    if roomInteraction_ then roomInteraction_:Cancel() end
     DecorMode.Enter({
         RunCommand = RunCommand,
         GetSimulation = function() return simulation_ end,
-        GetActiveRoom = function() return activeRoom_ end,
+        GetActiveRoom = function()
+            if activeRoom_ == "practice" then return EnsureSelectedPracticeRoom() end
+            if activeRoom_ == "lounge" then return EnsureSelectedLoungeRoom() end
+            return activeRoom_
+        end,
+        OpenBonusModal = OpenDecorBonusModal,
         SetNotice = SetNotice,
         Rebuild = function() BuildUI() end,
+        IsOnline = function()
+            return sessionController_ and sessionController_:IsOnline() == true or false
+        end,
     })
     BuildUI()
 end
@@ -470,6 +662,11 @@ local function GetM2Context()
         editedIdol = editedIdolId_ and simulation_.state.idols[editedIdolId_] or nil,
         SelectPage = SelectPage,
         SelectRoom = SelectRoom,
+        GetActiveRoom = function()
+            if activeRoom_ == "practice" then return EnsureSelectedPracticeRoom() end
+            if activeRoom_ == "lounge" then return EnsureSelectedLoungeRoom() end
+            return activeRoom_
+        end,
         EnterDecorMode = EnterDecorMode,
     }
 end
@@ -789,6 +986,71 @@ local function BuildPracticeSubTabs()
     }
 end
 
+local function LoungeRoomStatus(room)
+    if not room then return "空闲" end
+    for _, schedule in ipairs(simulation_ and simulation_.state and simulation_.state.schedules or {}) do
+        if schedule.roomId == room.id and schedule.kind == "rest" and (schedule.endsAt or 0) > (simulation_.state.now or 0) then
+            return "休息中"
+        end
+    end
+    return "空闲"
+end
+
+local function LoungeSubTab(room, selected, onClick)
+    local bg = selected and COLORS.primary or COLORS.surface
+    local fg = selected and COLORS.white or COLORS.text
+    return UI.Panel {
+        width = 72, height = PRACTICE_SUBTAB_HEIGHT, padding = { 6, 4 }, borderRadius = 16,
+        backgroundColor = bg, alignItems = "center", justifyContent = "center", gap = 2,
+        boxShadow = { { x = 0, y = 3, blur = 8, color = { 40, 20, 40, 28 } } },
+        onClick = onClick,
+        children = {
+            UI.Label { text = "休息室", fontSize = 12, fontWeight = "bold", fontColor = fg, textAlign = "center", maxLines = 1 },
+            UI.Label { text = LoungeRoomStatus(room), fontSize = 10, fontWeight = "bold", fontColor = fg, textAlign = "center", maxLines = 1 },
+        },
+    }
+end
+
+local function LoungeRoomCap()
+    local growth = simulation_ and simulation_.GetCompanyGrowth and simulation_:GetCompanyGrowth() or {}
+    local level = tonumber(growth.level) or 1
+    if level >= 22 then return 5 end
+    if level >= 14 then return 4 end
+    if level >= 6 then return 3 end
+    if level >= 2 then return 2 end
+    return 1
+end
+
+local function ExpandLoungeTab()
+    return UI.Panel {
+        width = 72, height = PRACTICE_SUBTAB_HEIGHT, padding = { 6, 4 }, borderRadius = 16,
+        backgroundColor = COLORS.surface, alignItems = "center", justifyContent = "center", gap = 2,
+        boxShadow = { { x = 0, y = 3, blur = 8, color = { 40, 20, 40, 28 } } },
+        onClick = function() RunCommand("ExpandLoungeRoom", {}) end,
+        children = {
+            UI.Label { text = "+ 扩建", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center", maxLines = 1 },
+            UI.Label { text = "¥60,000", fontSize = 10, fontWeight = "bold", fontColor = COLORS.caption, textAlign = "center", maxLines = 1 },
+        },
+    }
+end
+
+local function BuildLoungeSubTabs()
+    local selectedId = EnsureSelectedLoungeRoom()
+    local rooms = GetLoungeRooms()
+    local kids = {}
+    for _, room in ipairs(rooms) do
+        local roomId = room.id
+        table.insert(kids, LoungeSubTab(room, roomId == selectedId, function() SelectLoungeRoom(roomId) end))
+    end
+    if #rooms < LoungeRoomCap() then table.insert(kids, ExpandLoungeTab()) end
+    return UI.Panel {
+        position = "absolute", left = 12, right = 12,
+        top = ROOM_TAB_TOP + ROOM_TAB_HEIGHT + PRACTICE_SUBTAB_GAP,
+        height = PRACTICE_SUBTAB_HEIGHT, flexDirection = "row", justifyContent = "center",
+        alignItems = "center", gap = 8, pointerEvents = "auto", children = kids,
+    }
+end
+
 -- 制作室子页签状态文案：录音中 / MV 拍摄中 / 空闲
 local function StudioSubTabStatus(subTabId)
     local songs = simulation_ and simulation_.state and simulation_.state.songs or {}
@@ -868,7 +1130,49 @@ local function BuildStudioSubTabs()
 end
 
 
+local function BuildSessionReplacedUI()
+    uiRoot_ = UI.Panel {
+        width = "100%",
+        height = "100%",
+        backgroundColor = { 0, 0, 0, 255 },
+        pointerEvents = "box-only",
+        onPointerDown = function() end,
+        onPointerUp = function() end,
+        onClick = function() end,
+        justifyContent = "center",
+        alignItems = "center",
+        padding = 32,
+        children = {
+            UI.Panel {
+                width = "100%",
+                maxWidth = 360,
+                alignItems = "center",
+                gap = 14,
+                pointerEvents = "none",
+                children = {
+                    UI.Label {
+                        text = "账号已在其他设备登录",
+                        fontSize = 24,
+                        fontWeight = "bold",
+                        fontColor = { 255, 255, 255, 255 },
+                        textAlign = "center",
+                    },
+                    UI.Label {
+                        text = sessionReplacedMessage_ or "当前会话已退出，无法继续进行游戏操作。",
+                        fontSize = 15,
+                        fontColor = { 210, 210, 210, 255 },
+                        textAlign = "center",
+                        whiteSpace = "normal",
+                    },
+                },
+            },
+        },
+    }
+    UI.SetRoot(uiRoot_, true)
+end
+
 function BuildUI()
+    if sessionReplaced_ then return end
     SyncModalState()
     -- 原型模态打开时：禁止整页每帧重绘（防丢点击/闪烁）
     if IsModalOpen() then
@@ -1087,11 +1391,15 @@ function BuildUI()
         if showPracticeSubTabs then
             table.insert(children, BuildPracticeSubTabs())
         end
+        local showLoungeSubTabs = activeRoom_ == "lounge"
+        if showLoungeSubTabs then
+            table.insert(children, BuildLoungeSubTabs())
+        end
         local showStudioSubTabs = activeRoom_ == "studio"
         if showStudioSubTabs then
             table.insert(children, BuildStudioSubTabs())
         end
-        local hasSubTabs = showPracticeSubTabs or showStudioSubTabs
+        local hasSubTabs = showPracticeSubTabs or showLoungeSubTabs or showStudioSubTabs
 
         local headerBottom = ROOM_TAB_TOP + ROOM_TAB_HEIGHT + (hasSubTabs and (PRACTICE_SUBTAB_GAP + PRACTICE_SUBTAB_HEIGHT) or 0)
         table.insert(children, UI.Panel {
@@ -1123,12 +1431,8 @@ function BuildUI()
                 end
             end
         elseif activeRoom_ == "lounge" then
-            for _, schedule in ipairs(simulation_.state.schedules or {}) do
-                if schedule.kind == "rest" and (tonumber(schedule.endsAt) or 0) > (simulation_.state.now or 0) then
-                    hasActiveTask = true
-                    break
-                end
-            end
+            local targetRoomId = EnsureSelectedLoungeRoom()
+            hasActiveTask = simulation_:GetActiveRoomSchedule(targetRoomId) ~= nil
         end
         taskLiftPx_ = hasActiveTask and TASK_LIFT_PX or 0
         local _, logicalHeight = GetLogicalScreenSize()
@@ -1188,11 +1492,11 @@ function BuildUI()
             backgroundColor = COLORS.canvas,
             overflow = "hidden", pointerEvents = "auto",
             children = {
-                UI.ScrollView {
+                EnableDragScroll(UI.ScrollView {
                     flexGrow = 1, flexBasis = 0, scrollY = true, scrollX = false,
                     showScrollbar = false, gap = 10,
                     children = BuildPageContent(),
-                },
+                }),
             },
         })
     end
@@ -1243,6 +1547,10 @@ function BuildUI()
 end
 
 local function BuildRootUI()
+    if sessionReplaced_ then
+        BuildSessionReplacedUI()
+        return
+    end
     if onboarding_ and onboarding_:IsBlocking() then
         uiRoot_ = OnboardingUI.Build(onboarding_)
         UI.SetRoot(uiRoot_, true)
@@ -1332,7 +1640,9 @@ GetRoomsPageSignature = function()
     local parts = {
         tostring(activeRoom_ or ""),
         tostring(Shared.ui.selectedPracticeRoomId or ""),
+        tostring(Shared.ui.selectedLoungeRoomId or ""),
         tostring(#GetPracticeRooms()),
+        tostring(#GetLoungeRooms()),
         tostring(Shared.ui.studioSubTab or "record"),
     }
     -- 制作室子页签的状态文案（录音中/拍摄中/空闲）随制作任务变化，需要触发重建
@@ -1482,27 +1792,51 @@ local function SetBarValue(id, value)
     return false
 end
 
+local function SetBarWidth(id, fraction)
+    local function apply(root)
+        if not root or not root.FindById then return false end
+        local node = root:FindById(id)
+        if node and node.SetWidth then
+            node:SetWidth(string.format("%.1f%%", math.max(0, math.min(1, fraction)) * 100))
+            return true
+        end
+        return false
+    end
+    if apply(uiRoot_) then return true end
+    if apply(activeModal_) then return true end
+    return false
+end
+
 -- 制作室任务进度（录音/MV）：房间页就地刷新倒计时与进度条
 local function RefreshStudioLiveTexts()
     local Catalogs = require("IdolCompany.Data.Catalogs")
-    local RoomService = require("IdolCompany.Domain.RoomService")
     local now = GetDisplayNow()
     local songs = simulation_.state.songs or {}
     local subTab = Shared.ui.studioSubTab or "record"
-    local endsAt, totalHours
+    local song, endsAt, totalSeconds, acceleratedSeconds, startedAt
     if subTab == "mv" then
-        totalHours = RoomService.MvHours(simulation_.state)
         for _, s in pairs(songs) do
             if s.mvState == "shooting" and s.mvEndsAt then
+                song = s
                 endsAt = s.mvEndsAt
+                totalSeconds = s.mvTotalSeconds
+                    or ((s.mvStartedAt and (s.mvEndsAt - s.mvStartedAt))
+                        or ((Catalogs.MV and Catalogs.MV.hours or 6) * Time.HOUR))
+                acceleratedSeconds = s.mvAcceleratedSeconds or 0
+                startedAt = s.mvStartedAt or now
                 break
             end
         end
     else
-        totalHours = RoomService.RecordHours(simulation_.state)
         for _, s in pairs(songs) do
             if s.state == "recording" and s.recordEndsAt then
+                song = s
                 endsAt = s.recordEndsAt
+                totalSeconds = s.recordTotalSeconds
+                    or ((s.recordStartedAt and (s.recordEndsAt - s.recordStartedAt))
+                        or (Catalogs.RECORDING.hours * Time.HOUR))
+                acceleratedSeconds = s.recordAcceleratedSeconds or 0
+                startedAt = s.recordStartedAt or now
                 break
             end
         end
@@ -1510,15 +1844,63 @@ local function RefreshStudioLiveTexts()
     if not endsAt then return end
     local remain = math.max(0, endsAt - now)
     SetLabelText("studio_task_remain", "剩余 " .. Time.FormatDuration(remain))
-    local total = totalHours * Time.HOUR
-    if total > 0 then
-        SetBarValue("studio_task_bar", math.min(1, math.max(0, 1 - remain / total)))
+    if song and totalSeconds and totalSeconds > 0 then
+        SetBarValue("studio_task_bar", Shared.TaskProgress(startedAt, totalSeconds, acceleratedSeconds, now))
     end
+end
+
+-- 练习室/教学室训练 + 休息室休息的进度就地刷新（倒计时 + 进度条）
+local function RefreshRoomScheduleLiveTexts()
+    local now = GetDisplayNow()
+    local roomId = nil
+    if activeRoom_ == "practice" then
+        roomId = Shared.ui.selectedPracticeRoomId or "practice_1"
+    elseif activeRoom_ == "classroom" then
+        roomId = "classroom"
+    elseif activeRoom_ == "lounge" then
+        roomId = EnsureSelectedLoungeRoom()
+    end
+    if not roomId then return end
+
+    local schedule = simulation_.GetActiveRoomSchedule and simulation_:GetActiveRoomSchedule(roomId)
+    if not schedule then return end
+    local startedAt = tonumber(schedule.startedAt) or now
+    local endsAt = tonumber(schedule.endsAt) or now
+    local remain = math.max(0, endsAt - now)
+    local remainHours = remain / Time.HOUR
+    local remainText = remainHours >= 1
+        and string.format("剩余 %.1f 小时", remainHours)
+        or string.format("剩余 %d 分钟", math.max(1, math.ceil(remain / 60)))
+    local totalSeconds = tonumber(schedule.totalSeconds) or math.max(1, endsAt - startedAt)
+    local progress = Shared.TaskProgress(startedAt, totalSeconds, schedule.acceleratedSeconds, now)
+
+    if schedule.kind == "rest" then
+        SetLabelText("lounge_remain", remainText)
+        SetBarValue("lounge_bar", progress)
+        return
+    end
+
+    local Catalogs = require("IdolCompany.Data.Catalogs")
+    local intensity = Catalogs.INTENSITY[schedule.intensity]
+    local prefix = intensity and intensity.label or "标准"
+    local release = schedule.releaseId and simulation_.state.releases[schedule.releaseId] or nil
+    if schedule.prep and release then prefix = release.title or "专辑筹备" end
+    SetLabelText("room_train_remain", prefix .. " · " .. remainText)
+    SetBarValue("room_train_bar", progress)
 end
 
 -- 专辑详情弹窗内曲目双标签的实时刷新（录音/MV 倒计时与完成态）
 local function RefreshModalLiveTexts()
     if not IsModalOpen() then return end
+    -- 加速弹窗：剩余时间与进度条就地刷新
+    if activeModalKey_ == "speed_up" then
+        local info = M2Pages.GetSpeedUpProgress and M2Pages.GetSpeedUpProgress({ simulation = simulation_ }) or nil
+        if info then
+            SetLabelText("speedup_remain", "剩余 " .. Time.FormatDuration(info.remaining))
+            SetBarValue("speedup_bar", info.progress)
+        end
+        return
+    end
     if activeModalKey_ ~= "album_detail" then return end
     local now = GetDisplayNow()
     for _, song in pairs(simulation_.state.songs or {}) do
@@ -1596,6 +1978,7 @@ RefreshLiveTexts = function()
     end
     if activePage_ == "rooms" or activePage_ == "lobby" then
         RefreshStudioLiveTexts()
+        RefreshRoomScheduleLiveTexts()
     end
     if activePage_ == "groups" then
         -- 组合页筹备状态板的曲目录音/MV 双标签就地刷新（倒计时与完成态）
@@ -1634,8 +2017,31 @@ RefreshLiveTexts = function()
             SetLabelText("group_card_fans_" .. tostring(group.id), "粉丝  " .. FormatNumber(group.groupFans))
         end
     elseif activePage_ == "produce" or activePage_ == "production" or activePage_ == "inventory" then
+        -- 员工培训状态变化：整页重建（确保培训进度行出现/消失）
+        if Shared.ui.staffTrainChanged then
+            Shared.ui.staffTrainChanged = false
+            BuildUI()
+            return
+        end
         local soonest, left
         local displayNow = GetDisplayNow()
+        -- 就地刷新培训进度与剩余时间
+        local trainCatalogs = require("IdolCompany.Data.Catalogs")
+        for _, staff in pairs(simulation_.state.staff or {}) do
+            if staff.trainEndsAt and staff.trainStartedAt then
+                if staff.trainEndsAt <= displayNow then
+                    Shared.ui.staffTrainChanged = true
+                else
+                    local trainDef = trainCatalogs.STAFF_TRAINING[staff.trainKind]
+                    local trainTotal = math.max(1, (trainDef and trainDef.hours or 2) * Time.HOUR)
+                    local remain = math.max(0, staff.trainEndsAt - displayNow)
+                    local elapsed = math.max(0, displayNow - (staff.trainStartedAt or (staff.trainEndsAt - trainTotal)))
+                    local progress = math.max(0, math.min(1, elapsed / trainTotal))
+                    SetBarWidth("staff_train_bar_" .. tostring(staff.id), progress)
+                    SetLabelText("staff_train_remain_" .. tostring(staff.id), "培训中 · 剩余 " .. Time.FormatDuration(remain))
+                end
+            end
+        end
         for _, song in pairs(simulation_.state.songs or {}) do
             if song.state == "producing" and song.produceEndsAt then
                 local remain = math.max(0, song.produceEndsAt - displayNow)
@@ -1693,6 +2099,20 @@ local function SetupCompanySession(profile)
             end,
             CreateRemoteSession = function() return RemoteCompanySessionAdapter.New() end,
             SetNotice = SetNotice,
+            ClearNotice = function()
+                floatingNotice_:Clear()
+            end,
+            ShowSessionReplaced = function(message)
+                print("[NETWORK] 客户端进入异地登录锁定：" .. tostring(message))
+                if sessionReplaced_ then return end
+                sessionReplaced_ = true
+                sessionReplacedMessage_ = message
+                if modalController_ then modalController_:Close() end
+                SyncModalState()
+                if roomInteraction_ then roomInteraction_:Cancel() end
+                if DecorMode.IsActive() then DecorMode.Exit() end
+                BuildRootUI()
+            end,
             SetServerTimeBase = function(serverTime, stateNow)
                 serverNowBase_ = tonumber(serverTime)
                 stateNowBase_ = stateNow
@@ -1708,6 +2128,10 @@ local function SetupCompanySession(profile)
             ShouldRebuildPage = ShouldRebuildForCurrentPage,
             BuildUI = BuildUI,
             RefreshLiveTexts = RefreshLiveTexts,
+            SetSelectedLoungeRoom = function(roomId)
+                Shared.ui.selectedLoungeRoomId = roomId
+                print("[ROOM] 扩建成功，切到 " .. tostring(roomId))
+            end,
             SetSelectedPracticeRoom = function(roomId)
                 Shared.ui.selectedPracticeRoomId = roomId
                 print("[ROOM] 扩建成功，切到 " .. tostring(roomId))
@@ -2026,7 +2450,11 @@ function Start()
 
     roomInteraction_ = RoomInteraction.New({
         GetActivePage = function() return activePage_ end,
-        GetActiveRoom = function() return activeRoom_ end,
+        GetActiveRoom = function()
+            if activeRoom_ == "practice" then return EnsureSelectedPracticeRoom() end
+            if activeRoom_ == "lounge" then return EnsureSelectedLoungeRoom() end
+            return activeRoom_
+        end,
         ToLogical = GetLogicalPointer,
         GetLogicalScreenSize = GetLogicalScreenSize,
         GetRoomViewport = GetRoomViewport,
@@ -2034,6 +2462,8 @@ function Start()
         GetOfficeSimulation = function() return officeManagerSimulation_ end,
         floorRatio = FLOOR_RATIO,
     })
+    -- 主循环由 BeginFrame 事件驱动（注册在 UI.Init 之后确保收到事件分发）。
+    -- 真实环境中 Update 事件经常不分发（日志证实），而 BeginFrame 每帧可靠触发。
     UI.Init({ theme = LUMEN_THEME, scale = UI.Scale.DEFAULT, autoEvents = { input = true, update = true, render = true } })
     modalController_ = ModalController.New({ UI = UI, COLORS = COLORS, MODAL_SHADOW = MODAL_SHADOW })
     onboarding_ = Onboarding.New(characterEditor_, {
@@ -2062,7 +2492,10 @@ function Start()
         SyncOfficeManager(playerProfile_)
     end
     SubscribeToEvent(nvgContext_, "NanoVGRender", "HandleNanoVGRender")
-    SubscribeToEvent("Update", "HandleUpdate")
+    -- 主循环由 BeginFrame 每帧驱动（Update 事件在真实环境经常不分发，BeginFrame 可靠）。
+    SubscribeToEvent("BeginFrame", function(_, eventData)
+        HandleBeginFrameFallback("BeginFrame", eventData)
+    end)
     SubscribeToEvent("MouseButtonDown", "HandlePracticeMouseDown")
     SubscribeToEvent("MouseMove", "HandlePracticeMouseMove")
     SubscribeToEvent("MouseButtonUp", "HandlePracticeMouseUp")
@@ -2090,10 +2523,25 @@ function Stop()
     if nvgContext_ then nvgDelete(nvgContext_) nvgContext_ = nil end
 end
 
+--- BeginFrame 主循环驱动：每帧执行主循环逻辑。
+--- 真实环境中 Update 事件经常不分发，因此主循环由 BeginFrame 驱动；异常时记录日志。
+---@param eventType string
+---@param eventData table
+function HandleBeginFrameFallback(eventType, eventData)
+    local okInner, errInner = pcall(HandleUpdateInner, eventType, eventData)
+    if not okInner then
+        print("[LUMEN] 主循环异常：" .. tostring(errInner))
+    end
+end
+
 ---@param eventType string
 ---@param eventData UpdateEventData
-function HandleUpdate(eventType, eventData)
+function HandleUpdateInner(eventType, eventData)
     local rawDelta = eventData:GetFloat("TimeStep")
+    -- 兜底：部分环境（如 BeginFrame 事件）的 TimeStep 可能为 0，改用引擎帧时间
+    if rawDelta <= 0 then
+        rawDelta = GetTime():GetTimeStep()
+    end
     local delta = rawDelta
     if sessionController_ and not (onboarding_ and onboarding_:IsBlocking()) then
         delta = select(1, sessionController_:Update(rawDelta))
@@ -2136,9 +2584,10 @@ function HandleUpdate(eventType, eventData)
             end
             practiceRoomSimulation_:SyncMembers(filtered, nil)
         elseif activeRoom_ == "lounge" then
+            local roomId = EnsureSelectedLoungeRoom()
             local filtered = {}
             for _, idol in ipairs(idols) do
-                if idol.roomId == "lounge" then
+                if idol.roomId == roomId then
                     table.insert(filtered, idol)
                 end
             end
@@ -2157,8 +2606,10 @@ function HandleUpdate(eventType, eventData)
             practiceRoomSimulation_:SyncMembers({}, nil)
         end
     end
-    practiceRoomSimulation_:Tick(delta)
-    officeManagerSimulation_:Tick(delta)
+    if not DecorMode.IsActive() then
+        practiceRoomSimulation_:Tick(delta)
+        officeManagerSimulation_:Tick(delta)
+    end
 
     if stressActorCount_ > 3 then
         perfLogAccumulator_ = perfLogAccumulator_ + delta
@@ -2203,8 +2654,10 @@ end
 ---@param eventType string
 ---@param eventData MouseButtonDownEventData
 function HandlePracticeMouseDown(eventType, eventData)
+    if sessionReplaced_ then return end
     if eventData:GetInt("Button") ~= MOUSEB_LEFT then return end
     if DecorMode.IsActive() then
+        if IsModalOpen() then return end
         local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
         local w, h = GetLogicalScreenSize()
         DecorMode.BeginDrag(lx, ly, w, h)
@@ -2216,7 +2669,9 @@ end
 ---@param eventType string
 ---@param eventData MouseMoveEventData
 function HandlePracticeMouseMove(eventType, eventData)
+    if sessionReplaced_ then return end
     if DecorMode.IsActive() then
+        if IsModalOpen() then return end
         local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
         DecorMode.UpdateDrag(lx, ly)
         return
@@ -2227,8 +2682,10 @@ end
 ---@param eventType string
 ---@param eventData MouseButtonUpEventData
 function HandlePracticeMouseUp(eventType, eventData)
+    if sessionReplaced_ then return end
     if eventData:GetInt("Button") ~= MOUSEB_LEFT then return end
     if DecorMode.IsActive() then
+        if IsModalOpen() then return end
         local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
         local w, h = GetLogicalScreenSize()
         DecorMode.EndDrag(lx, ly, w, h)
@@ -2240,7 +2697,9 @@ end
 ---@param eventType string
 ---@param eventData TouchBeginEventData
 function HandlePracticeTouchBegin(eventType, eventData)
+    if sessionReplaced_ then return end
     if DecorMode.IsActive() then
+        if IsModalOpen() then return end
         local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
         local w, h = GetLogicalScreenSize()
         DecorMode.BeginDrag(lx, ly, w, h)
@@ -2254,7 +2713,9 @@ end
 ---@param eventType string
 ---@param eventData TouchMoveEventData
 function HandlePracticeTouchMove(eventType, eventData)
+    if sessionReplaced_ then return end
     if DecorMode.IsActive() then
+        if IsModalOpen() then return end
         local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
         DecorMode.UpdateDrag(lx, ly)
         return
@@ -2267,7 +2728,9 @@ end
 ---@param eventType string
 ---@param eventData TouchEndEventData
 function HandlePracticeTouchEnd(eventType, eventData)
+    if sessionReplaced_ then return end
     if DecorMode.IsActive() then
+        if IsModalOpen() then return end
         local lx, ly = GetLogicalPointer(eventData:GetInt("X"), eventData:GetInt("Y"))
         local w, h = GetLogicalScreenSize()
         DecorMode.EndDrag(lx, ly, w, h)
@@ -2282,6 +2745,14 @@ function HandleNanoVGRender(eventType, eventData)
     local dpr = graphics:GetDPR()
     local logicalWidth, logicalHeight = physicalWidth / dpr, physicalHeight / dpr
     nvgBeginFrame(nvgContext_, logicalWidth, logicalHeight, dpr)
+    if sessionReplaced_ then
+        nvgBeginPath(nvgContext_)
+        nvgRect(nvgContext_, 0, 0, logicalWidth, logicalHeight)
+        nvgFillColor(nvgContext_, nvgRGBA(0, 0, 0, 255))
+        nvgFill(nvgContext_)
+        nvgEndFrame(nvgContext_)
+        return
+    end
     if onboarding_ and onboarding_:IsBlocking() and onboarding_.state == "appearance" then
         characterEditor_:Draw(nvgContext_, fontId_, logicalWidth, logicalHeight, elapsed_, true)
     elseif onboarding_ and onboarding_:IsBlocking() then
@@ -2291,8 +2762,11 @@ function HandleNanoVGRender(eventType, eventData)
     elseif activePage_ == "rooms" or activePage_ == "lobby" then
         -- 房间页由 NanoVG 绘制场景；其他业务页完全交给 UI 层，避免残留黑色场景层。
         RoomRenderer.ROOM_VIEWPORT = GetRoomViewport()
-        RoomRenderer.Draw(nvgContext_, fontId_, logicalWidth, logicalHeight, simulation_, activeRoom_, elapsed_,
-            true, practiceRoomSimulation_, officeManagerSimulation_)
+        local renderRoom = activeRoom_
+        if activeRoom_ == "practice" then renderRoom = EnsureSelectedPracticeRoom() end
+        if activeRoom_ == "lounge" then renderRoom = EnsureSelectedLoungeRoom() end
+        RoomRenderer.Draw(nvgContext_, fontId_, logicalWidth, logicalHeight, simulation_, renderRoom, elapsed_,
+            true, practiceRoomSimulation_, officeManagerSimulation_, not DecorMode.IsActive())
         if DecorMode.IsActive() then
             DecorMode.ClampScroll(logicalWidth)
             DecorMode.Draw(nvgContext_, fontId_, logicalWidth, logicalHeight)

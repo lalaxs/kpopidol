@@ -251,6 +251,9 @@ function ProductionService.StartSongProduction(sim, payload)
     song.emergenceBonus = recipeBonus
     song.emergenceDims = emergence and emergence.dims or nil
     song.produceEndsAt = sim.state.now + tierInfo.hours * Time.HOUR
+    song.produceStartedAt = sim.state.now
+    song.produceTotalSeconds = tierInfo.hours * Time.HOUR
+    song.produceAcceleratedSeconds = 0
     song.recordedAt = nil
 
     producer.busySongId = song.id
@@ -271,9 +274,9 @@ function ProductionService.StartSongProduction(sim, payload)
 
     sim.state.songs[song.id] = song
     if emergence then
-        Shared.PushNotice(sim.state, string.format("开始制作《%s》· 涌现「%s」· %s · 预计 %.1f 小时", song.title, emergence.name, tierInfo.name, tierInfo.hours))
+        Shared.PushNotice(sim.state, string.format("开始制作《%s》· 涌现「%s」· %s · 预计 %s", song.title, emergence.name, tierInfo.name, Time.FormatHours(tierInfo.hours)))
     else
-        Shared.PushNotice(sim.state, string.format("开始制作《%s》· %s · 预计 %.1f 小时", song.title, tierInfo.name, tierInfo.hours))
+        Shared.PushNotice(sim.state, string.format("开始制作《%s》· %s · 预计 %s", song.title, tierInfo.name, Time.FormatHours(tierInfo.hours)))
     end
     sim:_SyncLegacyViews()
     return Shared.Ok("制作已开始", song)

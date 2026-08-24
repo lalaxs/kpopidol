@@ -2,6 +2,7 @@
   RoomsPanel.lua — registers into M2Pages table
 ]]
 
+---@param M2Pages table<string, function>
 return function(M2Pages)
 local Shared = require("IdolCompany.UI.Shared")
 local Catalogs = require("IdolCompany.Data.Catalogs")
@@ -37,29 +38,12 @@ function M2Pages.GetRoomTabs()
 end
 
 function M2Pages.GetRoomActions(ctx, roomId)
-    local sim = ctx.simulation
-    local run = ctx.RunCommand
     if roomId == "office" then
         return {
-            { text = "公司概况", hint = "资金粉丝灵感日薪", onClick = function()
-                local f = sim:GetFinancialSummary()
-                ctx.OpenModal({
-                    key = "company_overview",
-                    title = "公司概况",
-                    subtitle = sim.state.name,
-                    body = function()
-                        return ctx.UI.Panel {
-                            gap = 8,
-                            children = {
-                                ctx.UI.Label { text = "资金 " .. FormatNumber(f.cash), fontSize = 14, fontWeight = "bold", fontColor = ctx.COLORS.text },
-                                ctx.UI.Label { text = "粉丝 " .. FormatNumber(f.fans), fontSize = 12, fontColor = ctx.COLORS.mintText },
-                                ctx.UI.Label { text = "灵感 " .. FormatNumber(f.inspiration) .. " · 日薪合计 " .. FormatNumber(f.dailyPayroll), fontSize = 12, fontColor = ctx.COLORS.caption, whiteSpace = "normal" },
-                                ctx.UI.Label { text = sim:GetTimeText(), fontSize = 11, fontColor = ctx.COLORS.caption },
-                            },
-                        }
-                    end,
-                    footer = nil,
-                })
+            { text = "公司概况", hint = "昨日报告 · 资金粉丝日薪", onClick = function()
+                if M2Pages.OpenCompanyOverview then
+                    M2Pages.OpenCompanyOverview(ctx)
+                end
             end },
             { text = "音源", hint = "实时 / 日 / 周榜", full = true, onClick = function()
                 M2Pages.OpenMusicChart(ctx)
@@ -114,45 +98,13 @@ function M2Pages.GetRoomActions(ctx, roomId)
             end },
         }
     else -- lounge
+        local loungeRoomId = ui.selectedLoungeRoomId or "lounge_1"
         return {
-            { text = "全体休息 2h", hint = "恢复状态", onClick = function()
-                run("StartRest", { hours = 2 })
+            { text = "安排成员", hint = "只放入房间", onClick = function()
+                M2Pages.OpenRoomMemberPicker(ctx, loungeRoomId)
             end },
-            { text = "谁在休息", hint = "状态一览", onClick = function()
-                local IdolWidgets = require("IdolCompany.UI.IdolWidgets")
-                ctx.OpenModal({
-                    key = "rest_list",
-                    title = "谁在休息",
-                    body = function()
-                        local cards = {}
-                        for _, idol in ipairs(sim:GetIdols()) do
-                            local iid = idol.id
-                            table.insert(cards, IdolWidgets.IdolCard(ctx, {
-                                idol = idol,
-                                sim = sim,
-                                trailing = IdolWidgets.StatusLabel(idol),
-                                onClick = function()
-                                    if ctx.CloseModal then ctx.CloseModal() end
-                                    M2Pages.OpenIdolProfile(ctx, iid)
-                                end,
-                            }))
-                        end
-                        if #cards == 0 then
-                            return ctx.UI.Label { text = "暂无成员", fontSize = 12, fontColor = ctx.COLORS.caption }
-                        end
-                        return ctx.UI.ScrollView {
-                            flexGrow = 1, scrollY = true, gap = 8,
-                            children = { IdolWidgets.IdolCardGrid(ctx, cards, 3) },
-                        }
-                    end,
-                    footer = nil,
-                })
-            end },
-            { text = "回办公室", hint = "切换房间", onClick = function()
-                if ctx.SelectRoom then ctx.SelectRoom("office") end
-            end },
-            { text = "去练习室", hint = "切换房间", onClick = function()
-                if ctx.SelectRoom then ctx.SelectRoom("practice") end
+            { text = "休息", hint = "给房内成员", onClick = function()
+                M2Pages.OpenLoungeRestPicker(ctx, loungeRoomId)
             end },
         }
     end
@@ -333,14 +285,14 @@ local function BuildEstimateText(sim, roomId)
         hours = ui.assignHours,
     }) or nil
     if not estimate then
-        return "练唱 · 标准 · 2 小时", "预估暂不可用", "体力 暂无变化", "心情 暂无变化"
+        return "练唱 · 标准 · 1 小时", "预估暂不可用", "体力 暂无变化", "心情 暂无变化"
     end
     local target = estimate.target
     local intensity = estimate.intensity
-    local title = string.format("%s · %s · %d 小时",
+    local title = string.format("%s · %s · %s",
         target and target.label or "未选目标",
         intensity and intensity.label or "标准",
-        estimate.hours or 2)
+        Time.FormatHours(estimate.hours or 1))
     local stat = STAT_LABELS[target and target.stat] or "属性"
     -- 属性收益按心情 + IQ 结算，带 ±10% 波动区间
     local ups = { string.format("%s +%s", stat, FormatDelta(estimate.gainMin, estimate.gainMax)) }
@@ -429,9 +381,10 @@ function M2Pages.GetRoomTrainingInfo(ctx, roomKey)
     local now = sim.state.now or 0
     local startedAt = tonumber(schedule.startedAt) or now
     local endsAt = tonumber(schedule.endsAt) or now
-    local span = math.max(1, endsAt - startedAt)
+    local totalSeconds = tonumber(schedule.totalSeconds) or math.max(1, endsAt - startedAt)
     local remain = math.max(0, endsAt - now)
-    local progress = MathUtil.Clamp((now - startedAt) / span, 0, 1)
+    -- 进度 = 已消耗(含累计加速量) / 原始计划总时长（加速不改变总时长）
+    local progress = Shared.TaskProgress(startedAt, totalSeconds, schedule.acceleratedSeconds, now)
     local target = Catalogs.PRACTICE_TARGETS[schedule.target]
     local intensity = Catalogs.INTENSITY[schedule.intensity]
     local names = {}
@@ -440,13 +393,7 @@ function M2Pages.GetRoomTrainingInfo(ctx, roomKey)
         if idol then table.insert(names, idol.name) end
         if #names >= 3 then break end
     end
-    local remainHours = remain / Time.HOUR
-    local remainText
-    if remainHours >= 1 then
-        remainText = string.format("剩余 %.1f 小时", remainHours)
-    else
-        remainText = string.format("剩余 %d 分钟", math.max(1, math.ceil(remain / 60)))
-    end
+    local remainText = "剩余 " .. Time.FormatDuration(remain)
     local verb = schedule.lesson and "上课" or (schedule.prep and "专辑筹备" or "基础训练")
     local who = #names > 0 and table.concat(names, "、") or tostring(#(schedule.idolIds or {})) .. " 人"
     if #(schedule.idolIds or {}) > #names then
@@ -501,20 +448,46 @@ function M2Pages.BuildRoomProgress(ctx, roomKey)
                                 maxLines = 1,
                             },
                             UI.Label {
-                                text = info.people .. " · " .. info.detail,
+                                text = info.people,
+                                fontSize = 10,
+                                fontColor = COLORS.lavenderText,
+                                maxLines = 1,
+                            },
+                            -- 剩余时间：带 id，供 main.RefreshLiveTexts 就地刷新（训练倒计时）
+                            UI.Label {
+                                id = "room_train_remain",
+                                text = info.detail,
                                 fontSize = 10,
                                 fontColor = COLORS.lavenderText,
                                 maxLines = 1,
                             },
                         },
                     },
+                    -- 加速按钮：打开加速弹窗选择加速券
+                    UI.Button {
+                        text = "加速",
+                        variant = "secondary",
+                        width = 76,
+                        height = 38,
+                        fontSize = 13,
+                        borderRadius = 19,
+                        borderWidth = 1,
+                        borderColor = COLORS.lavender,
+                        backgroundColor = COLORS.surface,
+                        textColor = COLORS.lavenderText,
+                        onClick = function()
+                            if M2Pages.OpenSpeedUp then
+                                M2Pages.OpenSpeedUp(ctx, "practice", info.schedule.id)
+                            end
+                        end,
+                    },
                     UI.Button {
                         text = info.cancelText,
                         variant = "secondary",
-                        width = 84,
-                        height = 30,
-                        fontSize = 11,
-                        borderRadius = 15,
+                        width = 96,
+                        height = 38,
+                        fontSize = 13,
+                        borderRadius = 19,
                         borderWidth = 1,
                         borderColor = COLORS.lavender,
                         backgroundColor = COLORS.surface,
@@ -526,34 +499,31 @@ function M2Pages.BuildRoomProgress(ctx, roomKey)
                     },
                 },
             },
-            -- 胶囊进度条（参考专辑封套制作样式）：白色轨道底，紫色填充
-            UI.Panel {
+            -- 胶囊进度条（参考专辑封套制作样式）：白色轨道底，紫色填充；带 id 供就地刷新
+            UI.ProgressBar {
+                id = "room_train_bar",
+                value = info.progress,
+                max = 1,
                 height = 10,
-                borderRadius = 5,
+                variant = "primary",
+                showLabel = false,
+                fillColor = COLORS.lavender,
                 backgroundColor = COLORS.surface,
                 borderWidth = 0,
-                overflow = "hidden",
-                children = {
-                    UI.Panel {
-                        width = string.format("%.0f%%", MathUtil.Clamp((info.progress or 0) * 100, 0, 100)),
-                        height = 10,
-                        borderRadius = 5,
-                        backgroundColor = COLORS.lavender,
-                        borderWidth = 0,
-                    },
-                },
+                borderRadius = 5,
             },
         },
     }
 end
 
 --- 当前进行中的休息日程信息（休息室挂机进度展示）
-function M2Pages.GetRoomRestInfo(ctx)
+function M2Pages.GetRoomRestInfo(ctx, roomKey)
     local sim = ctx.simulation
+    local roomId = roomKey or ui.selectedLoungeRoomId or "lounge_1"
     local now = sim.state.now or 0
     local best
     for _, schedule in ipairs(sim.state.schedules or {}) do
-        if schedule.kind == "rest" and (tonumber(schedule.endsAt) or 0) > now then
+        if schedule.kind == "rest" and schedule.roomId == roomId and (tonumber(schedule.endsAt) or 0) > now then
             if not best or (tonumber(schedule.startedAt) or 0) > (tonumber(best.startedAt) or 0) then
                 best = schedule
             end
@@ -565,26 +535,20 @@ function M2Pages.GetRoomRestInfo(ctx)
     local span = math.max(1, endsAt - startedAt)
     local remain = math.max(0, endsAt - now)
     local progress = MathUtil.Clamp((now - startedAt) / span, 0, 1)
-    local remainText
-    local remainHours = remain / Time.HOUR
-    if remainHours >= 1 then
-        remainText = string.format("剩余 %.1f 小时", remainHours)
-    else
-        remainText = string.format("剩余 %d 分钟", math.max(1, math.ceil(remain / 60)))
-    end
+    local remainText = "剩余 " .. Time.FormatDuration(remain)
     return {
         schedule = best,
         progress = progress,
-        title = string.format("休息中 · %g 小时", span / Time.HOUR),
+        title = "休息中 · " .. Time.FormatDuration(span),
         people = tostring(#(best.idolIds or {})) .. " 人恢复中",
         detail = remainText,
     }
 end
 
 --- 休息室进度条：样式参考「专辑封套制作」进度条
-function M2Pages.BuildLoungeProgress(ctx)
+function M2Pages.BuildLoungeProgress(ctx, roomKey)
     local UI, COLORS = ctx.UI, ctx.COLORS
-    local info = M2Pages.GetRoomRestInfo(ctx)
+    local info = M2Pages.GetRoomRestInfo(ctx, roomKey)
     if not info then return nil end
     return UI.Panel {
         gap = 8,
@@ -610,31 +574,53 @@ function M2Pages.BuildLoungeProgress(ctx)
                                 maxLines = 1,
                             },
                             UI.Label {
-                                text = info.people .. " · " .. info.detail,
+                                text = info.people,
+                                fontSize = 10,
+                                fontColor = COLORS.lavenderText,
+                                maxLines = 1,
+                            },
+                            -- 剩余时间：带 id，供 main.RefreshLiveTexts 就地刷新（休息倒计时）
+                            UI.Label {
+                                id = "lounge_remain",
+                                text = info.detail,
                                 fontSize = 10,
                                 fontColor = COLORS.lavenderText,
                                 maxLines = 1,
                             },
                         },
                     },
-                },
-            },
-            -- 胶囊进度条（参考专辑封套制作样式）：白色轨道底，紫色填充
-            UI.Panel {
-                height = 10,
-                borderRadius = 5,
-                backgroundColor = COLORS.surface,
-                borderWidth = 0,
-                overflow = "hidden",
-                children = {
-                    UI.Panel {
-                        width = string.format("%.0f%%", MathUtil.Clamp((info.progress or 0) * 100, 0, 100)),
-                        height = 10,
-                        borderRadius = 5,
-                        backgroundColor = COLORS.lavender,
-                        borderWidth = 0,
+                    -- 加速按钮：打开加速弹窗选择加速券（休息室）
+                    UI.Button {
+                        text = "加速",
+                        variant = "secondary",
+                        width = 76,
+                        height = 38,
+                        fontSize = 13,
+                        borderRadius = 19,
+                        borderWidth = 1,
+                        borderColor = COLORS.lavender,
+                        backgroundColor = COLORS.surface,
+                        textColor = COLORS.lavenderText,
+                        onClick = function()
+                            if M2Pages.OpenSpeedUp then
+                                M2Pages.OpenSpeedUp(ctx, "practice", info.schedule.id)
+                            end
+                        end,
                     },
                 },
+            },
+            -- 胶囊进度条（参考专辑封套制作样式）：白色轨道底，紫色填充；带 id 供就地刷新
+            UI.ProgressBar {
+                id = "lounge_bar",
+                value = info.progress,
+                max = 1,
+                height = 10,
+                variant = "primary",
+                showLabel = false,
+                fillColor = COLORS.lavender,
+                backgroundColor = COLORS.surface,
+                borderWidth = 0,
+                borderRadius = 5,
             },
         },
     }
@@ -712,6 +698,7 @@ function M2Pages.OpenRoomMemberPicker(ctx, roomId)
     roomId = roomId or ui.selectedPracticeRoomId or "practice_1"
     local isClassroom = roomId == "classroom"
     local isStudio = roomId == "studio"
+    local isLounge = type(roomId) == "string" and roomId:find("^lounge_") ~= nil
     -- 制作室按当前子页签确定放入哪个棚（录音棚 record / 摄影棚 mv）
     if isStudio then
         ui.assignStudioZone = ui.studioSubTab == "mv" and "mv" or "record"
@@ -757,8 +744,8 @@ function M2Pages.OpenRoomMemberPicker(ctx, roomId)
     ctx.OpenModal({
         key = "room_members",
         title = isStudio and ("安排" .. (ui.assignStudioZone == "mv" and "摄影棚" or "录音棚") .. "成员")
-            or (isClassroom and "安排上课成员" or "安排练习成员"),
-        subtitle = (not isStudio) and "只把人选进房间，不会开始训练。" or nil,
+            or (isLounge and "安排休息成员" or (isClassroom and "安排上课成员" or "安排练习成员")),
+        subtitle = (not isStudio) and "只把人选进房间，不会开始" .. (isLounge and "休息。" or "训练。") or nil,
         modalSize = "fullscreen",
         body = function()
             local kids = {}
@@ -918,6 +905,242 @@ function M2Pages.OpenRoomMemberPicker(ctx, roomId)
     })
 end
 
+function M2Pages.OpenLoungeRestPicker(ctx, roomId)
+    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
+    roomId = roomId or ui.selectedLoungeRoomId or "lounge_1"
+    local run = ctx.RunCommand
+    local RoomService = require("IdolCompany.Domain.RoomService")
+    local occupants = sim.GetRoomOccupants and sim:GetRoomOccupants(roomId) or {}
+    if #occupants == 0 then
+        ctx.SetNotice("请先安排成员进入休息室")
+        return
+    end
+    if M2Pages.GetRoomRestInfo(ctx, roomId) then
+        ctx.SetNotice("休息室正在休息，请结束后再安排")
+        return
+    end
+
+    local allowedHours = RoomService.GetAllowedHours(sim.state, "lounge")
+    local selectedHours = ui.loungeRestHours
+    local validHours = false
+    for _, hours in ipairs(allowedHours) do
+        if hours == selectedHours then
+            validHours = true
+            break
+        end
+    end
+    if not validHours then
+        selectedHours = allowedHours[1] or 1
+    end
+    ui.loungeRestHours = selectedHours
+    local selectedMethod = Catalogs.REST_METHODS[ui.loungeRestMethod] and ui.loungeRestMethod or "stamina"
+    ui.loungeRestMethod = selectedMethod
+
+    local recoverMul = RoomService.GetLoungeRecoverMul(sim.state, roomId)
+    local function BuildRestResult(hours, methodId)
+        local method = Catalogs.REST_METHODS[methodId] or Catalogs.REST_METHODS.stamina
+        local stamina, mood, health = 0, 0, 0
+        for _, idol in ipairs(occupants) do
+            local condition = idol.condition or {}
+            stamina = stamina + math.max(0, math.min(100, tonumber(condition.stamina) or 100) + 10 * hours * recoverMul * method.stamina - (tonumber(condition.stamina) or 100))
+            mood = mood + math.max(0, math.min(100, tonumber(condition.mood) or 80) + 6 * hours * recoverMul * method.mood - (tonumber(condition.mood) or 80))
+            health = health + math.max(0, math.min(100, tonumber(condition.health) or 100) + 2 * hours * recoverMul * method.health - (tonumber(condition.health) or 100))
+        end
+        return string.format("%s · %s · %d 人", method.label, Time.FormatHours(hours), #occupants),
+            string.format("体力 +%.0f", stamina),
+            string.format("心情 +%.0f", mood),
+            string.format("健康 +%.0f", health)
+    end
+
+    local summaryTitle, summaryStamina, summaryMood, summaryHealth = BuildRestResult(selectedHours, selectedMethod)
+    local summaryLabel = UI.Label {
+        text = summaryTitle,
+        fontSize = 14,
+        fontWeight = "bold",
+        fontColor = COLORS.dark,
+    }
+    local summaryStaminaLabel = UI.Label {
+        text = summaryStamina,
+        fontSize = 13,
+        fontWeight = "bold",
+        fontColor = COLORS.mintText,
+    }
+    local summaryMoodLabel = UI.Label {
+        text = summaryMood,
+        fontSize = 13,
+        fontWeight = "bold",
+        fontColor = COLORS.mintText,
+    }
+    local summaryHealthLabel = UI.Label {
+        text = summaryHealth,
+        fontSize = 13,
+        fontWeight = "bold",
+        fontColor = COLORS.mintText,
+    }
+
+    local hourButtons = {}
+    local methodButtons = {}
+    local function RefreshRestResult()
+        local title, stamina, mood, health = BuildRestResult(ui.loungeRestHours, ui.loungeRestMethod)
+        summaryLabel:SetText(title)
+        summaryStaminaLabel:SetText(stamina)
+        summaryMoodLabel:SetText(mood)
+        summaryHealthLabel:SetText(health)
+    end
+    local function ApplySelectedMethod(methodId)
+        ui.loungeRestMethod = methodId
+        RefreshRestResult()
+        for _, entry in ipairs(methodButtons) do
+            local selected = entry.id == methodId
+            entry.button.props.variant = selected and "primary" or "secondary"
+            entry.button.props.backgroundColor = selected and COLORS.primary or COLORS.surface
+            entry.button.props.borderWidth = selected and 0 or 1
+            entry.button.props.borderColor = selected and COLORS.primary or COLORS.line
+            entry.button.props.textColor = selected and COLORS.white or COLORS.text
+        end
+    end
+    local function ApplySelectedHours(hours)
+        ui.loungeRestHours = hours
+        RefreshRestResult()
+        for _, entry in ipairs(hourButtons) do
+            local selected = entry.hours == hours
+            entry.button.props.variant = selected and "primary" or "secondary"
+            entry.button.props.backgroundColor = selected and COLORS.primary or COLORS.surface
+            entry.button.props.borderWidth = selected and 0 or 1
+            entry.button.props.borderColor = selected and COLORS.primary or COLORS.line
+            entry.button.props.textColor = selected and COLORS.white or COLORS.text
+        end
+    end
+
+    for _, hours in ipairs(allowedHours) do
+        local button = UI.Button {
+            text = Time.FormatHours(hours),
+            height = 42,
+            fontSize = 13,
+            fontWeight = "bold",
+            flexGrow = 1,
+            flexBasis = 0,
+            borderRadius = 21,
+            onClick = function()
+                ApplySelectedHours(hours)
+            end,
+        }
+        table.insert(hourButtons, { hours = hours, button = button })
+    end
+    ApplySelectedHours(selectedHours)
+    for _, methodId in ipairs(Catalogs.REST_METHOD_ORDER) do
+        local method = Catalogs.REST_METHODS[methodId]
+        local button = UI.Button {
+            text = method.label,
+            height = 42,
+            fontSize = 13,
+            fontWeight = "bold",
+            flexGrow = 1,
+            flexBasis = 0,
+            borderRadius = 21,
+            onClick = function()
+                ApplySelectedMethod(methodId)
+            end,
+        }
+        table.insert(methodButtons, { id = methodId, button = button })
+    end
+    ApplySelectedMethod(selectedMethod)
+
+    ctx.OpenModal({
+        key = "lounge_rest",
+        title = "休息",
+        showCloseButton = false,
+        body = function()
+            return UI.Panel {
+                gap = 12,
+                children = {
+                    UI.Panel {
+                        flexDirection = "row",
+                        gap = 8,
+                        width = "100%",
+                        children = (function()
+                            local buttons = {}
+                            for _, entry in ipairs(methodButtons) do
+                                table.insert(buttons, entry.button)
+                            end
+                            return buttons
+                        end)(),
+                    },
+                    UI.Panel {
+                        flexDirection = "row",
+                        flexWrap = "wrap",
+                        gap = 8,
+                        children = (function()
+                            local rows = {}
+                            for index = 1, #hourButtons, 3 do
+                                local row = {}
+                                for offset = 0, 2 do
+                                    local entry = hourButtons[index + offset]
+                                    if entry then table.insert(row, entry.button) end
+                                end
+                                table.insert(rows, UI.Panel {
+                                    flexDirection = "row",
+                                    gap = 8,
+                                    width = "100%",
+                                    children = row,
+                                })
+                            end
+                            return rows
+                        end)(),
+                    },
+                    UI.Panel {
+                        width = "100%",
+                        gap = 8,
+                        padding = { 12, 12 },
+                        borderRadius = 18,
+                        backgroundColor = GOAL_SECTION_BG,
+                        alignItems = "center",
+                        children = {
+                            UI.Label {
+                                text = "休息结果",
+                                fontSize = 13,
+                                fontWeight = "bold",
+                                fontColor = COLORS.text,
+                                textAlign = "center",
+                                width = "100%",
+                            },
+                            summaryLabel,
+                            UI.Panel {
+                                flexDirection = "row",
+                                alignItems = "center",
+                                justifyContent = "center",
+                                gap = 14,
+                                children = { summaryStaminaLabel, summaryMoodLabel, summaryHealthLabel },
+                            },
+                        },
+                    },
+                },
+            }
+        end,
+        footer = function(close)
+            return UI_Footer(ctx, {
+                { text = "取消", variant = "secondary", onClick = close },
+                {
+                    text = "开始休息",
+                    variant = "primary",
+                    onClick = function()
+                        local ok = run("StartRest", {
+                            roomId = roomId,
+                            idolIds = sim:GetRoomOccupantIds(roomId),
+                            method = ui.loungeRestMethod,
+                            hours = ui.loungeRestHours,
+                        })
+                        if ok ~= false then
+                            close()
+                            if ctx.Rebuild then ctx.Rebuild() end
+                        end
+                    end,
+                },
+            })
+        end,
+    })
+end
+
 function M2Pages.OpenRoomGoalPicker(ctx, roomId)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local run = ctx.RunCommand
@@ -936,7 +1159,7 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
     ui.assignRoomId = roomId
     ui.assignTarget = ui.assignTarget or (isClassroom and "iq" or "vocal")
     ui.assignIntensity = ui.assignIntensity or "normal"
-    ui.assignHours = ui.assignHours or 2
+    ui.assignHours = ui.assignHours or 1
     if isClassroom and (not Catalogs.PRACTICE_TARGETS[ui.assignTarget] or Catalogs.PRACTICE_TARGETS[ui.assignTarget].room ~= "classroom") then
         ui.assignTarget = "iq"
     elseif (not isClassroom) and Catalogs.PRACTICE_TARGETS[ui.assignTarget] and Catalogs.PRACTICE_TARGETS[ui.assignTarget].room == "classroom" then
@@ -1126,10 +1349,10 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
             for _, h in ipairs(allowedHours) do
                 if h == ui.assignHours then hoursValid = true break end
             end
-            if not hoursValid then ui.assignHours = 2 end
+            if not hoursValid then ui.assignHours = 1 end
             local hourChoices = {}
             for _, h in ipairs(allowedHours) do
-                table.insert(hourChoices, { id = h, label = tostring(h) .. " 小时" })
+                table.insert(hourChoices, { id = h, label = Time.FormatHours(h) })
             end
             hoursRow = OptionChipRow(UI, COLORS, hourChoices, ui.assignHours, function(id)
                 ui.assignHours = id
@@ -1195,7 +1418,7 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                         local payload = {
                             target = ui.assignTarget or (isClassroom and "iq" or "vocal"),
                             intensity = ui.assignIntensity or "normal",
-                            hours = ui.assignHours or 2,
+                            hours = ui.assignHours or 1,
                             roomId = roomId,
                         }
                         if purpose.kind == "prep" then
@@ -1496,13 +1719,16 @@ function M2Pages.BuildRoomActionGrid(ctx, roomId)
     local UI, COLORS = ctx.UI, ctx.COLORS
     local actions = M2Pages.GetRoomActions(ctx, roomId)
 
-    -- 对标原型：上排两枚实心主按钮（粉/青），下排两枚描边次按钮
+    -- 办公室全部使用红色实心按钮；其余房间保留首行主按钮、次行描边按钮的层级。
     local styled = {}
     for index, action in ipairs(actions) do
+        local isOffice = roomId == "office"
         local isPrimaryRow = index <= 2
         local isTeal = index == 2
         local bg, fg, borderW, borderC
-        if action.full then
+        if isOffice then
+            bg, fg, borderW, borderC = COLORS.primary, COLORS.white, 0, COLORS.primary
+        elseif action.full then
             bg, fg, borderW, borderC = COLORS.primary, COLORS.white, 0, COLORS.primary
         elseif isPrimaryRow and isTeal then
             bg, fg, borderW, borderC = COLORS.mint or { 64, 196, 168, 255 }, COLORS.white, 0, COLORS.mint
@@ -1521,6 +1747,7 @@ function M2Pages.BuildRoomActionGrid(ctx, roomId)
             flexBasis = 0,
             borderRadius = 24,
             backgroundColor = bg,
+            textColor = fg,
             borderWidth = borderW,
             borderColor = borderC,
             onClick = action.onClick,
@@ -1555,7 +1782,8 @@ function M2Pages.BuildRoomActionGrid(ctx, roomId)
             table.insert(kids, progress)
         end
     elseif roomId == "lounge" then
-        local progress = M2Pages.BuildLoungeProgress(ctx)
+        local loungeRoomId = ui.selectedLoungeRoomId or "lounge_1"
+        local progress = M2Pages.BuildLoungeProgress(ctx, loungeRoomId)
         if progress then
             table.insert(kids, progress)
         end
@@ -1732,16 +1960,19 @@ function M2Pages.BuildStudioProgress(ctx, subTab)
     local UI, COLORS = ctx.UI, ctx.COLORS
     local sim = ctx.simulation
     local now = sim.state.now or 0
-    local song, endsAt, totalHours, verb
+    local song, endsAt, totalSeconds, acceleratedSeconds, startedAt, verb
     if subTab == "mv" then
         verb = "拍摄 MV"
         for _, s in pairs(sim.state.songs or {}) do
             if s.mvState == "shooting" and s.mvEndsAt then
                 song = s
                 endsAt = s.mvEndsAt
-                -- 实际拍摄时长（升级后缩短）；旧档无 mvStartedAt 时回退默认档
-                totalHours = s.mvStartedAt and math.max(1, (s.mvEndsAt - s.mvStartedAt) / Time.HOUR)
-                    or (Catalogs.MV and Catalogs.MV.hours) or 6
+                -- 原始计划总时长（加速不改变）；旧档无 mvTotalSeconds 时回退默认档
+                totalSeconds = s.mvTotalSeconds
+                    or ((s.mvStartedAt and (s.mvEndsAt - s.mvStartedAt))
+                        or ((Catalogs.MV and Catalogs.MV.hours or 6) * Time.HOUR))
+                acceleratedSeconds = s.mvAcceleratedSeconds or 0
+                startedAt = s.mvStartedAt or now
                 break
             end
         end
@@ -1751,17 +1982,20 @@ function M2Pages.BuildStudioProgress(ctx, subTab)
             if s.state == "recording" and s.recordEndsAt then
                 song = s
                 endsAt = s.recordEndsAt
-                -- 实际录音时长（升级后缩短）；旧档无 recordStartedAt 时回退默认档
-                totalHours = s.recordStartedAt and math.max(1, (s.recordEndsAt - s.recordStartedAt) / Time.HOUR)
-                    or Catalogs.RECORDING.hours
+                -- 原始计划总时长（加速不改变）；旧档无 recordTotalSeconds 时回退默认档
+                totalSeconds = s.recordTotalSeconds
+                    or ((s.recordStartedAt and (s.recordEndsAt - s.recordStartedAt))
+                        or (Catalogs.RECORDING.hours * Time.HOUR))
+                acceleratedSeconds = s.recordAcceleratedSeconds or 0
+                startedAt = s.recordStartedAt or now
                 break
             end
         end
     end
     if not song then return nil end
-    local total = totalHours * Time.HOUR
     local remain = math.max(0, endsAt - now)
-    local progress = MathUtil.Clamp(total > 0 and (1 - remain / total) or 1, 0, 1)
+    -- 进度 = 已消耗(含累计加速量) / 原始计划总时长
+    local progress = Shared.TaskProgress(startedAt, totalSeconds, acceleratedSeconds, now)
     local remainText = Time.FormatDuration(remain)
     -- 样式参考「专辑封套制作」进度条：淡紫卡片 + 紫色胶囊进度条
     return UI.Panel {
@@ -1795,6 +2029,24 @@ function M2Pages.BuildStudioProgress(ctx, subTab)
                                 maxLines = 1,
                             },
                         },
+                    },
+                    -- 加速按钮：打开加速弹窗选择加速券（录音棚 → recording / 摄影棚 → mv_shooting）
+                    UI.Button {
+                        text = "加速",
+                        variant = "secondary",
+                        width = 76,
+                        height = 38,
+                        fontSize = 13,
+                        borderRadius = 19,
+                        borderWidth = 1,
+                        borderColor = COLORS.lavender,
+                        backgroundColor = COLORS.surface,
+                        textColor = COLORS.lavenderText,
+                        onClick = function()
+                            if M2Pages.OpenSpeedUp then
+                                M2Pages.OpenSpeedUp(ctx, subTab == "mv" and "mv_shooting" or "recording", song.id)
+                            end
+                        end,
                     },
                 },
             },

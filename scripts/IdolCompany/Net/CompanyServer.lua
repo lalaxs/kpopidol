@@ -3,24 +3,25 @@ local CompanyServer = {}
 local SimulationFacade = require("IdolCompany.Domain.SimulationFacade")
 local CompanyProtocol = require("IdolCompany.Net.CompanyProtocol")
 local ServerCompanyRepository = require("IdolCompany.Persistence.ServerCompanyRepository")
-local WeiboService = require("IdolCompany.Domain.WeiboService")
-local Time = require("IdolCompany.Core.Time")
+local GlobalHotBoard = require("IdolCompany.Net.GlobalHotBoard")
 
 local started_ = false
 local scene_ = nil
 local repository_ = nil
 local sessions_ = {}
 local sessionsByUserId_ = {}
+local pendingReplacementsByConnectionKey_ = {}
+local pendingClientDisconnects_ = {}
 local autosaveElapsed_ = 0
 local nextSessionId_ = 0
 local serverEpoch_ = tostring(os.time()) .. "-" .. tostring({})
 local AUTOSAVE_SECONDS = 15
+local SESSION_REPLACEMENT_ACK_TIMEOUT_SECONDS = 1.5
 local REQUEST_CACHE_LIMIT = 64
 
--- 全局共享热搜榜：所有玩家的游戏事件（出道/回归/一位/舞台/销量）都竞争这张榜。
+-- 全服共享热搜榜：跨常驻服实例共用同一份云端热搜（所有玩家的游戏事件都竞争这张榜）。
 -- 客户端快照时把榜单注入 state.weibo.hot，所有玩家看到同一张热搜榜。
-local sharedHot_ = WeiboService.InitializeDefaultHot({ entries = {}, _seq = 0 })
-local sharedHotLastAt_ = nil  -- 驱动衰减的游戏时间基准（秒）
+local hotBoard_ = nil
 
 local function ConnectionKey(connection)
     return tostring(connection)
@@ -43,33 +44,26 @@ local function SendJson(connection, eventName, fieldName, payload)
     connection:SendRemoteEvent(eventName, true, eventData)
 end
 
--- 事件热搜提交器：WeiboService 的事件提交到全局共享榜（所有玩家竞争同一热搜词位）
-local function SubmitGlobalHot(_, candidate)
-    return WeiboService.ApplyHotEntry(sharedHot_, candidate)
+-- 事件热搜提交器：WeiboService 的事件提交到全服共享热搜榜（所有玩家竞争同一热搜词位）
+local function SubmitGlobalHot(sim, candidate)
+    if not hotBoard_ then return nil end
+    return hotBoard_:Submit(sim, candidate)
 end
 
--- 当前全局热搜榜快照（引用共享表，仅序列化读取）
+-- 当前全服热搜榜快照（引用本地缓存，仅序列化读取）
 local function SnapshotGlobalHot()
-    return sharedHot_.entries
+    if not hotBoard_ then return {} end
+    return hotBoard_:GetEntries()
 end
 
--- 用活跃会话的游戏时间驱动全局热搜热度衰减
+-- 用活跃会话的游戏时间驱动全服热搜同步（合并本地提交 + 衰减 + 写回云端）
 local function AdvanceSharedHot(sim)
-    if not sim or not sim.state then return end
-    local now = sim.state.now or 0
-    if sharedHotLastAt_ and now > sharedHotLastAt_ then
-        local elapsedHours = (now - sharedHotLastAt_) / Time.HOUR
-        if elapsedHours > 0.05 then
-            WeiboService.DecayBoard(sharedHot_, now, elapsedHours)
-            sharedHotLastAt_ = now
-        end
-    else
-        sharedHotLastAt_ = now
-    end
+    if hotBoard_ then hotBoard_:TrySync(sim) end
 end
 
 local function IsCurrentSession(session)
-    return session and sessionsByUserId_[session.userId] == session and session.connection ~= nil
+    return started_ and session and sessionsByUserId_[session.userId] == session
+        and session.connection ~= nil and not session.pendingDisconnect and not session.replacement
 end
 
 local function SeasonScore(sim)
@@ -231,6 +225,7 @@ local function CreateSession(connection, userId, profile)
         leaderboardRequestSequence = 0,
         lastLeaderboardRequestAt = -100,
         reconnectSnapshotPending = false,
+        replacement = nil,
     }
 end
 
@@ -342,6 +337,111 @@ local function LoadSession(session, clientProfile)
     })
 end
 
+local function IsReconnectConnection(connection)
+    if not connection then return false end
+    local identity = connection:GetIdentity()
+    return identity and identity:GetBool("is_reconnect") == true or false
+end
+
+local function BeginSessionReplacement(session, candidateConnection, candidateKey, profile)
+    local oldConnection = session.connection
+    local replacement = {
+        oldConnection = oldConnection,
+        oldKey = ConnectionKey(oldConnection),
+        candidateConnection = candidateConnection,
+        candidateKey = candidateKey,
+        profile = profile,
+        token = serverEpoch_ .. "-replace-" .. tostring({}),
+        noticeSent = false,
+        elapsed = 0,
+    }
+    session.replacement = replacement
+    pendingReplacementsByConnectionKey_[candidateKey] = session
+    print("[COMPANY SERVER] replacement pending userId=" .. tostring(session.userId))
+end
+
+local function BeginRejectedReconnect(connection, connectionKey)
+    if pendingClientDisconnects_[connectionKey] then return end
+    local pending = {
+        token = serverEpoch_ .. "-reject-" .. tostring({}),
+        elapsed = 0,
+    }
+    pendingClientDisconnects_[connectionKey] = pending
+    SendJson(connection, CompanyProtocol.EVENTS.SESSION_REPLACED, "Notice", {
+        message = "该账号已在其他设备登录，当前会话已退出。",
+        replacementToken = pending.token,
+    })
+    print("[COMPANY SERVER] rejected reconnect user connection=" .. tostring(connectionKey))
+end
+
+local function TrySendReplacementNotice(session)
+    local replacement = session and session.replacement or nil
+    if not replacement or replacement.noticeSent or session.commandBusy or session.saving then return end
+    replacement.noticeSent = true
+    SendJson(replacement.oldConnection, CompanyProtocol.EVENTS.SESSION_REPLACED, "Notice", {
+        message = "该账号已在其他设备登录，当前会话已退出。",
+        replacementToken = replacement.token,
+    })
+    print("[COMPANY SERVER] replacement notice sent userId=" .. tostring(session.userId))
+end
+
+local function FinalizeSessionReplacement(session, reason)
+    local replacement = session and session.replacement or nil
+    if not replacement
+        or sessionsByUserId_[session.userId] ~= session
+        or pendingReplacementsByConnectionKey_[replacement.candidateKey] ~= session then
+        return false
+    end
+
+    if replacement.oldKey and sessions_[replacement.oldKey] == session then
+        sessions_[replacement.oldKey] = nil
+    end
+    pendingReplacementsByConnectionKey_[replacement.candidateKey] = nil
+    session.replacement = nil
+    replacement.oldConnection = nil
+    session.connection = replacement.candidateConnection
+    session.pendingDisconnect = false
+    sessions_[replacement.candidateKey] = session
+    nextSessionId_ = nextSessionId_ + 1
+    session.sessionEpoch = serverEpoch_ .. "-" .. tostring(nextSessionId_)
+    session.snapshotSequence = 0
+    replacement.candidateConnection.scene = scene_
+
+    local newProfileId = replacement.profile.profileId
+    local oldProfileId = session.profile and session.profile.profileId or ""
+    if newProfileId ~= "" and oldProfileId ~= "" and newProfileId ~= oldProfileId then
+        ResetSession(session, replacement.profile)
+    elseif session.ready and not session.saving and not session.commandBusy then
+        session.reconnectSnapshotPending = false
+        SendSnapshot(session)
+    else
+        session.reconnectSnapshotPending = true
+    end
+
+    if reason ~= "old_disconnected" then
+        print("[COMPANY SERVER] replacement old connection will close naturally userId=" .. tostring(session.userId))
+    end
+    print("[COMPANY SERVER] replacement finalized userId=" .. tostring(session.userId)
+        .. " reason=" .. tostring(reason))
+    return true
+end
+
+local function HandleSessionReplacedAck(_, eventData)
+    local connection = eventData:GetPtr("Connection", "Connection")
+    local connectionKey = connection and ConnectionKey(connection) or nil
+    local rejected = connectionKey and pendingClientDisconnects_[connectionKey] or nil
+    if rejected then
+        if eventData:GetString("ReplacementToken") ~= rejected.token then return end
+        pendingClientDisconnects_[connectionKey] = nil
+        return
+    end
+    local session = connection and sessions_[connectionKey] or nil
+    local replacement = session and session.replacement or nil
+    if not replacement or replacement.oldConnection ~= connection or not replacement.noticeSent then return end
+    if eventData:GetString("ReplacementToken") ~= replacement.token then return end
+    FinalizeSessionReplacement(session, "ack")
+end
+
 local function HandleClientReady(_, eventData)
     local connection = eventData:GetPtr("Connection", "Connection")
     local userId = GetUserId(connection)
@@ -369,21 +469,17 @@ local function HandleClientReady(_, eventData)
     local key = ConnectionKey(connection)
     local active = sessionsByUserId_[userId]
     if active and active.connection and active.connection ~= connection then
-        -- 先移除旧连接索引，再显式断开。这样迟到的 ClientDisconnected
-        -- 无法把刚转交给新连接的会话误清理掉。
-        local oldConnection = active.connection
-        local oldKey = ConnectionKey(oldConnection)
-        if oldKey and sessions_[oldKey] == active then
-            sessions_[oldKey] = nil
+        if IsReconnectConnection(connection) then
+            BeginRejectedReconnect(connection, key)
+            return
         end
-        SendJson(oldConnection, CompanyProtocol.EVENTS.SESSION_REPLACED, "Notice", {
-            message = "该账号已在其他设备登录，当前会话已退出。",
-        })
-        if oldConnection:IsConnected() then
-            oldConnection:Disconnect()
+        if not active.replacement then
+            BeginSessionReplacement(active, connection, key, profile)
         end
-        active.pendingDisconnect = false
-        active.connection = nil
+        local replacement = active.replacement
+        replacement.noticeSent = true
+        FinalizeSessionReplacement(active, "immediate")
+        return
     end
     if active then
         sessions_[key] = active
@@ -422,6 +518,14 @@ local function HandleCommandRequest(_, eventData)
     if not decoded or type(payload) ~= "table" then return end
     local requestId = tostring(payload.requestId or "")
     if requestId == "" or #requestId > 64 then return end
+    if session.replacement then
+        SendCommandResponse(session, {
+            ok = false,
+            requestId = requestId,
+            message = "账号正在切换到其他设备，当前操作已取消。",
+        })
+        return
+    end
     local cached = session.responses[requestId]
     if cached then
         SendCommandResponse(session, cached)
@@ -489,7 +593,7 @@ end
 local function HandleLeaderboardRequest(_, eventData)
     local connection = eventData:GetPtr("Connection", "Connection")
     local session = connection and sessions_[ConnectionKey(connection)] or nil
-    if not session or not session.ready then return end
+    if not session or not session.ready or session.replacement then return end
     local now = os.time()
     if session.leaderboardPending and now - session.leaderboardPendingAt < 10 then return end
     if now - session.lastLeaderboardRequestAt < 2 then return end
@@ -570,9 +674,30 @@ end
 local function HandleClientDisconnected(_, eventData)
     local connection = eventData:GetPtr("Connection", "Connection")
     local key = connection and ConnectionKey(connection) or nil
+    local pendingSession = key and pendingReplacementsByConnectionKey_[key] or nil
+    if pendingSession then
+        pendingReplacementsByConnectionKey_[key] = nil
+        local replacement = pendingSession.replacement
+        if replacement and replacement.candidateConnection == connection then
+            pendingSession.replacement = nil
+            print("[COMPANY SERVER] replacement candidate disconnected userId=" .. tostring(pendingSession.userId))
+        end
+        return
+    end
+
+    local rejectedReconnect = key and pendingClientDisconnects_[key] or nil
+    if rejectedReconnect then
+        pendingClientDisconnects_[key] = nil
+        return
+    end
+
     local session = key and sessions_[key] or nil
     if key then sessions_[key] = nil end
     if not session or session.connection ~= connection then return end
+    if session.replacement and session.replacement.oldConnection == connection then
+        FinalizeSessionReplacement(session, "old_disconnected")
+        return
+    end
     session.connection = nil
     session.pendingDisconnect = true
     if session.dirty and not session.saving then
@@ -589,9 +714,25 @@ end
 local function HandleUpdate(_, eventData)
     local delta = eventData:GetFloat("TimeStep")
     autosaveElapsed_ = autosaveElapsed_ + delta
+    for connectionKey, pending in pairs(pendingClientDisconnects_) do
+        pending.elapsed = pending.elapsed + delta
+        if pending.elapsed >= SESSION_REPLACEMENT_ACK_TIMEOUT_SECONDS then
+            pendingClientDisconnects_[connectionKey] = nil
+            print("[COMPANY SERVER] rejected reconnect expired connection=" .. tostring(connectionKey))
+        end
+    end
     local firstReady = nil
     for _, session in pairs(sessionsByUserId_) do
-        if session.ready and not session.commandBusy and not session.saving then
+        if session.replacement then
+            TrySendReplacementNotice(session)
+            local replacement = session.replacement
+            if replacement and replacement.noticeSent then
+                replacement.elapsed = replacement.elapsed + delta
+                if replacement.elapsed >= SESSION_REPLACEMENT_ACK_TIMEOUT_SECONDS then
+                    FinalizeSessionReplacement(session, "timeout")
+                end
+            end
+        elseif session.ready and not session.commandBusy and not session.saving then
             -- Tick 返回 true 才表示有实质推进/结算；勿每帧标脏（HasActiveSaveData 对新档恒 true）
             local changed = session.simulation:Tick(delta)
             if changed then session.dirty = true end
@@ -605,7 +746,8 @@ local function HandleUpdate(_, eventData)
     if autosaveElapsed_ >= AUTOSAVE_SECONDS then
         autosaveElapsed_ = autosaveElapsed_ - AUTOSAVE_SECONDS
         for _, session in pairs(sessionsByUserId_) do
-            if session.ready and session.dirty and not session.commandBusy and not session.saving then
+            if session.ready and session.dirty and not session.replacement
+                and not session.commandBusy and not session.saving then
                 session.revision = session.revision + 1
                 PersistSession(session, "autosave", function(saved)
                     if saved then SendSnapshot(session) end
@@ -629,10 +771,12 @@ function CompanyServer.Start()
     print("[COMPANY SERVER] initializing authority service")
     scene_ = Scene()
     repository_ = ServerCompanyRepository.New(serverCloud)
+    hotBoard_ = GlobalHotBoard.New(serverCloud)
     CompanyProtocol.RegisterServerEvents()
     SubscribeToEvent(CompanyProtocol.EVENTS.CLIENT_READY, HandleClientReady)
     SubscribeToEvent(CompanyProtocol.EVENTS.COMMAND_REQUEST, HandleCommandRequest)
     SubscribeToEvent(CompanyProtocol.EVENTS.LEADERBOARD_REQUEST, HandleLeaderboardRequest)
+    SubscribeToEvent(CompanyProtocol.EVENTS.SESSION_REPLACED_ACK, HandleSessionReplacedAck)
     SubscribeToEvent("ClientDisconnected", HandleClientDisconnected)
     SubscribeToEvent("Update", HandleUpdate)
     started_ = true
@@ -642,14 +786,23 @@ end
 
 function CompanyServer.Stop()
     if not started_ then return end
-    for _, session in pairs(sessionsByUserId_) do
-        if session.dirty and not session.saving then PersistSession(session, "stop save") end
-    end
-    sessions_ = {}
-    sessionsByUserId_ = {}
-    if scene_ then scene_:Dispose() scene_ = nil end
-    repository_ = nil
     started_ = false
+    pendingReplacementsByConnectionKey_ = {}
+    pendingClientDisconnects_ = {}
+    for _, session in pairs(sessionsByUserId_) do
+        session.pendingDisconnect = true
+        session.replacement = nil
+        session.connection = nil
+    end
+    if hotBoard_ then
+        hotBoard_:WriteBack()  -- 服务停止前把热搜榜尽量写回云端
+        hotBoard_ = nil
+    end
+    if scene_ then
+        print("[COMPANY SERVER] authority service stopped; scene release deferred")
+    end
+    repository_ = nil
+    scene_ = nil
 end
 
 return CompanyServer

@@ -121,12 +121,36 @@ function M2Pages.BuildCreateWizardBody(ctx)
 
     if step == 1 then
         table.insert(kids, UI.Label { text = "团名", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
-        table.insert(kids, UI.TextField {
-            value = ui.createName,
-            placeholder = "输入团名",
-            height = 40,
-            onChange = function(_, value) ui.createName = value or "" end,
-        })
+        do
+            -- 已占用的组合名集合：随机生成时尽量避开，防止创建时报「已有同名组合」
+            local takenNames = {}
+            for _, g in ipairs(sim:GetGroups()) do
+                if g.name then takenNames[g.name] = true end
+            end
+            table.insert(kids, UI.Panel {
+                flexDirection = "row",
+                gap = 6,
+                children = {
+                    UI.TextField {
+                        value = ui.createName,
+                        placeholder = "输入团名",
+                        height = 40,
+                        flexGrow = 1,
+                        onChange = function(_, value) ui.createName = value or "" end,
+                    },
+                    UI.Button {
+                        text = "随机生成",
+                        variant = "secondary",
+                        height = 40,
+                        fontSize = 11,
+                        onClick = function()
+                            ui.createName = Catalogs.RandomGroupName(takenNames)
+                            if ctx.RefreshModal then ctx.RefreshModal() end
+                        end,
+                    },
+                },
+            })
+        end
         table.insert(kids, UI.Label { text = "团风", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text })
         local styleRow = {}
         for _, style in ipairs(Catalogs.STYLES) do
@@ -322,7 +346,8 @@ end
 
 function M2Pages.OpenCreateWizard(ctx)
     M2Pages.ResetCreateWizard()
-    if ctx.simulation.state.flags.debugSeed and ui.createName == "" then
+    -- 调试种子：保持固定默认团名，方便复现
+    if ctx.simulation.state.flags.debugSeed then
         ui.createName = "LUMEN ONE"
     end
     local function open()

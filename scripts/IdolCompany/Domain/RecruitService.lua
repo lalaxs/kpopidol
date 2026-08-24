@@ -22,7 +22,7 @@ function RecruitService.StartAudition(sim, payload)
     local tierId = payload.tier or "normal"
     local tier = Catalogs.AUDITION[tierId]
     if not tier then return Shared.Fail("未知试镜档位") end
-    -- 公司等级门槛：高级/星级试镜需先提升公司等级
+    -- 公司等级门槛：高潜/星级试镜需先提升公司等级
     local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
     local unlockLevel = CompanyGrowthService.AuditionUnlockLevel(tierId)
     local companyLevel = CompanyGrowthService.NormalizeState(sim).level
@@ -37,13 +37,20 @@ function RecruitService.StartAudition(sim, payload)
         return Shared.Fail(string.format("星光不足，开场费 %d 星光（当前 %d）", starFee, StarLightService.GetBalance(sim.state)))
     end
     StarLightService.Spend(sim.state, starFee)
+    -- 本场候选与在册偶像避让重名：同场 9 卡不重名，也不与已签约成员撞名
+    local usedNames = {}
+    for _, idol in pairs(sim.state.idols or {}) do
+        if idol.name then usedNames[idol.name] = true end
+    end
     local cards = {}
     for i = 1, 9 do
         local idol = Schema.CreateIdol({
             boost = tier.boost,
             rareChance = tier.rareChance,
             roomId = "office",
+            usedNames = usedNames,
         })
+        usedNames[idol.name] = true
         -- 未签约前只在试镜池，不进 idols
         table.insert(cards, {
             index = i,

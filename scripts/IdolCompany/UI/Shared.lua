@@ -21,6 +21,7 @@ Shared.ui = {
     debugOpen = false,
     roomTab = "office",
     selectedPracticeRoomId = "practice_1",
+    selectedLoungeRoomId = "lounge_1",
     studioSubTab = "record", -- record | mv（制作室子页签：录音棚 / 摄影棚）
     studioRecordGroupId = nil,
     studioRecordSongId = nil,
@@ -33,10 +34,12 @@ Shared.ui = {
     assignGroupId = nil,
     assignTarget = "vocal",
     assignIntensity = "normal",
-    assignHours = 2,
+    assignHours = 1,
     assignMemberCards = {},
     assignReleaseId = nil,
     assignFocus = "people", -- people | purpose
+    loungeRestHours = nil,
+    loungeRestMethod = "stamina",
     showWeekday = nil, -- 0-6 or nil=all
     createStep = 1,
     createMemberIds = {},
@@ -88,6 +91,9 @@ Shared.ui = {
     prodPreset = "genre",
     prodComposerKind = "staff",
     prodLyricistKind = "staff",
+    -- 加速弹窗：目标与已选券（一次只能选择一张加速券，nil = 未选）
+    speedUpTarget = nil,
+    speedUpSelected = nil,
 }
 
 local ui = Shared.ui
@@ -99,7 +105,8 @@ end
 function Shared.ResetCreateWizard()
     ui.createStep = 1
     ui.createMemberIds = {}
-    ui.createName = ""
+    -- 默认预填一个随机团名，玩家可不手动填写；也可在向导里点「随机生成」换名
+    ui.createName = Catalogs.RandomGroupName()
     ui.createStyle = "pure"
     ui.createRoles = {}
     ui.createMemberCards = {}
@@ -128,7 +135,7 @@ function Shared.ResetAssignWizard(opts)
     ui.assignGroupId = opts.groupId
     ui.assignTarget = opts.defaultTarget or "vocal"
     ui.assignIntensity = "normal"
-    ui.assignHours = 2
+    ui.assignHours = 1
     ui.assignMemberCards = {}
     ui.assignReleaseId = opts.releaseId
     ui.assignFocus = opts.focus or "people"
@@ -254,6 +261,16 @@ function Shared.PartsSum(parts)
     return sum
 end
 
+--- 挂机任务进度：已消耗(含累计加速量) / 原始计划总时长。
+--- startedAt 任务开始时间；totalSeconds 原始计划时长；acceleratedSeconds 累计加速秒数。
+function Shared.TaskProgress(startedAt, totalSeconds, acceleratedSeconds, now)
+    startedAt = tonumber(startedAt) or 0
+    totalSeconds = tonumber(totalSeconds) or 0
+    if totalSeconds <= 0 then return 1 end
+    local elapsed = math.max(0, (tonumber(now) or 0) - startedAt + (tonumber(acceleratedSeconds) or 0))
+    return MathUtil.Clamp(elapsed / totalSeconds, 0, 1)
+end
+
 --- 一体式分段页签：浅色底槽 + 选中项深色圆角块
 function Shared.SegmentedTabs(UI, COLORS, items, currentId, onChange)
     local kids = {}
@@ -306,7 +323,7 @@ function Shared.Chip(UI, COLORS, text, selected)
         children = {
             UI.Label {
                 text = text,
-                fontSize = 9,
+                fontSize = 11,
                 fontWeight = "bold",
                 fontColor = selected and COLORS.white or COLORS.text,
                 maxLines = 1,
@@ -324,6 +341,7 @@ local tipState_ = {
     def = nil,
     anchor = nil,
     widget = nil,
+    buttonRect = nil,
 }
 local TipUI_ = nil
 local TipWidgetClass_ = nil
@@ -381,7 +399,11 @@ local function TipGetClass()
         local tb = nvgTextBoxBounds(nvg, 0, 0, contentW, def.tip)
         local bodyH = tb and (tb[4] - tb[2]) or bodySize
         local titleH = showTitle and (titleSize + 8) or 0
-        local cardH = padY * 2 + titleH + bodyH
+        -- 可选操作按钮（如未解锁情绪时的解锁入口）
+        local action = def.action
+        local actionH = action and 34 or 0
+        local actionGap = action and 8 or 0
+        local cardH = padY * 2 + titleH + bodyH + actionGap + actionH
 
         -- 定位：优先标签上方，放不下翻到下方；无锚点时底部居中兜底
         local gap = 10
@@ -439,6 +461,25 @@ local function TipGetClass()
         nvgFontSize(nvg, bodySize)
         nvgFillColor(nvg, nvgRGBA(228, 224, 238, 255))
         nvgTextBox(nvg, x + padX, y + padY + titleH, contentW, def.tip, nil)
+
+        -- 操作按钮（可选）：绘制在卡片底部，点击走 def.action.onClick
+        if action then
+            local bx = x + padX
+            local bw = contentW
+            local by = y + padY + titleH + bodyH + actionGap
+            nvgBeginPath(nvg)
+            nvgRoundedRect(nvg, bx, by, bw, actionH, 12)
+            nvgFillColor(nvg, action.disabled and nvgRGBA(120, 112, 125, 255) or nvgRGBA(255, 90, 122, 255))
+            nvgFill(nvg)
+            nvgFontFace(nvg, titleFont)
+            nvgFontSize(nvg, Theme.FontSize(13))
+            nvgTextAlign(nvg, NVG_ALIGN_CENTER + NVG_ALIGN_MIDDLE)
+            nvgFillColor(nvg, nvgRGBA(255, 255, 255, 255))
+            nvgText(nvg, bx + bw / 2, by + actionH / 2, action.label or "")
+            tipState_.buttonRect = { x = bx, y = by, w = bw, h = actionH }
+        else
+            tipState_.buttonRect = nil
+        end
     end
 
     function cls:HitTest(x, y)
@@ -446,6 +487,18 @@ local function TipGetClass()
     end
 
     function cls:OnPointerDown(event)
+        -- 点击操作按钮：执行动作，不关闭 tips（动作内自行决定是否关闭）
+        local r = tipState_.buttonRect
+        if r then
+            local px, py = event.x or 0, event.y or 0
+            if px >= r.x and px <= r.x + r.w and py >= r.y and py <= r.y + r.h then
+                local def = tipState_.def
+                if def and def.action and def.action.onClick then
+                    def.action.onClick()
+                end
+                return
+            end
+        end
         -- 关闭弹层后把本次点击重新分发给下层 widget，保证其它交互照常响应
         Shared.HideTagTip()
         local UI = TipGetUI()
@@ -471,6 +524,7 @@ function Shared.ShowTagTip(def, anchor)
     end
     tipState_.def = def
     tipState_.anchor = anchor
+    tipState_.buttonRect = nil
     if tipState_.visible then return end
     local UI = TipGetUI()
     local cls = TipGetClass()
@@ -503,17 +557,63 @@ function Shared.HideTagTip()
     end
     tipState_.def = nil
     tipState_.anchor = nil
+    tipState_.buttonRect = nil
+end
+
+--- 轮询等待 check() 条件满足后执行 callback；默认最多 timeout 秒后兜底执行。
+--- 用途：联机模式下经营命令的响应（COMMAND_RESPONSE）先于状态快照（STATE_SNAPSHOT）
+--- 到达，此时本地 simulation 还是旧状态。解锁/修改类操作成功后应先等快照应用到本地，
+--- 再刷新界面，否则会读到旧状态。
+---@param check fun(): boolean
+---@param callback function
+---@param timeout? number 秒（默认 2）
+function Shared.AfterCondition(check, callback, timeout)
+    if type(check) ~= "function" then return end
+    timeout = timeout or 2
+    if check() then
+        if callback then callback() end
+        return
+    end
+    -- 用独立 LuaScriptObject 承载 Update 订阅，退订不会影响其他模块的全局订阅
+    -- （全局 UnsubscribeFromEvent 无按回调句柄退订的签名，直接全局退订会误伤其它 Update 订阅者）
+    local node = Node()
+    local scriptObject = node:CreateScriptObject("LuaScriptObject")
+    local elapsed = 0
+    scriptObject:SubscribeToEvent("Update", function(self, eventType, eventData)
+        elapsed = elapsed + (eventData:GetFloat("TimeStep") or 0)
+        if check() or elapsed >= timeout then
+            scriptObject:UnsubscribeFromEvent("Update")
+            node:Remove()
+            if callback then callback() end
+        end
+    end)
 end
 
 --- 制作歌曲词条胶囊：稀有浅紫底 + 「稀」标 + 名称 + 数量。
+--- locked=未解锁（灰底占位，显示「未解锁」）；exhausted=次数用尽（较深灰底）。
 function Shared.TagChip(UI, COLORS, item, opts)
     opts = opts or {}
     local count = item and item.count
     local rare = item and item.rarity == "rare"
     local selected = opts.selected == true
+    local locked = opts.locked == true
+    local exhausted = opts.exhausted == true
     local bg = COLORS.disabled
-    if selected then
+    local nameFg = COLORS.text
+    local countFg = COLORS.caption
+    local rareFg = COLORS.lavenderText
+    if locked then
+        bg = { 226, 220, 228, 255 }
+        nameFg = COLORS.caption
+    elseif exhausted then
+        bg = { 202, 196, 206, 255 }
+        nameFg = { 112, 106, 120, 255 }
+        countFg = { 126, 120, 132, 255 }
+    elseif selected then
         bg = COLORS.hero
+        nameFg = COLORS.white
+        countFg = { 220, 214, 226, 255 }
+        rareFg = COLORS.white
     elseif rare then
         bg = { 232, 226, 255, 255 }
     end
@@ -533,21 +633,21 @@ function Shared.TagChip(UI, COLORS, item, opts)
                 gap = 4,
                 children = {
                     UI.Label {
-                        text = rare and "稀" or "",
+                        text = rare and not locked and "稀" or "",
                         fontSize = 8,
-                        fontColor = selected and COLORS.white or COLORS.lavenderText,
+                        fontColor = rareFg,
                     },
                     UI.Label {
                         text = (item and item.name) or "",
                         fontSize = 12,
                         fontWeight = "bold",
-                        fontColor = selected and COLORS.white or COLORS.text,
+                        fontColor = nameFg,
                         maxLines = 1,
                     },
                     UI.Label {
                         text = count and tostring(count) or "",
                         fontSize = 10,
-                        fontColor = selected and { 220, 214, 226, 255 } or COLORS.caption,
+                        fontColor = countFg,
                         maxLines = 1,
                     },
                 },

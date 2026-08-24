@@ -218,6 +218,7 @@ function M2Pages.BuildReport(ctx)
                     borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
                     children = {
                         UI.Label { text = "DEBUG · 仅本地可用", fontSize = 10, fontColor = COLORS.primary },
+                        UI.Button { text = "一键满级", variant = "primary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugMaxEverything", {}) end },
                         UI.Button { text = "一键建团", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugEnsureGroup", {}) end },
                         UI.Button { text = "筹备 +40", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugAddPrep", { amount = 40 }) end },
                         UI.Button { text = "完成专辑制作", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugFinishAlbum", {}) end },
@@ -225,6 +226,7 @@ function M2Pages.BuildReport(ctx)
                         UI.Button { text = "跳过歌曲制作", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugFinishSongProduction", {}) end },
                         UI.Button { text = "跳过训练", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugSkipTraining", {}) end },
                         UI.Button { text = "资金 +100万", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugAddCash", { amount = 1000000 }) end },
+                        UI.Button { text = "加速券 +999", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("DebugAddSpeedUpItems", { count = 999 }) end },
                         UI.Button { text = "倍速 ×60", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("SetDebugSpeed", { mul = 60 }) end },
                         UI.Button { text = "恢复 1×", variant = "secondary", height = 36, fontSize = 11, borderWidth = 0, onClick = function() run("SetDebugSpeed", { mul = 1 }) end },
                     },

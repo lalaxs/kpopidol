@@ -108,10 +108,9 @@ end
 
 -- ===== 等级门槛 =====
 
---- 员工额外工位：每 5 级 +1（叠加在工作室工位上）
+--- 员工额外工位：已并入办公室等级曲线（默认 3 席，升级最多拓展至 10 席），不再按公司等级加成。
 function CompanyGrowthService.StaffSlotsBonus(level)
-    level = tonumber(level) or 1
-    return math.floor(level / 5)
+    return 0
 end
 
 --- 组合规模上限：Lv.5 开 6 人，Lv.12 开 7 人
@@ -131,6 +130,16 @@ function CompanyGrowthService.PracticeRoomCap(level)
     return 1
 end
 
+--- 休息室间数上限：Lv.2 开 2 间，Lv.6 开 3 间，Lv.14 开 4 间，Lv.22 开 5 间。
+function CompanyGrowthService.LoungeRoomCap(level)
+    level = tonumber(level) or 1
+    if level >= 22 then return 5 end
+    if level >= 14 then return 4 end
+    if level >= 6 then return 3 end
+    if level >= 2 then return 2 end
+    return 1
+end
+
 --- 试镜解锁等级：普通 1 / 高潜 3 / 星级 8
 function CompanyGrowthService.AuditionUnlockLevel(tierId)
     local def = Catalogs.AUDITION[tierId]
@@ -144,15 +153,14 @@ function CompanyGrowthService.GetUnlocks(sim)
 
     local staffBonus = CompanyGrowthService.StaffSlotsBonus(level)
     local staffBonusNext = nil
-    if level < Catalogs.COMPANY_MAX_LEVEL then
-        staffBonusNext = (math.floor(level / 5) + 1) * 5
-    end
 
     local groupCap = CompanyGrowthService.GroupSizeCap(level)
     local groupCapNext = groupCap == 5 and 5 or (groupCap == 6 and 12 or nil)
 
     local roomCap = CompanyGrowthService.PracticeRoomCap(level)
     local roomCapNext = roomCap == 1 and 2 or (roomCap == 2 and 6 or (roomCap == 3 and 14 or nil))
+    local loungeCap = CompanyGrowthService.LoungeRoomCap(level)
+    local loungeCapNext = loungeCap == 1 and 2 or (loungeCap == 2 and 6 or (loungeCap == 3 and 14 or (loungeCap == 4 and 22 or nil)))
 
     local auditions = {}
     for tierId, def in pairs(Catalogs.AUDITION) do
@@ -190,6 +198,10 @@ function CompanyGrowthService.GetUnlocks(sim)
         practiceRooms = {
             cap = roomCap,
             nextCapAt = roomCapNext,
+        },
+        loungeRooms = {
+            cap = loungeCap,
+            nextCapAt = loungeCapNext,
         },
         audition = auditions,
         mood = moods,

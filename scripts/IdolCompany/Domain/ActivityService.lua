@@ -188,6 +188,7 @@ function ActivityService.StatusText(state, idol)
     if idol.status == "producing" then return "制作中" end
     if idol.roomId == "classroom" then return "在教学室" end
     if type(idol.roomId) == "string" and idol.roomId:find("^practice_") then return "在练习室" end
+    if type(idol.roomId) == "string" and idol.roomId:find("^lounge_") then return "在休息室" end
     if idol.roomId == "lounge" then return "在休息室" end
     return "空闲"
 end
@@ -569,6 +570,8 @@ function ActivityService.SettleActivity(sim, schedule)
     local phase = ActivityService.PhaseOf(state, group)
     local promoMul = phase == "promo" and 1.4 or 1.0
     local memberCount = math.max(1, #(schedule.idolIds or {}))
+    -- 百分比加粉基数：公司粉丝 = 全员个人粉之和（先同步派生缓存）
+    local companyFans = Shared.SyncCompanyFans(sim)
     local checkAvg = 1
     for _, idolId in ipairs(schedule.idolIds or {}) do
         local idol = state.idols[idolId]
@@ -577,8 +580,12 @@ function ActivityService.SettleActivity(sim, schedule)
             idol.condition = idol.condition or {}
             idol.condition.stamina = MathUtil.Clamp((idol.condition.stamina or 80) - (def.stamina or 0), 0, 100)
             if def.personalFans then
-                local gain = MathUtil.Round(def.personalFans * promoMul * CheckScore(idol, def.checks) * Shared.TraitFanMul(idol.traits))
+                -- 对数缩放：个人粉越多单次吸粉越多，但增长率递减
+                local personalBase = (def.personalFans or 0) + MathUtil.Round((def.personalFansPct or 0) * Shared.FanScale(idol.personalFans or 0))
+                local gain = MathUtil.Round(personalBase * promoMul * CheckScore(idol, def.checks) * Shared.TraitFanMul(idol.traits))
                 Shared.AddIdolFans(idol, gain, "activity")
+                -- 当日涨粉累计：日常活动（办公室「公司概况」昨日经营报告）
+                Shared.TrackDayFanGain(state, gain, "activity")
             end
             if idol.status == "promoting" then idol.status = "idle" end
         end
@@ -597,9 +604,13 @@ function ActivityService.SettleActivity(sim, schedule)
         WeiboService.PublishMagazinePost(sim, group, schedule)
     end
     if def.fans then
-        local fans = MathUtil.Round((def.fans or 0) * promoMul * checkAvg * memberCount)
+        -- 固定基础 + 对数缩放加粉：体量越大单次吸粉越多，但增长率递减（不指数膨胀）
+        local fanBase = (def.fans or 0) + MathUtil.Round((def.fansPct or 0) * Shared.FanScale(companyFans))
+        local fans = MathUtil.Round(fanBase * promoMul * checkAvg * memberCount)
         -- 黑粉压制组合粉丝增长率
         fans = MathUtil.Round(fans * Shared.HaterGrowthFactor(Shared.GroupHaters(state, group)))
+        -- 当日涨粉累计：日常活动（办公室「公司概况」昨日经营报告）
+        Shared.TrackDayFanGain(state, fans, "activity")
         -- 活动涨粉 = 公司粉丝增长（公司粉丝即全员个人粉之和）：参与成员均分；路人/死忠按活动比例拆分
         for _, idolId in ipairs(schedule.idolIds or {}) do
             local idol = state.idols[idolId]
