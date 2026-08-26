@@ -200,6 +200,59 @@ function DecorService.IsOwned(state, itemId)
     return NormalizeOwned(state)[itemId] == true
 end
 
+--- 待领取的装修礼包数量（打歌舞台一位时累计）
+function DecorService.GetDecorGiftPacks(state)
+    return math.max(0, math.floor(tonumber(state and state.decorGiftPacks) or 0))
+end
+
+-- ===== 装修礼包：一位奖励，办公室经纪人处领取 =====
+-- 领取规则：从未拥有的家具中随机下发 1 个；若全部家具都已拥有，则发放 10000 资金。
+
+--- 所有仍未拥有的家具列表（可下发的候选池）
+function DecorService.GetUnownedItems(state)
+    local owned = NormalizeOwned(state)
+    local list = {}
+    for _, item in ipairs(Catalogs.DECOR_ITEMS) do
+        if not owned[item.id] then
+            table.insert(list, item)
+        end
+    end
+    return list
+end
+
+--- 领取一个装修礼包：随机下发未拥有家具（或资金兜底）
+--- 返回 Ok(消息, { kind = "decor", itemId, label, zone, roomFit } | { kind = "cash", amount })
+function DecorService.ClaimDecorGift(sim, payload)
+    local state = sim.state
+    if DecorService.GetDecorGiftPacks(state) <= 0 then
+        return Shared.Fail("暂无待领取的装修礼包")
+    end
+    state.decorGiftPacks = state.decorGiftPacks - 1
+    local owned = NormalizeOwned(state)
+    local candidates = DecorService.GetUnownedItems(state)
+    if #candidates > 0 then
+        local item = candidates[math.random(#candidates)]
+        owned[item.id] = true
+        local result = {
+            kind = "decor",
+            itemId = item.id,
+            label = item.label,
+            zone = item.zone,
+            roomFit = item.roomFit,
+        }
+        Shared.PushNotice(state, string.format("经纪人送来了装修礼包：获得「%s」", item.label))
+        sim:_SyncLegacyViews()
+        return Shared.Ok("已获得「" .. item.label .. "」", result)
+    end
+    -- 全部家具已拥有：资金兜底
+    local amount = 10000
+    state.resources.cash = (state.resources.cash or 0) + amount
+    local result = { kind = "cash", amount = amount }
+    Shared.PushNotice(state, "家具已集齐，装修礼包转化为 " .. amount .. " 资金")
+    sim:_SyncLegacyViews()
+    return Shared.Ok("家具已集齐，获得 " .. amount .. " 资金", result)
+end
+
 -- ===== 自由摆放几何（规范画布，分辨率无关） =====
 
 --- 物品在规范画布上的矩形
@@ -326,15 +379,10 @@ function DecorService.PlaceDecor(sim, payload)
             return Shared.Fail("缺少摆放位置")
         end
     end
-    -- 首次摆放需购买
+    -- 家具不再可购买：仅可布置已拥有（礼包下发）的家具
     local owned = NormalizeOwned(state)
     if not owned[itemId] then
-        local cash = state.resources.cash or 0
-        if cash < item.price then
-            return Shared.Fail(string.format("资金不足：购买需 %d（当前 %d）", item.price, cash))
-        end
-        state.resources.cash = cash - item.price
-        owned[itemId] = true
+        return Shared.Fail(string.format("尚未拥有「%s」，家具可通过打歌舞台一位的装修礼包获得", item.label))
     end
     local decor = DecorService.GetDecorMap(state, roomId)
     if zone == "wallpaper" then
@@ -444,16 +492,8 @@ function DecorService.GetDecorOverview(sim, roomId)
         end
     end
     table.sort(warehouse, function(a, b) return a.item.id < b.item.id end)
+    -- 家具不再可购买：商店清空（全部家具仅通过装修礼包获得）
     local shop = {}
-    for _, item in ipairs(Catalogs.DECOR_ITEMS) do
-        if not NormalizeOwned(state)[item.id] then
-            table.insert(shop, {
-                item = item,
-                bonusText = DecorService.BonusText(item),
-                fullEffect = item.roomFit == ResolveRoomFit(roomId),
-            })
-        end
-    end
     return {
         roomId = roomId,
         slots = slots,
@@ -467,6 +507,8 @@ end
 --- 规范化装修状态：确保所有权存在，并将旧档中不适配房间的摆设收回仓库。
 function DecorService.NormalizeState(state)
     Schema.NormalizeRooms(state)
+    -- 旧档兼容：装修礼包数量缺失时补 0
+    state.decorGiftPacks = math.max(0, math.floor(tonumber(state.decorGiftPacks) or 0))
     local owned = NormalizeOwned(state)
     for _, roomId in ipairs(RoomIds(state)) do
         local decor = DecorService.GetDecorMap(state, roomId)

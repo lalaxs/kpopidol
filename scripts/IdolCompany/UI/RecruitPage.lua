@@ -8,6 +8,11 @@ local IdolWidgets = require("IdolCompany.UI.IdolWidgets")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Hero = Shared.Hero
 
+-- 成员/试镜候选卡片：统一拉高 20%（原总高 96+72=168 → 202），角色形象同步放大 20%
+local TALL_FIGURE_AREA_HEIGHT = 130
+local TALL_FIGURE_WIDTH = 86
+local TALL_FIGURE_HEIGHT = 106
+
 function M2Pages.BuildRecruit(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local PANEL_SHADOW = ctx.PANEL_SHADOW
@@ -50,6 +55,7 @@ function M2Pages.BuildRecruit(ctx)
                     local starFee = tonumber(tier.starFee) or 0
                     local rarePct = math.floor((tonumber(tier.rareChance) or 0) * 100)
                     local tint = locked and lockedTint or (tierTints[tierId] or tierTints.normal)
+                    local submitting = false
                     table.insert(cards, UI.Panel {
                         flexGrow = 1,
                         flexBasis = 0,
@@ -62,9 +68,13 @@ function M2Pages.BuildRecruit(ctx)
                         backgroundColor = tint.bg,
                         boxShadow = locked and nil or PANEL_SHADOW,
                         onClick = locked and nil or function()
-                            local ok = run("StartAudition", { tier = tierId })
-                            if ok and ctx.CloseModal then ctx.CloseModal() end
-                            if ok and ctx.Rebuild then ctx.Rebuild() end
+                            if submitting then return end
+                            -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再关闭弹窗
+                            submitting = Shared.SubmitCommand(ctx, "StartAudition", { tier = tierId }, function(success)
+                                submitting = false
+                                if success and ctx.CloseModal then ctx.CloseModal() end
+                                if success and ctx.Rebuild then ctx.Rebuild() end
+                            end)
                         end,
                         children = {
                             -- 档位名
@@ -180,6 +190,9 @@ function M2Pages.BuildRecruit(ctx)
             table.insert(cards, IdolWidgets.IdolCard(ctx, {
                 candidate = c,
                 badge = badge,
+                figureAreaHeight = TALL_FIGURE_AREA_HEIGHT,
+                figureWidth = TALL_FIGURE_WIDTH,
+                figureHeight = TALL_FIGURE_HEIGHT,
                 onClick = function()
                     if disabled then return end
                     IdolWidgets.OpenCandidateProfile(ctx, card)
@@ -203,6 +216,9 @@ function M2Pages.BuildRecruit(ctx)
             table.insert(cards, IdolWidgets.IdolCard(ctx, {
                 idol = idol,
                 sim = sim,
+                figureAreaHeight = TALL_FIGURE_AREA_HEIGHT,
+                figureWidth = TALL_FIGURE_WIDTH,
+                figureHeight = TALL_FIGURE_HEIGHT,
                 onClick = function() M2Pages.OpenIdolProfile(ctx, iid) end,
             }))
         end

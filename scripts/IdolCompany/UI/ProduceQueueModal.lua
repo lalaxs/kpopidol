@@ -49,9 +49,7 @@ function ProduceQueueModal.Open(M2Pages, ctx, deps)
             end
             return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = rows }
         end,
-        footer = function(close)
-            return deps.UI_Footer(ctx, { { text = "关闭", variant = "secondary", onClick = close } })
-        end,
+        -- 关闭走右上角 X，不再提供 footer 关闭按钮
     })
 end
 

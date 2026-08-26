@@ -198,6 +198,21 @@ function IdolWidgets.IdolCard(ctx, opts)
         table.insert(kids, Chip(UI, COLORS, badge, selected))
     end
     table.insert(kids, GenderBadge(person))
+    -- 资质线：卡片底部一条档位色横条（资质品质决定成长上限，不同档位不同颜色）
+    local qualityColor = COLORS.line
+    local qDef = Catalogs.Quality(person.quality and person.quality.level)
+    if qDef then
+        qualityColor = qDef.color
+    end
+    table.insert(kids, UI.Panel {
+        position = "absolute",
+        bottom = 6,
+        left = 8,
+        right = 8,
+        height = 4,
+        borderRadius = 4,
+        backgroundColor = qualityColor,
+    })
 
     return UI.Panel {
         id = opts.id,
@@ -282,9 +297,15 @@ local GRADE_COLORS = {
     F = { 55, 48, 58, 255 },
 }
 
-local function ProfileStatTag(UI, COLORS, def, value)
+local function ProfileStatTag(UI, COLORS, def, value, cap)
     local statValue = StatInt(value)
+    local capInt = StatInt(cap)
     local grade = Schema.StatGrade(statValue)
+    -- 点击属性弹出说明 tips，正文追加资质上限
+    local tip = def.desc or ""
+    if capInt > 0 then
+        tip = tip .. "\n\n资质上限：" .. tostring(capInt)
+    end
     return UI.Panel {
         width = "23.5%",
         minHeight = 48,
@@ -294,10 +315,10 @@ local function ProfileStatTag(UI, COLORS, def, value)
         alignItems = "flex-start",
         backgroundColor = COLORS.surfacePink,
         borderRadius = 12,
-        onClick = def.desc and function(self)
+        onClick = tip ~= "" and function(self)
             -- 点击属性弹出说明 tips
             local layout = self and self:GetAbsoluteLayoutForHitTest() or nil
-            Shared.ShowTagTip({ name = def.label, tip = def.desc }, layout or nil)
+            Shared.ShowTagTip({ name = def.label, tip = tip }, layout or nil)
         end or nil,
         children = {
             UI.Panel {
@@ -372,12 +393,14 @@ local function ProfileConditionSummary(UI, COLORS, def, value, tipInfo)
     }
 end
 
-local function FeatureTag(UI, COLORS, text, kind, tipInfo)
+local function FeatureTag(UI, COLORS, text, kind, tipInfo, colors)
     local isPersonality = kind == "personality"
+    local bg = colors and colors.bg or (isPersonality and { 220, 246, 240, 255 } or COLORS.chip)
+    local fg = colors and colors.fg or (isPersonality and COLORS.mintText or COLORS.lavenderText)
     return UI.Panel {
         padding = { 6, 12 },
         borderRadius = 999,
-        backgroundColor = isPersonality and { 220, 246, 240, 255 } or COLORS.chip,
+        backgroundColor = bg,
         onClick = tipInfo and function(self)
             -- 点击性格/特性标签弹出说明 tips
             local layout = self and self:GetAbsoluteLayoutForHitTest() or nil
@@ -388,7 +411,7 @@ local function FeatureTag(UI, COLORS, text, kind, tipInfo)
                 text = text,
                 fontSize = 12,
                 fontWeight = "bold",
-                fontColor = isPersonality and COLORS.mintText or COLORS.lavenderText,
+                fontColor = fg,
                 maxLines = 1,
             },
         },
@@ -397,6 +420,17 @@ end
 
 local function TraitsBlock(UI, COLORS, person)
     local tags = {}
+    -- 资质品质标签（决定成长上限，放最前；按档位配色）
+    local qDef = Catalogs.Quality(person.quality and person.quality.level)
+    if qDef then
+        table.insert(tags, FeatureTag(UI, COLORS, qDef.label, "quality",
+            {
+                name = qDef.label,
+                tip = qDef.desc or "",
+                quality = qDef.rank,
+            },
+            { bg = qDef.color, fg = { 255, 255, 255, 255 } }))
+    end
     local pDef = Catalogs.Personality(person.personality)
     table.insert(tags, FeatureTag(UI, COLORS, Catalogs.PersonalityLabel(person.personality), "personality",
         pDef and pDef.desc ~= "" and {
@@ -484,7 +518,7 @@ function IdolWidgets.BuildProfileBody(ctx, person, extra)
 
     local statTags = {}
     for _, def in ipairs(PROFILE_STATS) do
-        table.insert(statTags, ProfileStatTag(UI, COLORS, def, person.stats and person.stats[def.id]))
+        table.insert(statTags, ProfileStatTag(UI, COLORS, def, person.stats and person.stats[def.id], Schema.StatCap(person, def.id)))
     end
 
     local kids = {
@@ -620,15 +654,20 @@ function IdolWidgets.OpenIdolProfile(ctx, idolId)
             return
         end
         local fireFee = Schema.CalcFireFee(latest)
+        local submitting = false
         IdolWidgets.Confirm(
             ctx,
             "解雇 " .. (latest.name or ""),
             "确认解雇该练习生？将支付解雇补偿 " .. FormatNumber(fireFee) .. "，此操作不可撤销。",
             "确认解雇",
             function()
-                local ok = ctx.RunCommand and ctx.RunCommand("FireTrainee", { idolId = idolId })
-                if ok and ctx.CloseModal then ctx.CloseModal() end
-                if ok and ctx.Rebuild then ctx.Rebuild() end
+                if submitting then return end
+                -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再关闭弹窗
+                submitting = Shared.SubmitCommand(ctx, "FireTrainee", { idolId = idolId }, function(success)
+                    submitting = false
+                    if success and ctx.CloseModal then ctx.CloseModal() end
+                    if success and ctx.Rebuild then ctx.Rebuild() end
+                end)
             end
         )
     end
@@ -731,6 +770,7 @@ function IdolWidgets.OpenCandidateProfile(ctx, card)
             })
         end,
         footer = function(close)
+            local submitting = false
             local signingFee = card.signingFee or c.signingFeePaid or 0
             return ctx.UI.Panel {
                 padding = { 8, 0 },
@@ -744,10 +784,12 @@ function IdolWidgets.OpenCandidateProfile(ctx, card)
                         borderRadius = 16,
                         backgroundColor = modalColors.primary,
                         onClick = function()
-                            close()
-                            if ctx.RunCommand then
-                                ctx.RunCommand("SignTrainee", { cardIndex = idx })
-                            end
+                            if submitting then return end
+                            -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再关闭弹窗
+                            submitting = Shared.SubmitCommand(ctx, "SignTrainee", { cardIndex = idx }, function(success)
+                                submitting = false
+                                if success then close() end
+                            end)
                         end,
                         children = {
                             ctx.UI.Label { text = "签约", fontSize = 12, fontWeight = "bold", fontColor = modalColors.white, textAlign = "center" },

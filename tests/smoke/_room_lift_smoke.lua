@@ -47,7 +47,7 @@ function Start()
         end
         assert(#idolIds >= 3, "need 3 members")
         exec("PlaceMembersInRoom", { roomId = "practice_1", idolIds = idolIds })
-        exec("StartPractice", { roomId = "practice_1", target = "vocal", intensity = "normal", hours = 2 })
+        exec("StartPractice", { roomId = "practice_1", target = "vocal", intensity = "normal", hours = 1 })
         local schedule = sim:GetActiveRoomSchedule("practice_1")
         assert(schedule ~= nil, "practice task detected after StartPractice")
         assert(schedule.kind == "practice" and schedule.endsAt > sim.state.now, "practice schedule active")
@@ -55,7 +55,7 @@ function Start()
         -- 3) 休息：取消练习后安排休息 → 休息日程进行中（休息室挂机检测）
         exec("CancelSchedule", { scheduleId = schedule.id })
         assert(sim:GetActiveRoomSchedule("practice_1") == nil, "practice idle after cancel")
-        exec("StartRest", { hours = 2 })
+        exec("StartRest", { hours = 1 })
         assert(anyRestRunning(), "rest running after StartRest")
 
         -- 4) 制作室：debug seed 曲目已录（library_idle），直接拍摄 MV → 制作室任务出现
@@ -70,6 +70,7 @@ function Start()
         assert(anyStudioTask(), "studio mv detected")
 
         print("[ROOM_LIFT_SMOKE] all assertions passed")
+        engine:Exit()
     end)
     if not ok then
         print("[ROOM_LIFT_SMOKE] FAILED: " .. tostring(err))

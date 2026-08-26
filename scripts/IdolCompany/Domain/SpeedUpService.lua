@@ -2,7 +2,7 @@
   SpeedUpService — 加速道具（加速券）
   用途：挂机行为（制作歌曲/制作专辑/房间训练/录音/拍摄MV）即时加速。
   规则：
-    - 四种券：5/10/30/60 分钟，可累计选择，但选择总时长不能超出剩余时间。
+    - 四种券：5/10/30/60 分钟，可累计选择；选择总时长允许超出剩余时间（超出部分不返还）。
     - 加速 = 缩短对应任务的 endsAt；加速到 0 时立即结算（调用对应 Advance*）。
     - 库存持久化在 state.speedUp.items，旧档自动补默认结构。
     - 获取途径：开局赠送 / 资金购买 / 调试发放。
@@ -21,6 +21,7 @@ local SPEED_UP_TARGET_TYPES = {
     recording = "recording",
     mv_shooting = "mv_shooting",
     staff_train = "staff_train",
+    room_upgrade = "room_upgrade",
 }
 
 function SpeedUpService.IsTargetType(targetType)
@@ -226,6 +227,35 @@ function SpeedUpService.ResolveTarget(sim, targetType, targetId)
         }
     end
 
+    if targetType == "room_upgrade" then
+        local RoomService = require("IdolCompany.Domain.RoomService")
+        -- 子房间（practice_1/lounge_1）归一为设施主键，升级任务挂在主键房间上
+        local roomKey = RoomService.NormalizeRoomKey(targetId)
+        local rooms = RoomService.NormalizeState(state)
+        local room = rooms and rooms[roomKey]
+        if not room or not room.upgrade then return nil, "该房间不在升级中" end
+        local upgrade = room.upgrade
+        if (tonumber(upgrade.endsAt) or now) <= now then
+            return nil, "该房间升级即将完成"
+        end
+        local info = RoomService.GetUpgradeInfo(sim, roomKey)
+        return {
+            label = string.format("升级%s · Lv.%d → Lv.%d",
+                (info and info.label) or tostring(roomKey),
+                (RoomService.GetRoomLevel(state, roomKey)),
+                upgrade.targetLevel),
+            remaining = math.max(0, upgrade.endsAt - now),
+            reduce = function(seconds)
+                upgrade.endsAt = math.max(now, upgrade.endsAt - seconds)
+                upgrade.acceleratedSeconds = (upgrade.acceleratedSeconds or 0) + seconds
+            end,
+            complete = function()
+                -- 加速到 0：立即完成升级（设置新等级并清空升级任务）
+                RoomService.CompleteUpgrade(sim, roomKey)
+            end,
+        }
+    end
+
     return nil, "未知加速目标"
 end
 
@@ -259,10 +289,7 @@ function SpeedUpService.UseSpeedUpItems(sim, payload)
         end
     end
     if totalSeconds <= 0 then return Shared.Fail("请选择要使用的加速券") end
-    -- 规则：选择总时长不能超出剩余时间
-    if totalSeconds > remaining then
-        return Shared.Fail(string.format("选择的加速时间超出剩余时间（剩余 %s）", Time.FormatDuration(remaining)))
-    end
+    -- 规则：允许总时长超出剩余时间 —— 超出部分直接结算任务（不返还），不报错
 
     for itemId, count in pairs(consume) do
         state.speedUp.items[itemId] = state.speedUp.items[itemId] - count

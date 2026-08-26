@@ -2,12 +2,9 @@ local PlayerProfile = {}
 
 local PROFILE_PATH = "player_profile.json"
 local DRAFT_PATH = "player_onboarding_draft.json"
-local GAME_SAVE_PATH = "idol_lab_save_v2.json"
 local AUDIO_PATH = "player_audio.json"
 local PROFILE_VERSION = 2
 local DRAFT_VERSION = 1
-local GAME_SAVE_VERSION = 3
-local STATE_VERSION = 3
 
 local MANAGER_SURNAMES = {
     "白", "林", "沈", "苏", "顾", "江", "叶", "夏", "许", "周",
@@ -78,13 +75,34 @@ local function WriteJson(path, data)
         print("[PROFILE] JSON 编码失败：" .. tostring(text))
         return false
     end
-    local file = File(path, FILE_WRITE)
-    if not file:IsOpen() then
-        print("[PROFILE] 无法打开存档写入：" .. path)
+    -- 原子写入：先写临时文件，再替换正式文件，避免写入中途崩溃留下截断 JSON。
+    -- 优先尝试直接重命名（POSIX 语义下目标存在时原子覆盖）；失败则删旧档后重试（Windows 语义）。
+    -- 兜底直接写正式文件，保证极端情况下存档仍能写入。
+    local tmpPath = path .. ".tmp"
+    local function WriteDirect(targetPath)
+        local file = File(targetPath, FILE_WRITE)
+        if not file:IsOpen() then return false end
+        file:WriteString(text)
+        file:Close()
+        return true
+    end
+    if not WriteDirect(tmpPath) then
+        print("[PROFILE] 无法打开存档写入：" .. tmpPath)
         return false
     end
-    file:WriteString(text)
-    file:Close()
+    if not fileSystem:Rename(tmpPath, path) then
+        if fileSystem:FileExists(path) then
+            fileSystem:Delete(path)
+        end
+        if not fileSystem:Rename(tmpPath, path) then
+            if WriteDirect(path) then
+                print("[PROFILE] 临时文件替换失败，已回退直接写入：" .. path)
+            else
+                print("[PROFILE] 存档写入失败：" .. path)
+                return false
+            end
+        end
+    end
     brokenReadPaths_[path] = nil
     return true
 end
@@ -95,7 +113,12 @@ function PlayerProfile.Load()
     if data.version ~= PROFILE_VERSION or data.onboardingCompleted ~= true then
         return nil, "incomplete"
     end
+    -- 轻量字段级校验：损坏/缺字段的档案按「档案损坏」处理，由调用方区分提示
     if type(data.manager) ~= "table" or type(data.company) ~= "table" then
+        return nil, "invalid_profile"
+    end
+    if type(data.manager.name) ~= "string" or type(data.manager.appearance) ~= "table"
+        or type(data.company.name) ~= "string" then
         return nil, "invalid_profile"
     end
     return data, nil
@@ -106,51 +129,6 @@ function PlayerProfile.Save(profile)
     data.version = PROFILE_VERSION
     data.onboardingCompleted = true
     return WriteJson(PROFILE_PATH, data)
-end
-
-local function CountRecords(raw)
-    if type(raw) ~= "table" then return 0 end
-    if raw[1] ~= nil then return #raw end
-    local count = 0
-    for _ in pairs(raw) do count = count + 1 end
-    return count
-end
-
-function PlayerProfile.LoadGameSave()
-    local data, errorCode = ReadJson(GAME_SAVE_PATH)
-    if not data then return nil, errorCode end
-    if data.version ~= GAME_SAVE_VERSION or type(data.simulation) ~= "table" then
-        return nil, "invalid_game_save"
-    end
-    -- 版本检查：不匹配即清除重建（上线前不做存档迁移，保持逻辑简单）
-    if data.simulation.version ~= STATE_VERSION then
-        return nil, "obsolete_state_version"
-    end
-    print(string.format("[SAVE] 读取本地经营档 groups=%d idols=%d",
-        CountRecords(data.simulation.groups), CountRecords(data.simulation.idols)))
-    return data.simulation, nil
-end
-
-function PlayerProfile.SaveGameSave(simulationData)
-    local incomingGroups = CountRecords(simulationData and simulationData.groups)
-    local existing = ReadJson(GAME_SAVE_PATH)
-    if type(existing) == "table" and type(existing.simulation) == "table" then
-        local existingGroups = CountRecords(existing.simulation.groups)
-        if incomingGroups == 0 and existingGroups > 0 then
-            print(string.format("[SAVE] 拒绝用空组合覆盖本地档 existing=%d incoming=0", existingGroups))
-            return false
-        end
-    end
-    local ok = WriteJson(GAME_SAVE_PATH, {
-        version = GAME_SAVE_VERSION,
-        schemaVersion = STATE_VERSION,
-        savedAt = os.time(),
-        simulation = CopyValue(simulationData),
-    })
-    if ok then
-        print(string.format("[SAVE] 本地经营档落盘成功 groups=%d", incomingGroups))
-    end
-    return ok
 end
 
 function PlayerProfile.LoadDraft()
@@ -224,10 +202,11 @@ function PlayerProfile.Copy(value)
     return CopyValue(value)
 end
 
--- 清除全部本地存档（玩家资料 + 经营进度 + 草稿），用于「清除存档并重新开始」。
+-- 清除全部本地存档（玩家资料 + 引导草稿），用于「清除存档并重新开始」。
+-- 经营进度由服务器权威维护，清除本地档后新 profileId 会触发服务器重置经营状态。
 function PlayerProfile.ClearSave()
     local removed = 0
-    for _, path in ipairs({ PROFILE_PATH, DRAFT_PATH, GAME_SAVE_PATH }) do
+    for _, path in ipairs({ PROFILE_PATH, DRAFT_PATH }) do
         if fileSystem:FileExists(path) then
             if fileSystem:Delete(path) then removed = removed + 1 end
         end
@@ -239,7 +218,8 @@ end
 local function NormalizeAudioSettings(value)
     local music = tonumber(value and value.music)
     local sfx = tonumber(value and value.sfx)
-    if not music or music < 0 or music > 1 then music = 1 end
+    -- 默认音乐音量 50%（BGM 相对轻柔，不打扰经营操作）；音效保持 100%
+    if not music or music < 0 or music > 1 then music = 0.5 end
     if not sfx or sfx < 0 or sfx > 1 then sfx = 1 end
     return { music = music, sfx = sfx }
 end

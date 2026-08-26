@@ -1172,6 +1172,7 @@ function Wizard.Open(ctx)
             }
         end,
         footer = function(close)
+            local submitting = false
             local buttons = {}
             if ui.prodStep == 1 then
                 table.insert(buttons, { text = "取消", variant = "secondary", onClick = close })
@@ -1220,6 +1221,7 @@ function Wizard.Open(ctx)
                     variant = "primary",
                     disabled = not CanGoNext(sim),
                     onClick = function()
+                        if submitting then return end
                         print("[PRODUCE] 投入并开制", ui.prodProducerId, ui.prodComposerKind, ui.prodComposerId, ui.prodLyricistKind, ui.prodLyricistId, ui.prodTitle)
                         ui.prodError = nil
                         if not CanGoNext(sim) then
@@ -1230,7 +1232,8 @@ function Wizard.Open(ctx)
                         end
                         local composerKind = ui.prodComposerKind or "staff"
                         local lyricistKind = ui.prodLyricistKind or "staff"
-                        local ok, message = run("StartSongProduction", {
+                        -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再关闭弹窗
+                        submitting = Shared.SubmitCommand(ctx, "StartSongProduction", {
                             tier = ui.prodTier,
                             genreId = ui.prodGenreId,
                             themeId = ui.prodThemeId,
@@ -1245,19 +1248,20 @@ function Wizard.Open(ctx)
                             lyricistRef = { type = lyricistKind, id = ui.prodLyricistId },
                             title = ui.prodTitle,
                             preset = ui.prodPreset or "genre",
-                        })
-                        print("[PRODUCE] 开制结果", ok, message)
-                        if ok then
-                            ui.prodError = nil
-                            close()
-                            ui.produceSeg = "library"
-                            ui.prodStep = 1
-                            if ctx.Rebuild then ctx.Rebuild() end
-                        else
-                            ui.prodError = message or "开制失败"
-                            if ctx.SetNotice then ctx.SetNotice(ui.prodError) end
-                            if ctx.RefreshModal then ctx.RefreshModal() end
-                        end
+                        }, function(success, message)
+                            submitting = false
+                            print("[PRODUCE] 开制结果", success, message)
+                            if success then
+                                ui.prodError = nil
+                                close()
+                                ui.produceSeg = "library"
+                                ui.prodStep = 1
+                                if ctx.Rebuild then ctx.Rebuild() end
+                            else
+                                ui.prodError = message or "开制失败"
+                                if ctx.RefreshModal then ctx.RefreshModal() end
+                            end
+                        end)
                     end,
                 })
             end

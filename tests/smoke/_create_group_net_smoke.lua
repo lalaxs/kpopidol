@@ -11,6 +11,7 @@ function Start()
         assert(not Protocol.IsRemoteCommandAllowed("SetDebugSpeed"), "debug speed remote rejected")
         assert(not Protocol.IsRemoteCommandAllowed("DebugEnsureGroup"), "debug group remote rejected")
         assert(not Protocol.IsRemoteCommandAllowed("DebugAddPrep"), "debug prep remote rejected")
+        assert(not Protocol.IsRemoteCommandAllowed("DebugAddSpeedUpItems"), "debug speed-up remote rejected")
         assert(not Protocol.IsRemoteCommandAllowed("CreateTeam"), "old CreateTeam rejected")
 
         local packed = Protocol.PackCommand("CreateGroup", {

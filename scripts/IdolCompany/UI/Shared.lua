@@ -12,8 +12,8 @@ local Shared = {}
 Shared.ui = {
     groupsView = "list", -- list | detail
     selectedGroupId = nil,
-    produceSeg = "library", -- team | tags | library | albums
-    rankSeg = "stage", -- stage | variety | daily（活动页：舞台 / 综艺 / 日常活动）
+    produceSeg = "team", -- team | tags | library | albums
+    rankSeg = "stage", -- 活动页三页签：stage | variety | daily
     rankBoardSeg = "company", -- 办公室排行榜页签：company | groupHeat | fans
     musicChartSeg = "stark", -- 办公室音源榜平台页签：stark Mellow | wave Genius | echo Buzz
     musicChartTime = "realtime", -- 音源榜时间页签：realtime 实时 | daily 日榜 | weekly 周榜
@@ -67,7 +67,6 @@ Shared.ui = {
     releaseParts = {},
     releaseTitle = "",
     releaseWindowDays = 3,
-    scheduleWeekOffset = 0,
     bookActivityId = nil,
     bookActivityScope = nil,
     bookActivityIdolIds = {},
@@ -76,10 +75,8 @@ Shared.ui = {
     bookShowGroupId = nil,
     bookShowAlbumId = nil,
     bookShowSongId = nil,
-    bookShowScope = nil, -- 综艺单人可选：group 整团 | member 单人
+    bookShowScope = nil,
     bookShowMemberId = nil,
-    bookWeekday = nil,
-    bookSlotId = nil,
     toast = nil,
     toastUntil = 0,
     prodStep = 1,
@@ -119,6 +116,7 @@ function Shared.ResetAlbumWizard()
     ui.albumStep = 1
     ui.albumGroupId = nil
     ui.albumType = "single"
+    ui.albumTier = "standard"
     ui.albumTitleSongId = nil
     ui.albumBsides = {}
     ui.albumTitle = ""
@@ -141,15 +139,6 @@ function Shared.ResetAssignWizard(opts)
     ui.assignFocus = opts.focus or "people"
 end
 
-function Shared.ResetBookShowWizard()
-    ui.bookShowProgramId = nil
-    ui.bookShowGroupId = nil
-    ui.bookShowAlbumId = nil
-    ui.bookShowSongId = nil
-    ui.bookShowScope = nil
-    ui.bookShowMemberId = nil
-end
-
 function Shared.ResetReleaseWizard()
     ui.releaseStep = 1
     ui.releaseGroupId = nil
@@ -161,6 +150,16 @@ function Shared.ResetReleaseWizard()
     ui.releaseTitle = ""
     ui.releaseWindowDays = 3
 end
+
+function Shared.ResetBookShowWizard()
+    ui.bookShowProgramId = nil
+    ui.bookShowGroupId = nil
+    ui.bookShowAlbumId = nil
+    ui.bookShowSongId = nil
+    ui.bookShowScope = nil
+    ui.bookShowMemberId = nil
+end
+
 
 function Shared.FormatNumber(value)
     value = tonumber(value) or 0
@@ -792,5 +791,25 @@ function Shared.ReleaseStatusChip(release, group)
     return release.state or ""
 end
 
+--- 提交经营命令并在「真实结果」返回后回调。
+--- 本地模式：命令同步执行，回调同步触发；
+--- 在线模式：命令异步提交（返回 true 仅代表已提交），回调在服务器 COMMAND_RESPONSE 到达后触发。
+--- 失败提示由会话层统一弹出（本地 SetNotice / 在线 command_rejected），回调内无需重复提示。
+--- @param ctx table ctx（须含 RunCommand / SetNotice）
+--- @param command string 经营命令名
+--- @param payload table|nil 命令参数
+--- @param onResult function|nil 回调 (success:boolean, message:string, result:table|nil)
+--- @return boolean 是否成功提交（在线模式不代表执行成功）
+function Shared.SubmitCommand(ctx, command, payload, onResult)
+    if not ctx or type(ctx.RunCommand) ~= "function" then return false end
+    return ctx.RunCommand(command, payload or {}, function(success, message, result)
+        if onResult then
+            local okCall, errCall = pcall(onResult, success == true, message, result)
+            if not okCall then
+                print("[SubmitCommand] 回调异常 " .. tostring(command) .. "：" .. tostring(errCall))
+            end
+        end
+    end) == true
+end
 
 return Shared

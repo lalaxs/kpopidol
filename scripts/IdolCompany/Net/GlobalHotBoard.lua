@@ -1,34 +1,67 @@
---[[
-  GlobalHotBoard — 全服共享热搜榜（跨常驻服实例）
-
-  背景：
-    常驻服模式下，平台可能启动多个服务器实例承载更多玩家。
-    进程内 sharedHot_ 热搜榜每个实例独立，导致不同服的玩家看到不同的热搜。
-
-  方案：
-    以 serverCloud 为云端真相（挂在共享虚拟用户上），每个实例维护内存缓存做即时展示，
-    周期执行「读云端 → 合并本地新提交 → 按游戏时间衰减 → 写回」：
-    - 事件提交：先写本地缓存（即时可见、快照即时反映），标记待同步，尝试提前同步。
-    - 衰减：在同步周期内按游戏时间记账推进，无论几个实例，热度只按时间推进一次。
-    - 云端不可用：退化为纯内存榜（与原先单实例行为一致），不阻塞游戏。
-
-  说明：
-    board 结构统一为 { hot = <entries数组>, _seq = <id序号>, _decayedAt = <游戏时间衰减记账> }。
-    序列化时不携带 thread（客户端按需生成讨论串）与 rank（排序时临时写入）。
-]]
-
+-- 全服共享趋势：事件追加到时间桶，Top 30 由事件日志重建。
 local WeiboService = require("IdolCompany.Domain.WeiboService")
 local Time = require("IdolCompany.Core.Time")
 local CompanyProtocol = require("IdolCompany.Net.CompanyProtocol")
 
--- 热搜榜归属的共享虚拟用户：所有常驻服实例读写同一份云端数据
 local HOT_BOARD_OWNER = "0"
 local HOT_BOARD_KEY_PREFIX = "idol_company_hot_board_"
--- 云同步最小间隔（现实秒）：读-合-衰-写一次，避免高频读写触发 serverCloud 限流
+local EVENT_BUCKET_SECONDS = 3600
+local EVENT_LOOKBACK_BUCKETS = 24
+local EVENT_LOG_KEY_PREFIX = "idol_company_hot_events_"
 local SYNC_INTERVAL_SECONDS = 20
 
 local GlobalHotBoard = {}
 GlobalHotBoard.__index = GlobalHotBoard
+
+--- 事件桶 key：环形复用（bucket % EVENT_LOOKBACK_BUCKETS）。
+-- 只回溯最近 24 桶，旧桶数据永不读取，若 key 无限增长会造成云端存储爆炸；
+-- 取模后每 24 小时覆盖一轮，旧事件被自然覆盖，存储有界。
+local function EventBucketKey(timestamp)
+    local bucket = math.floor((tonumber(timestamp) or 0) / EVENT_BUCKET_SECONDS)
+    return EVENT_LOG_KEY_PREFIX .. tostring(CompanyProtocol.SEASON_ID) .. "_" .. tostring(bucket % EVENT_LOOKBACK_BUCKETS)
+end
+
+--- 事件时间是否在回溯窗口内（环形桶可能残留窗口外旧事件，读取时过滤）
+local function InLookbackWindow(timestamp, now)
+    local at = tonumber(timestamp) or 0
+    if at <= 0 then return true end
+    return at > (tonumber(now) or 0) - EVENT_LOOKBACK_BUCKETS * EVENT_BUCKET_SECONDS
+end
+
+local function EntryKey(entry)
+    return tostring(entry.eventId or entry.eventKey or ((entry.source or "event") .. "|" .. tostring(entry.text or "")))
+end
+
+local function LifecycleKey(entry)
+    return EntryKey(entry) .. "|" .. tostring(entry.activeSince or entry.enteredAt or entry.at or 0)
+end
+
+local function EventSnapshot(entry)
+    return {
+        eventId = entry.eventId or entry.eventKey,
+        eventKey = entry.eventKey,
+        ownerId = entry.ownerId,
+        source = entry.source,
+        kind = entry.kind,
+        text = entry.text,
+        heat = entry.peakHeat or entry.heat,
+        at = entry.at,
+        activeSince = entry.activeSince or entry.at,
+        groupId = entry.groupId,
+        releaseId = entry.releaseId,
+        songId = entry.songId,
+        groupName = entry.groupName,
+        groupStyle = entry.groupStyle,
+        songTitle = entry.songTitle,
+        albumTitle = entry.albumTitle,
+        memberName = entry.memberName,
+        detail = entry.detail,
+        tone = entry.tone,
+        targetType = entry.targetType,
+        targetId = entry.targetId,
+        feedback = entry.feedback,
+    }
+end
 
 function GlobalHotBoard.New(cloud)
     local self = setmetatable({}, GlobalHotBoard)
@@ -38,149 +71,317 @@ function GlobalHotBoard.New(cloud)
     self.syncing = false
     self.pendingSync = false
     self.nextSyncAt = 0
+    self.ready = false
+    self.readyLoading = false
+    self.readyCallbacks = {}
+    self.historyLimit = 2000
+    self.pendingEvents = {}
+    self.eventLog = {}
+    self.lifecycleHistory = {}
     return self
 end
 
--- 惰性初始化本地缓存（含默认热搜）
 function GlobalHotBoard:EnsureBoard()
     if not self.board then
-        self.board = WeiboService.InitializeDefaultHot({ hot = {}, _seq = 0 })
+        self.board = WeiboService.InitializeDefaultHot({ hot = {}, _seq = 0, history = {} })
     end
+    self.board.history = self.board.history or {}
     return self.board
 end
 
--- 当前热搜词条数组（供快照注入客户端）
 function GlobalHotBoard:GetEntries()
     local board = self:EnsureBoard()
-    return board.hot or board.entries or {}
+    return board.hot or {}
 end
 
---- 合并云端与本地：以云端为基准，补入/刷新本地新提交，_seq 取最大值。
--- 本地缓存始终保留全部本地提交，因此写回被覆盖后，下一次同步仍会合并回来（最终一致）。
-local function MergeBoards(localBoard, cloudBoard)
-    local cloudEntries = type(cloudBoard) == "table" and (cloudBoard.hot or cloudBoard.entries) or nil
-    local localEntries = localBoard.hot or localBoard.entries or {}
-    local merged = {}
-    local byKey = {}
-    local seq = tonumber(localBoard._seq or 0)
-    local function EntryNum(entry)
-        local num = tonumber(tostring(entry and entry.id or ""):match("hot_(%d+)$"))
-        return num or 0
-    end
-    if type(cloudEntries) == "table" then
-        for _, entry in ipairs(cloudEntries) do
-            if type(entry) == "table" then
-                table.insert(merged, entry)
-                byKey[tostring(entry.source or "event") .. "|" .. tostring(entry.text or "")] = entry
-                seq = math.max(seq, EntryNum(entry))
-            end
-        end
-    end
-    for _, entry in ipairs(localEntries) do
-        if type(entry) == "table" then
-            local key = tostring(entry.source or "event") .. "|" .. tostring(entry.text or "")
-            local existing = byKey[key]
-            if existing then
-                -- 同一事件重复触发：刷新热度与最新信息，不新增词条
-                existing.heat = math.max(tonumber(existing.heat or 0), tonumber(entry.heat or 0))
-                if tonumber(entry.at or 0) >= tonumber(existing.at or 0) then
-                    existing.at = entry.at
-                    existing.groupId = entry.groupId or existing.groupId
-                    existing.releaseId = entry.releaseId or existing.releaseId
-                    existing.postId = entry.postId or existing.postId
-                    existing.detail = entry.detail or existing.detail
-                    existing.tone = entry.tone or existing.tone
-                    existing.targetType = entry.targetType or existing.targetType
-                    existing.targetId = entry.targetId or existing.targetId
-                    existing.ownerId = entry.ownerId or existing.ownerId
-                end
-            else
-                table.insert(merged, entry)
-                byKey[key] = entry
-                seq = math.max(seq, EntryNum(entry))
-            end
-        end
-    end
-    WeiboService.SortAndTrim(merged)
-    -- 衰减记账基准取「本地 / 云端」较新者，避免多实例在合并时把衰减进度回退导致重复衰减
-    local localDecayed = tonumber(localBoard._decayedAt or 0)
-    local cloudDecayed = type(cloudBoard) == "table" and tonumber(cloudBoard._decayedAt or 0) or 0
-    local decayedAt = math.max(localDecayed, cloudDecayed)
-    return { hot = merged, _seq = seq, _decayedAt = decayedAt > 0 and decayedAt or nil }
+function GlobalHotBoard:GetHistory()
+    return self:EnsureBoard().history
 end
 
--- 提交热搜候选：先写本地缓存（即时可见），再尝试云同步
+function GlobalHotBoard:RecordHistory(entry, enteredAt, exitedAt, reason)
+    if not entry or not entry.eventKey then return end
+    local history = self:GetHistory()
+    local entered = tonumber(enteredAt) or tonumber(entry.activeSince) or tonumber(entry.at) or 0
+    local exited = tonumber(exitedAt) or 0
+    for _, old in ipairs(history) do
+        if old.eventKey == entry.eventKey
+            and tonumber(old.enteredAt) == entered
+            and tonumber(old.exitedAt) == exited then
+            return
+        end
+    end
+    -- 瘦身：history 只服务「离线趋势结算」与「上榜历史查询」，
+    -- 保留趋势结算必需字段（ownerId/时间/heat/tone/target*），
+    -- 丢弃 detail/feedback/songTitle 等长文本，控制快照体积（上限 2000 条）。
+    local record = {
+        eventKey = entry.eventKey,
+        eventId = entry.eventId,
+        ownerId = entry.ownerId,
+        source = entry.source,
+        kind = entry.kind,
+        text = entry.text,
+        tone = entry.tone,
+        heat = entry.peakHeat or entry.heat,
+        targetType = entry.targetType,
+        targetId = entry.targetId,
+        groupId = entry.groupId,
+        releaseId = entry.releaseId,
+        enteredAt = entered,
+        activeSince = entered,
+        exitedAt = exited,
+        removedAt = exited,
+        removeReason = reason,
+    }
+    table.insert(history, record)
+    while #history > self.historyLimit do table.remove(history, 1) end
+end
+
+function GlobalHotBoard:GetEntriesForInterval(ownerId, fromTime, toTime)
+    local from = tonumber(fromTime) or 0
+    local to = tonumber(toTime) or from
+    local result = {}
+    local seen = {}
+    local function Add(entry, enteredAt, exitedAt)
+        if tostring(entry.ownerId or "") ~= tostring(ownerId or "") then return end
+        local entered = tonumber(enteredAt) or tonumber(entry.activeSince) or tonumber(entry.at) or 0
+        local exited = tonumber(exitedAt) or tonumber(entry.removedAt) or math.huge
+        if entered >= to or exited <= from then return end
+        local key = EntryKey(entry) .. "|" .. tostring(entered)
+        if seen[key] then return end
+        seen[key] = true
+        table.insert(result, entry)
+    end
+    for _, entry in ipairs(self:GetEntries()) do
+        Add(entry, entry.activeSince, entry.removedAt)
+    end
+    for _, record in ipairs(self:GetHistory()) do
+        Add(record, record.enteredAt or record.activeSince, record.exitedAt or record.removedAt)
+    end
+    return result
+end
+
+function GlobalHotBoard:PublishEvent(event)
+    if not self.cloud or not event then return false end
+    if self.pendingEvents[EntryKey(event)] then return true end
+    self.pendingEvents[EntryKey(event)] = EventSnapshot(event)
+    local commit = self.cloud:BatchCommit("记录全服趋势事件")
+    commit:ListAdd(HOT_BOARD_OWNER, EventBucketKey(event.at), EventSnapshot(event))
+    commit:ScoreAddInt(HOT_BOARD_OWNER, EventBucketKey(event.at) .. "_version", 1)
+    commit:Commit({
+        ok = function()
+            self.eventLog[EntryKey(event)] = EventSnapshot(event)
+            self.pendingEvents[EntryKey(event)] = nil
+        end,
+        error = function(code, reason)
+            print("[HOT BOARD] 趋势事件写入失败：code=" .. tostring(code) .. " reason=" .. tostring(reason))
+        end,
+    })
+    return true
+end
+
 function GlobalHotBoard:Submit(sim, candidate)
     local board = self:EnsureBoard()
+    if not candidate or not candidate.eventId then return nil end
+    local eventKey = EntryKey(candidate)
+    if self.pendingEvents[eventKey] then return WeiboService.ApplyHotEntry(board, candidate) end
+    self:PublishEvent(candidate)
+    local before = {}
+    for _, entry in ipairs(board.hot or {}) do before[LifecycleKey(entry)] = entry end
     local item = WeiboService.ApplyHotEntry(board, candidate)
-    self.pendingSync = true
+    local after = {}
+    for _, entry in ipairs(board.hot or {}) do after[LifecycleKey(entry)] = entry end
+    local now = tonumber(candidate and candidate.at) or tonumber(sim and sim.state and sim.state.now) or 0
+    for key, entry in pairs(before) do
+        if not after[key] then
+            self:RecordHistory(entry, entry.activeSince or entry.at, now, "displaced")
+        end
+    end
     self:TrySync(sim)
     return item
 end
 
--- 周期云同步入口：读云端 → 合并 → 按游戏时间衰减 → 写回
--- sim 提供权威游戏时间（now）用于热搜衰减记账
-function GlobalHotBoard:TrySync(sim)
-    local now = sim and sim.state and tonumber(sim.state.now) or 0
-    if not self.cloud then return end
-    if os.time() < self.nextSyncAt then return end
-    if self.syncing then
-        self.pendingSync = true
+function GlobalHotBoard:LoadEventBuckets(now, callback)
+    if not self.cloud then
+        if callback then callback({}) end
         return
     end
-    self.syncing = true
-    self.pendingSync = false
-    local cloud, key = self.cloud, self.key
-    cloud:Get(HOT_BOARD_OWNER, key, {
-        ok = function(scores)
-            local cloudBoard = type(scores) == "table" and scores[key] or nil
-            local localBoard = self:EnsureBoard()
-            local merged = MergeBoards(localBoard, cloudBoard)
-            -- 衰减记账：以游戏时间为基准推进；多个实例共用同一进度，避免重复衰减
-            if now > 0 then
-                local last = tonumber(merged._decayedAt)
-                if not last or last <= 0 then
-                    merged._decayedAt = now
-                else
-                    local hours = (now - last) / Time.HOUR
-                    if hours > 0.01 then
-                        WeiboService.DecayBoard(merged, now, hours)
+    local values = {}
+    local seen = {}
+    for _, event in pairs(self.eventLog or {}) do
+        seen[EntryKey(event)] = true
+        table.insert(values, event)
+    end
+    for _, event in pairs(self.pendingEvents or {}) do
+        if not seen[EntryKey(event)] then
+            seen[EntryKey(event)] = true
+            table.insert(values, event)
+        end
+    end
+    local currentBucket = math.floor((tonumber(now) or 0) / EVENT_BUCKET_SECONDS)
+    local index = 0
+    local function Next()
+        index = index + 1
+        if index > EVENT_LOOKBACK_BUCKETS then
+            if callback then callback(values) end
+            return
+        end
+        -- 环形 key：与 EventBucketKey 取模规则一致
+        local key = EVENT_LOG_KEY_PREFIX .. tostring(CompanyProtocol.SEASON_ID) .. "_"
+            .. tostring((currentBucket - index + 1) % EVENT_LOOKBACK_BUCKETS)
+        self.cloud.list:Get(HOT_BOARD_OWNER, key, {
+            ok = function(list)
+                for _, item in ipairs(list or {}) do
+                    local event = item.value or item
+                    if type(event) == "table" and InLookbackWindow(event.at, now) then
+                        table.insert(values, event)
                     end
-                    merged._decayedAt = now
                 end
+                Next()
+            end,
+            error = function(code, reason)
+                print("[HOT BOARD] 事件桶读取失败 key=" .. key .. " reason=" .. tostring(reason))
+                Next()
+            end,
+        })
+    end
+    Next()
+end
+
+function GlobalHotBoard:RebuildFromEvents(events, now)
+    local oldHistory = self:GetHistory()
+    local board = WeiboService.InitializeDefaultHot({ hot = {}, _seq = 0, history = oldHistory })
+    local ordered = {}
+    for _, event in ipairs(events or {}) do
+        if type(event) == "table" then
+            table.insert(ordered, event)
+        end
+    end
+    table.sort(ordered, function(a, b)
+        local at = tonumber(a.at) or 0
+        local bt = tonumber(b.at) or 0
+        if at == bt then
+            return EntryKey(a) < EntryKey(b)
+        end
+        return at < bt
+    end)
+
+    local replayAt = nil
+    for _, event in ipairs(ordered) do
+        local eventAt = tonumber(event.at) or tonumber(now) or 0
+        if replayAt and eventAt > replayAt then
+            WeiboService.DecayBoard(board, eventAt, (eventAt - replayAt) / Time.HOUR)
+        end
+        replayAt = math.max(replayAt or eventAt, eventAt)
+
+        local before = {}
+        for _, entry in ipairs(board.hot or {}) do
+            before[LifecycleKey(entry)] = entry
+        end
+        if not event.eventId then event.eventId = event.eventKey end
+        WeiboService.ApplyHotEntry(board, event)
+        local after = {}
+        for _, entry in ipairs(board.hot or {}) do
+            after[LifecycleKey(entry)] = entry
+        end
+        for key, entry in pairs(before) do
+            if not after[key] then
+                self:RecordHistory(entry, entry.activeSince or entry.at, eventAt, "displaced")
             end
-            self.board = merged
-            self.nextSyncAt = os.time() + SYNC_INTERVAL_SECONDS
-            self.syncing = false
-            self:WriteBack()
-        end,
+        end
+    end
+
+    local current = tonumber(now) or 0
+    if replayAt and current > replayAt then
+        WeiboService.DecayBoard(board, current, (current - replayAt) / Time.HOUR)
+    end
+    board._decayedAt = current
+    self.board = board
+end
+
+function GlobalHotBoard:WriteSnapshot()
+    if not self.cloud then return end
+    local board = self:EnsureBoard()
+    self.cloud:Set(HOT_BOARD_OWNER, self.key, {
+        hot = board.hot or {},
+        history = board.history or {},
+        _seq = tonumber(board._seq or 0),
+        _decayedAt = tonumber(board._decayedAt or 0),
+    }, {
+        ok = function() end,
         error = function(code, reason)
-            print("[HOT BOARD] 云同步读取失败，保留本地热搜：code=" .. tostring(code) .. " reason=" .. tostring(reason))
-            self.nextSyncAt = os.time() + SYNC_INTERVAL_SECONDS
-            self.syncing = false
-            if self.pendingSync then
-                self.pendingSync = false
-                self:TrySync(sim)
-            end
+            print("[HOT BOARD] 趋势快照写回失败：code=" .. tostring(code) .. " reason=" .. tostring(reason))
         end,
     })
 end
 
--- 把当前缓存（合并后的完整榜单）写回云端
-function GlobalHotBoard:WriteBack()
-    if not self.cloud then return end
-    local board = self:EnsureBoard()
-    local payload = {
-        hot = board.hot or board.entries or {},
-        _seq = tonumber(board._seq or 0),
-        _decayedAt = tonumber(board._decayedAt or 0),
-    }
-    self.cloud:Set(HOT_BOARD_OWNER, self.key, payload, {
-        ok = function() end,
+function GlobalHotBoard:LoadSnapshot(callback)
+    if not self.cloud then
+        if callback then callback(false) end
+        return
+    end
+    self.cloud:Get(HOT_BOARD_OWNER, self.key, {
+        ok = function(scores)
+            local snapshot = scores and scores[self.key]
+            if type(snapshot) == "table" then
+                self.board = snapshot
+                self.board.hot = self.board.hot or {}
+                self.board.history = self.board.history or {}
+            end
+            if callback then callback(type(snapshot) == "table") end
+        end,
         error = function(code, reason)
-            print("[HOT BOARD] 云同步写回失败：code=" .. tostring(code) .. " reason=" .. tostring(reason))
+            print("[HOT BOARD] 趋势快照读取失败：code=" .. tostring(code) .. " reason=" .. tostring(reason))
+            if callback then callback(false) end
         end,
     })
+end
+
+function GlobalHotBoard:EnsureReady(now, callback)
+    if self.ready then
+        if callback then callback() end
+        return
+    end
+    if callback then table.insert(self.readyCallbacks, callback) end
+    if self.readyLoading then return end
+    self.readyLoading = true
+    self:LoadSnapshot(function()
+        self:LoadEventBuckets(now, function(events)
+            self:RebuildFromEvents(events, now)
+            self.ready = true
+            self.readyLoading = false
+            local callbacks = self.readyCallbacks
+            self.readyCallbacks = {}
+            for _, readyCallback in ipairs(callbacks) do readyCallback() end
+        end)
+    end)
+end
+
+function GlobalHotBoard:TrySync(sim)
+    local now = sim and sim.state and tonumber(sim.state.now) or 0
+    if not self.cloud then return end
+    if not self.ready then
+        if self.syncing then self.pendingSync = true return end
+        self.syncing = true
+        self:EnsureReady(now, function()
+            self.syncing = false
+            self.nextSyncAt = os.time() + SYNC_INTERVAL_SECONDS
+        end)
+        return
+    end
+    if os.time() < self.nextSyncAt then return end
+    if self.syncing then self.pendingSync = true return end
+    self.syncing = true
+    self.pendingSync = false
+    self:LoadEventBuckets(now, function(events)
+        self:RebuildFromEvents(events, now)
+        self:WriteSnapshot()
+        self.nextSyncAt = os.time() + SYNC_INTERVAL_SECONDS
+        self.syncing = false
+        if self.pendingSync then
+            self.pendingSync = false
+            self:TrySync(sim)
+        end
+    end)
 end
 
 return GlobalHotBoard

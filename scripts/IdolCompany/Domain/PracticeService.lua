@@ -6,6 +6,7 @@ local Id = require("IdolCompany.Core.Id")
 local Time = require("IdolCompany.Core.Time")
 local MathUtil = require("IdolCompany.Core.MathUtil")
 local Catalogs = require("IdolCompany.Data.Catalogs")
+local Schema = require("IdolCompany.Data.Schema")
 local Shared = require("IdolCompany.Domain.Shared")
 local ConditionService = require("IdolCompany.Domain.ConditionService")
 
@@ -731,7 +732,7 @@ function PracticeService.AdvanceSchedules(sim, dt)
                 local idol = state.idols[idolId]
                 if idol and not (idol.condition.injuryUntil and state.now < idol.condition.injuryUntil) then
                     local gain = intensity.gain * (ConditionService.MoodEfficiency(idol.condition.mood) + idol.stats.iq / 500) * 1.1 * teacherMul * roomMul * TraitGainMul(idol, target, schedule.startedAt) * GainRoll()
-                    idol.stats[target.stat] = MathUtil.Clamp((idol.stats[target.stat] or 50) + gain * hours, 1, 99)
+                    idol.stats[target.stat] = MathUtil.Clamp((idol.stats[target.stat] or 50) + gain * hours, 1, Schema.StatCap(idol, target.stat))
                     if schedule.prep and release and release.state == "preparing" and target.prep then
                         release.prep[target.prep] = MathUtil.Clamp((release.prep[target.prep] or 0) + gain * 1.8 * hours, 0, 100)
                     end
@@ -758,12 +759,33 @@ function PracticeService.AdvanceSchedules(sim, dt)
         if schedule.endsAt > state.now then
             table.insert(remain, schedule)
         else
+            -- 日程完成：发放公司经验（练习/上课/休息按小时计）
+            PracticeService.GrantScheduleExp(sim, schedule)
             for _, idolId in ipairs(schedule.idolIds or {}) do
                 ReleaseIdolFromSchedule(state.idols[idolId], schedule)
             end
         end
     end
     state.schedules = remain
+end
+
+--- 日程完成/结算时发放公司经验（练习/上课/休息，按计划时长计）。
+--- 防重复：加 companyExpGranted 标记；取消日程（未完成）不发放。
+--- @return number 实际发放的经验值
+function PracticeService.GrantScheduleExp(sim, schedule)
+    if not sim or not schedule or schedule.companyExpGranted then return 0 end
+    schedule.companyExpGranted = true
+    local hours = (tonumber(schedule.totalSeconds) or 0) / Time.HOUR
+    if hours <= 0 then return 0 end
+    local kind = schedule.kind == "rest" and "rest"
+        or (schedule.lesson and "lesson" or "practice")
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    local amount = CompanyGrowthService.RoomActionExp(kind, hours)
+    if amount <= 0 then return 0 end
+    local label = kind == "rest" and "休息室休息"
+        or (kind == "lesson" and "教学室上课" or "练习室训练")
+    CompanyGrowthService.AddExp(sim, amount, string.format("%s %s", label, Time.FormatHours(hours)))
+    return amount
 end
 
 --- 结算单个练习/休息日程的收益（不释放成员、不删除日程）。返回结算的小时数；非进行中返回 0。
@@ -784,7 +806,7 @@ local function SettleOneSchedule(sim, schedule)
             local idol = state.idols[idolId]
             if idol then
                 local gain = intensity.gain * (ConditionService.MoodEfficiency(idol.condition.mood) + idol.stats.iq / 500) * 1.1 * teacherMul * roomMul * TraitGainMul(idol, target, schedule.startedAt) * GainRoll()
-                idol.stats[target.stat] = MathUtil.Clamp((idol.stats[target.stat] or 50) + gain * hours, 1, 99)
+                idol.stats[target.stat] = MathUtil.Clamp((idol.stats[target.stat] or 50) + gain * hours, 1, Schema.StatCap(idol, target.stat))
                 if schedule.prep and release and release.state == "preparing" and target.prep then
                     release.prep[target.prep] = MathUtil.Clamp((release.prep[target.prep] or 0) + gain * 1.8 * hours, 0, 100)
                 end
@@ -814,6 +836,8 @@ function PracticeService.SkipSchedule(sim, schedule)
     if endsAt <= state.now then return 0 end
     local hours = SettleOneSchedule(sim, schedule)
     if hours <= 0 then return 0 end
+    -- 加速/立即完成同样视为完成行为：发放公司经验
+    PracticeService.GrantScheduleExp(sim, schedule)
     for _, idolId in ipairs(schedule.idolIds or {}) do
         ReleaseIdolFromSchedule(state.idols[idolId], schedule)
     end

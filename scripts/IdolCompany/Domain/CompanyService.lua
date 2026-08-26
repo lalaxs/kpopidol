@@ -10,36 +10,36 @@ local Shared = require("IdolCompany.Domain.Shared")
 
 local CompanyService = {}
 
+--- 每日经营报告滚动窗口：只保留最近 N 天（dayKey 为 YYYY-MM-DD，字典序即时间序）。
+-- 防止超长游玩时 dailyReports 无限累积导致存档缓慢膨胀。
+local DAILY_REPORTS_RETAIN = 90
+
+function CompanyService.TrimDailyReports(state)
+    local reports = state and state.dailyReports
+    if type(reports) ~= "table" then return end
+    local keys = {}
+    for key in pairs(reports) do table.insert(keys, key) end
+    if #keys <= DAILY_REPORTS_RETAIN then return end
+    table.sort(keys)
+    for i = 1, #keys - DAILY_REPORTS_RETAIN do
+        reports[keys[i]] = nil
+    end
+end
+
 function CompanyService.BootstrapNewGame(sim, payload)
     payload = payload or {}
-    -- 新档默认正式开局（情绪按等级解锁）；调试种子需显式传入 debugSeed = true
-    local debugSeed = payload.debugSeed == true
+    -- 统一正式开局：2 练习生 + 1 制作人，无赠曲
     local name = sim.state and sim.state.name or "LUMEN 方块娱乐"
     if sim.playerProfile and sim.playerProfile.company and sim.playerProfile.company.name then
         name = sim.playerProfile.company.name
     end
-    if debugSeed then
-        sim.state = Schema.CreateDebugSeedState({ name = name })
-    else
-        -- 正式开局：2 练习生 + 1 制作人，无赠曲
-        if Schema.CreateOfficialStartState then
-            sim.state = Schema.CreateOfficialStartState({ name = name })
-        else
-            sim.state = Schema.CreateEmptyState({ name = name, debugSeed = false })
-        end
-        Shared.PushNotice(sim.state, "正式开局：资金偏紧。招募 → 建团 → 制作 → 准备发行 → 手动公开。")
-    end
+    sim.state = Schema.CreateOfficialStartState({ name = name })
+    Shared.PushNotice(sim.state, "正式开局：资金偏紧。招募 → 建团 → 制作 → 准备发行 → 手动公开。")
     -- 加速券开局礼包：四种券各 2 张（挂机任务可用加速弹窗消耗）
     local SpeedUpService = require("IdolCompany.Domain.SpeedUpService")
     SpeedUpService.GrantStarter(sim)
     sim:_SyncLegacyViews()
-    return Shared.Ok(debugSeed and "已创建调试种子新档" or "已创建正式新档", sim.state)
-end
-
-function CompanyService.SwitchStartMode(sim, payload)
-    payload = payload or {}
-    local debugSeed = payload.debugSeed == true
-    return CompanyService.BootstrapNewGame(sim, { debugSeed = debugSeed })
+    return Shared.Ok("已创建新档", sim.state)
 end
 
 function CompanyService.SetDebugSpeed(sim, payload)
@@ -76,8 +76,8 @@ end
 
 function CompanyService.DebugSetCompanyLevel(sim, payload)
     payload = payload or {}
-    if not sim.state.flags.debugSeed and not payload.force then
-        return Shared.Fail("仅调试种子可用 DebugSetCompanyLevel")
+    if not payload.force then
+        return Shared.Fail("调试命令需确认（force=true）")
     end
     local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
     local c = CompanyGrowthService.NormalizeState(sim)
@@ -103,13 +103,14 @@ function CompanyService.DebugMaxEverything(sim, payload)
     c.rating = "gold"
     c.lastRating = "gold"
 
-    -- 五房间升满
+    -- 五房间升满（同时清掉进行中的升级任务）
     local RoomService = require("IdolCompany.Domain.RoomService")
     local rooms = RoomService.NormalizeState(sim)
     for _, roomKey in ipairs({ "office", "practice", "studio", "lounge", "classroom" }) do
         local room = rooms[roomKey]
         if room then
             room.level = Catalogs.MaxRoomLevel(roomKey)
+            room.upgrade = nil
         end
     end
 
@@ -126,10 +127,10 @@ function CompanyService.DebugMaxEverything(sim, payload)
         staff.dailySalary = Schema.CalcStaffSalary(staff.job, staff.level, staff.attrs)
     end
 
-    -- 偶像属性全满、状态全恢复
+    -- 偶像属性全满（受品质上限约束）、状态全恢复
     for _, idol in pairs(state.idols or {}) do
         for key in pairs(idol.stats or {}) do
-            idol.stats[key] = 99
+            idol.stats[key] = Schema.StatCap(idol, key)
         end
         idol.condition = {
             health = 100,
@@ -285,6 +286,8 @@ function CompanyService.DayRollover(sim, dayKey)
         fanGainBySource = dayStats.fanGainBySource or {},
     }
     state.dayStats = { fanGain = 0, fanGainBySource = {} }
+    -- 滚动窗口：只保留最近 DAILY_REPORTS_RETAIN 天经营报告，防止存档缓慢膨胀
+    CompanyService.TrimDailyReports(state)
     state.resources.cash = state.resources.cash - payroll
     for _, staff in pairs(state.staff) do
         staff.dailyTagUsed = 0
@@ -317,17 +320,12 @@ function CompanyService.DayRollover(sim, dayKey)
     state.dayKey = dayKey
     -- 跨自然周时：先结算公司评级（用本周舞台分），再重置周舞台
     local weekKey = Time.WeekKey(state.now)
-    state.rankings = state.rankings or { weeklyStage = 0, weekKey = weekKey, npc = {} }
+    state.rankings = state.rankings or { weeklyStage = 0, weekKey = weekKey }
     if state.rankings.weekKey ~= weekKey then
         local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
         CompanyGrowthService.SettleWeekly(sim)
         state.rankings.weekKey = weekKey
         state.rankings.weeklyStage = 0
-        for _, npc in ipairs(state.rankings.npc or {}) do
-            npc.weeklyStage = math.random(20, 80)
-            npc.fans = MathUtil.Round((npc.fans or 1000) * (1 + math.random(-2, 4) / 100))
-            npc.promoScore = math.random(80, 320)
-        end
         Shared.PushNotice(state, "新的一周：周舞台分已重置")
     end
     Shared.PushNotice(state, string.format("日切：已扣日薪 %s，资金 %s", MathUtil.Round(payroll), MathUtil.Round(state.resources.cash)))

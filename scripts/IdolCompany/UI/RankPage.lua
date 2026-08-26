@@ -39,6 +39,13 @@ local function CategoryLabel(category)
     return "活动"
 end
 
+local function EventWeekdays(event)
+    local weekdays = event.weekdays
+    if weekdays and #weekdays > 0 then return weekdays end
+    if event.weekday ~= nil then return { event.weekday } end
+    return {}
+end
+
 local function OpenDaysText(weekdays)
     local parts = {}
     for _, weekday in ipairs(weekdays or {}) do
@@ -53,6 +60,7 @@ local function HubTabOf(event)
     -- 综艺与电台合并为「综艺」页签
     return "variety"
 end
+
 
 local function CountdownText(remain)
     remain = math.max(0, tonumber(remain) or 0)
@@ -196,12 +204,18 @@ local function AlbumEligibleForShow(sim, group, album)
 end
 
 local function ProgramView(sim, event)
-    if sim.GetTodayProgramView then
-        return sim:GetTodayProgramView(event.id)
-    end
     local now = sim.state.now
-    local today = PromotionService.TodayOccurrence(event, now)
-    local nextOcc = PromotionService.NextOccurrence(event, now)
+    local weekdays = EventWeekdays(event)
+    local program = {
+        id = event.id,
+        name = event.name,
+        category = event.category,
+        weekdays = weekdays,
+        weekday = event.weekday,
+        hourOfDay = event.hourOfDay,
+    }
+    local today = PromotionService.TodayOccurrence(program, now)
+    local nextOcc = PromotionService.NextOccurrence(program, now)
     return {
         program = event,
         today = today,
@@ -369,6 +383,29 @@ local function ScoringPanel(ctx, event)
     }
 end
 
+local function EventView(sim, event)
+    local view = ProgramView(sim, event)
+    local activityShows = sim.GetActivitySchedule and sim:GetActivitySchedule() or {}
+    local openShow
+    local bookedShow
+    for _, show in ipairs(activityShows) do
+        if show.programId == event.id then
+            if show.status == "open" and not openShow then openShow = show end
+            if (show.status == "booked" or show.status == "live") and not bookedShow then bookedShow = show end
+        end
+    end
+    if openShow then
+        view.activityShow = openShow
+        view.nextStartAt = openShow.startAt
+        view.remain = math.max(0, openShow.startAt - sim.state.now)
+    elseif bookedShow then
+        view.activityShow = bookedShow
+        view.nextStartAt = bookedShow.startAt
+        view.remain = math.max(0, bookedShow.startAt - sim.state.now)
+    end
+    return view
+end
+
 local function SubmitBooking(ctx, event, close)
     local sim = ctx.simulation
     local groupId = ui.bookShowGroupId
@@ -378,46 +415,38 @@ local function SubmitBooking(ctx, event, close)
         return false
     end
     local group = sim.state.groups[groupId]
+    if not group then
+        ctx.SetNotice("请选择有效组合")
+        return false
+    end
+    local memberIds = group.memberIds or {}
+    if event.solo and ui.bookShowScope == "member" then
+        if not ui.bookShowMemberId then
+            ctx.SetNotice("请选择参加成员")
+            return false
+        end
+        memberIds = { ui.bookShowMemberId }
+    end
     local payload = {
+        activityShowId = event.activityShowId,
         groupId = groupId,
-        programId = event.id,
+        memberIds = memberIds,
     }
-    if needsSong then
-        local albumId = ui.bookShowAlbumId
-        local songId = ui.bookShowSongId
-        if not albumId then
-            ctx.SetNotice("该组合没有可报名的回归专辑")
-            return false
-        end
-        if not songId then
-            ctx.SetNotice("请选择要上场的曲目")
-            return false
-        end
-        local album = sim.state.albums and sim.state.albums[albumId]
-        local eligible, reason = AlbumEligibleForShow(sim, group, album)
-        if not eligible then
-            ctx.SetNotice(reason or "所选组合与专辑无法报名这场舞台")
-            return false
-        end
-        payload.albumId = albumId
-        payload.songId = songId
-    else
-        local eligible, _, reason = VarietyGroupEligible(sim, group)
-        if not eligible then
-            ctx.SetNotice(reason or "该组合当前不在回归期，无法报名")
-            return false
-        end
-        if event.solo and ui.bookShowScope == "member" then
-            if not ui.bookShowMemberId then
-                ctx.SetNotice("请选择参加成员")
-                return false
+    if not payload.activityShowId then
+        local schedule = sim.GetActivitySchedule and sim:GetActivitySchedule() or {}
+        for _, show in ipairs(schedule) do
+            if show.programId == event.id and show.status == "open" then
+                payload.activityShowId = show.id
+                break
             end
-            payload.memberId = ui.bookShowMemberId
         end
     end
-    print(string.format("[SHOW] 尝试报名 %s group=%s album=%s song=%s member=%s",
-        tostring(event and event.id), tostring(groupId),
-        tostring(payload.albumId), tostring(payload.songId), tostring(payload.memberId)))
+    if not payload.activityShowId then
+        ctx.SetNotice("本周没有可报名的节目场次")
+        return false
+    end
+    print(string.format("[SHOW] 尝试报名 %s group=%s members=%d activityShow=%s",
+        tostring(event and event.id), tostring(groupId), #memberIds, tostring(payload.activityShowId)))
     local ok = ctx.RunCommand("BookShow", payload)
     if ok then
         print("[SHOW] 报名成功 " .. tostring(event and event.name))
@@ -437,12 +466,13 @@ function M2Pages.OpenShowBooking(ctx, event)
     ctx.OpenModal({
         key = "show_booking",
         title = event.name,
-        subtitle = CategoryLabel(event.category) .. " · " .. OpenDaysText(event.weekdays),
+        subtitle = CategoryLabel(event.category) .. " · " .. OpenDaysText(EventWeekdays(event)),
         modalSize = "fullscreen",
         body = function()
-            local view = ProgramView(sim, event)
+            local view = EventView(sim, event)
             local bookings = sim.GetProgramBookings and sim:GetProgramBookings(event.id) or {}
             local booked = #bookings > 0
+            local isActivityBooking = booked and bookings[1].activityShowId ~= nil
             local bookingLines = {}
             for _, b in ipairs(bookings) do
                 local who = b.memberName or ((b.groupName ~= "" and b.groupName) or "组合")
@@ -499,7 +529,7 @@ function M2Pages.OpenShowBooking(ctx, event)
                             children = {
                                 UI.Label { text = "开放日", fontSize = 10, fontColor = COLORS.caption },
                                 UI.Label {
-                                    text = OpenDaysText(event.weekdays),
+                                    text = OpenDaysText(EventWeekdays(event)),
                                     fontSize = 16, fontWeight = "bold", fontColor = COLORS.text,
                                 },
                             },
@@ -568,16 +598,30 @@ function M2Pages.OpenShowBooking(ctx, event)
 
             local liveShow
             for _, booking in ipairs(bookings) do
-                local release = booking.releaseId and sim.state.releases[booking.releaseId] or nil
-                if release and release.promo then
-                    for _, show in ipairs(release.promo.shows or {}) do
-                        if show.id == booking.showId and show.status == "live" then
-                            liveShow = { release = release, show = show }
+                if booking.activityShowId then
+                    local activityShow
+                    for _, candidate in ipairs(sim.state.activityShows or {}) do
+                        if candidate.id == booking.activityShowId then
+                            activityShow = candidate
                             break
                         end
                     end
+                    if activityShow and activityShow.status == "live" then
+                        liveShow = { show = activityShow, activity = true }
+                        break
+                    end
+                else
+                    local release = booking.releaseId and sim.state.releases[booking.releaseId] or nil
+                    if release and release.promo then
+                        for _, show in ipairs(release.promo.shows or {}) do
+                            if show.id == booking.showId and show.status == "live" then
+                                liveShow = { release = release, show = show }
+                                break
+                            end
+                        end
+                    end
+                    if liveShow then break end
                 end
-                if liveShow then break end
             end
             if liveShow then
                 table.insert(kids, UI.Panel {
@@ -589,7 +633,11 @@ function M2Pages.OpenShowBooking(ctx, event)
                     borderColor = COLORS.primaryPressed, borderWidth = 1, borderRadius = 12,
                     onClick = function()
                         if M2Pages.OpenShowLive then
-                            M2Pages.OpenShowLive(ctx, liveShow.release.id, liveShow.show.id)
+                            if liveShow.activity then
+                                M2Pages.OpenActivityShowLive(ctx, liveShow.show.id)
+                            else
+                                M2Pages.OpenShowLive(ctx, liveShow.release.id, liveShow.show.id)
+                            end
                         end
                     end,
                     children = {
@@ -648,21 +696,23 @@ function M2Pages.OpenShowBooking(ctx, event)
             })
         end,
         footer = function(close)
-            local view = ProgramView(sim, event)
+            local view = EventView(sim, event)
             local bookings = sim.GetProgramBookings and sim:GetProgramBookings(event.id) or {}
             local booked = #bookings > 0
             local fanRequirement = CompanyFanRequirement(sim, event)
+            local activityShow = view.activityShow
             local canBook = not booked and fanRequirement.met
-                and view and view.isToday and view.today and view.today.nextSlot
+                and activityShow and activityShow.status == "open"
+            local buttonText = booked and "已报名 · 待开演"
+                or (not fanRequirement.met and "公司粉丝未达门槛")
+                or (canBook and "报名" or "开放场次后可报名")
             return UI_Footer(ctx, {
                 { text = "关闭", variant = "secondary", onClick = function()
                     Shared.ResetBookShowWizard()
                     close()
                 end },
                 {
-                    text = booked and "已报名 · 待开演"
-                        or (not fanRequirement.met and "公司粉丝未达门槛")
-                        or (canBook and "报名" or "开放日当天可报名"),
+                    text = buttonText,
                     variant = "primary",
                     disabled = not canBook,
                     onClick = function()
@@ -675,10 +725,11 @@ function M2Pages.OpenShowBooking(ctx, event)
                                 fanRequirement.current, fanRequirement.required))
                             return
                         end
-                        if not (view and view.isToday and view.today and view.today.nextSlot) then
-                            ctx.SetNotice("报名仅限开放日当天开演前开放")
+                        if not activityShow or activityShow.status ~= "open" then
+                            ctx.SetNotice("当前没有开放的节目场次")
                             return
                         end
+                        event.activityShowId = activityShow.id
                         M2Pages.OpenShowBookingSelect(ctx, event)
                     end,
                 },
@@ -1483,7 +1534,7 @@ function M2Pages.OpenShowBookingSelect(ctx, event)
                     M2Pages.OpenShowBooking(ctx, event)
                 end },
                 {
-                    text = "确认报名 · " .. FormatNumber(event.fee or 0),
+                    text = "确认报名",
                     variant = "primary",
                     disabled = not eligible,
                     onClick = function()
@@ -1509,7 +1560,7 @@ local function CardCountdownText(view)
     if view.nextOcc then
         return string.format("%s后开演 · 当日可报", CountdownText(view.remain))
     end
-    return "本周暂无下场"
+    return "下周开放"
 end
 
 local function BuildEventCard(ctx, packed)
@@ -1519,6 +1570,8 @@ local function BuildEventCard(ctx, packed)
     local bookings = sim.GetProgramBookings and sim:GetProgramBookings(event.id) or {}
     local booked = #bookings > 0
     local fanRequirement = CompanyFanRequirement(sim, event)
+    local dayText = OpenDaysText(EventWeekdays(event))
+    if dayText == "" then dayText = "开放日未配置" end
     local cardKids = {
         EventArt {
             artId = event.art or event.category,
@@ -1558,27 +1611,30 @@ local function BuildEventCard(ctx, packed)
         })
     end
     table.insert(cardKids, UI.Panel {
-        flexDirection = "row",
-        alignItems = "center",
-        justifyContent = "space-between",
-        gap = 8,
+        gap = 3,
         children = {
             UI.Label {
-                text = OpenDaysText(event.weekdays),
-                fontSize = 12,
-                fontWeight = "bold",
+                text = "开放日",
+                fontSize = 10,
                 fontColor = COLORS.caption,
                 maxLines = 1,
             },
             UI.Label {
-                id = "rank_cd_" .. event.id,
-                text = CardCountdownText(view),
-                fontSize = 13,
+                text = dayText .. (dayText == "开放日未配置" and "" or "开放"),
+                fontSize = 14,
                 fontWeight = "bold",
-                fontColor = view.isToday and COLORS.primaryPressed or COLORS.hero,
+                fontColor = COLORS.text,
                 maxLines = 1,
             },
         },
+    })
+    table.insert(cardKids, UI.Label {
+        id = "rank_cd_" .. event.id,
+        text = CardCountdownText(view),
+        fontSize = 13,
+        fontWeight = "bold",
+        fontColor = view and view.isToday and COLORS.primaryPressed or COLORS.hero,
+        maxLines = 1,
     })
     return UI.Panel {
         padding = 8,
@@ -1945,7 +2001,7 @@ function M2Pages.BuildRank(ctx)
     local allEvents = {}
     for _, event in ipairs(Catalogs.AllPrograms()) do
         if HubTabOf(event) == ui.rankSeg then
-            local view = ProgramView(sim, event)
+            local view = EventView(sim, event)
             table.insert(allEvents, { event = event, view = view })
         end
     end

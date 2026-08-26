@@ -20,12 +20,15 @@ local WEIBO_BLUE = { 58, 126, 232, 255 }
 local WEIBO_BLUE_SOFT = { 58, 126, 232, 24 }
 
 local function PostTimeText(post, now)
-    local diff = math.max(0, (now or 0) - (post.at or 0))
+    -- at 缺失或为 0（如旧存档里的默认热搜）时回退为"刚刚"，避免显示成 1970-01-01
+    local at = tonumber(post and post.at) or 0
+    if at <= 0 then return "刚刚" end
+    local diff = math.max(0, (now or 0) - at)
     if diff < 60 then return "刚刚"
     elseif diff < 3600 then return string.format("%d 分钟前", math.floor(diff / 60))
     elseif diff < 86400 then return string.format("%d 小时前", math.floor(diff / 3600))
     end
-    return Time.FormatMd(post.at or 0)
+    return Time.FormatMd(at)
 end
 
 local function ToneLabel(tone)
@@ -45,6 +48,70 @@ local function TopicText(topic)
     if topic == "song" then return "曲目" end
     if topic == "stage" then return "舞台" end
     return "动态"
+end
+
+-- 让 ScrollView 在非触摸输入（鼠标/笔）下也能拖动滚动（与 RankPage 相同的模式）。
+-- 引擎默认 ScrollView:OnPanStart 只对 touch 指针生效，预览环境里拖不动导致底部内容看不到。
+local function EnableDragScroll(scroll)
+    if not scroll then return scroll end
+    function scroll:OnPanStart(event)
+        if not self.props.scrollX and not self.props.scrollY then
+            return false
+        end
+        if self.CancelSnap_ then self:CancelSnap_() end
+        self.state.isDragging = true
+        self.dragStartScrollX_ = self.state.scrollX
+        self.dragStartScrollY_ = self.state.scrollY
+        self.state.velocityX = 0
+        self.state.velocityY = 0
+        return true
+    end
+    function scroll:OnPanMove(event)
+        if not self.state.isDragging then return end
+        self:SetScroll(
+            self.dragStartScrollX_ + (self.props.scrollX and -event.totalDeltaX or 0),
+            self.dragStartScrollY_ + (self.props.scrollY and -event.totalDeltaY or 0)
+        )
+        self.state.velocityX = -event.deltaX
+        self.state.velocityY = -event.deltaY
+    end
+    function scroll:OnPanEnd(event)
+        if not self.state.isDragging then return end
+        self.state.isDragging = false
+        self.state.velocityX = 0
+        self.state.velocityY = 0
+    end
+    return scroll
+end
+
+-- 模拟营销号（娱乐博主）名字池：热搜资讯顶部展示的发布者
+local MARKETING_ACCOUNT_NAMES = {
+    "娱乐速递君",
+    "八卦搬运工",
+    "饭圈情报站",
+    "圈内老瓜",
+    "星闻研究所",
+    "吃瓜第一线",
+    "娱乐小喇叭",
+    "热点雷达",
+    "星扒客",
+    "瓜田观察员",
+    "娱记老王",
+    "前排吃瓜",
+    "内娱速报",
+    "追星观察员",
+    "每日星闻",
+    "爆客工作室",
+}
+
+-- 按话题稳定哈希选营销号名字（同一条热搜始终展示同一个发布者）
+local function MarketingAccountName(seedKey)
+    local key = tostring(seedKey or "热搜")
+    local hash = 0
+    for i = 1, #key do
+        hash = (hash * 31 + key:byte(i)) % 2147483647
+    end
+    return MARKETING_ACCOUNT_NAMES[(hash % #MARKETING_ACCOUNT_NAMES) + 1]
 end
 
 -- 公司圆形头像：深色底 + 公司名首字 + 蓝色认证角标
@@ -165,17 +232,58 @@ local function CommentRow(ctx, comment)
     }
 end
 
--- 微博引用卡片（参考内容）：专辑封面 + 专辑名 + 类型
+-- 微博引用卡片（参考内容）：按动态类型展示专辑/舞台/杂志上下文
+local POST_KIND_LABELS = {
+    debut = "出道官宣",
+    comeback = "回归官宣",
+    show = "舞台动态",
+    magazine = "杂志动态",
+}
+
 local function AlbumQuoteCard(ctx, post)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local release = sim.state.releases[post.releaseId]
     local group = sim.state.groups[post.groupId]
+    local kindLabel = POST_KIND_LABELS[post.kind] or "官方动态"
+    if post.kind == "show" then
+        return UI.Panel {
+            padding = 8, gap = 2,
+            backgroundColor = COLORS.chip,
+            borderColor = COLORS.line, borderWidth = 1, borderRadius = 10,
+            children = {
+                UI.Label {
+                    text = string.format("舞台：%s", tostring(post.showName or "现场舞台")),
+                    fontSize = 10, fontWeight = "bold", fontColor = COLORS.text,
+                },
+                UI.Label {
+                    text = string.format("歌曲：《%s》", tostring(post.songTitle or "未命名歌曲")),
+                    fontSize = 9, fontColor = WEIBO_BLUE, maxLines = 1,
+                },
+            },
+        }
+    end
+    if post.kind == "magazine" then
+        return UI.Panel {
+            padding = 8, gap = 2,
+            backgroundColor = COLORS.chip,
+            borderColor = COLORS.line, borderWidth = 1, borderRadius = 10,
+            children = {
+                UI.Label {
+                    text = string.format("杂志：《%s》", tostring(post.magazineName or "未命名杂志")),
+                    fontSize = 10, fontWeight = "bold", fontColor = COLORS.text,
+                },
+                UI.Label {
+                    text = tostring(group and group.name or "官方造型动态"),
+                    fontSize = 9, fontColor = WEIBO_BLUE, maxLines = 1,
+                },
+            },
+        }
+    end
     local albumType = release and release.type or "single"
     local styleId = group and group.groupStyle or "pure"
     local typeLabel = "单曲"
     if albumType == "mini" then typeLabel = "迷你专辑"
     elseif albumType == "full" then typeLabel = "正规专辑" end
-    local kindLabel = post.kind == "debut" and "出道作品" or "回归作品"
     return UI.Panel {
         flexDirection = "row",
         alignItems = "center",
@@ -234,7 +342,7 @@ function M2Pages.OpenWeiboPost(ctx, postId, topicTitle)
             end
             local companyName = sim.GetCompanyName and sim:GetCompanyName() or sim.state.name or "官方微博"
             local group = sim.state.groups[post.groupId]
-            local kindLabel = post.kind == "debut" and "出道官宣" or "回归官宣"
+            local kindLabel = POST_KIND_LABELS[post.kind] or "官方动态"
             local kids = {
                 -- 发布者信息（微博风格）
                 UI.Panel {
@@ -358,81 +466,212 @@ function M2Pages.OpenWeiboPostByRelease(ctx, releaseId)
     return true
 end
 
--- 热搜话题页：无关联微博（如其他玩家的热搜）点击后展示事件信息 + 网友讨论
+-- 热搜话题页：微博资讯主体（新浪微博风格）+ 互动数据（仅展示）+ 评论区
 function M2Pages.OpenHotTopic(ctx, item)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local screenH = (UI.GetHeight and UI.GetHeight()) or 800
     local topic = tostring(item and item.text or "热搜")
+    -- 弹窗拉高：fullscreen 档位按屏高 90% 渲染，为下方评论区留出更多可视空间
+    local modalHeight = math.floor(screenH * 0.9)
+    -- 内容区高度 = 弹窗高度 - 标题栏(56) - 内容上下 padding(14+24)
+    local bodyHeight = math.max(340, modalHeight - 94)
     ctx.OpenModal({
         key = "weibo_topic_" .. tostring(item and item.id or "x"),
         title = "#" .. topic .. "#",
-        modalSize = "md",
-        modalMaxHeight = math.floor(screenH * 0.88),
+        modalSize = "fullscreen",
+        modalMaxHeight = modalHeight,
         contentPadding = { 14, 16, 24, 16 },
         body = function()
             local thread = (sim.EnsureWeiboTopicThread and sim:EnsureWeiboTopicThread(item)) or {}
-            local kids = {}
-            -- 事件描述（谁家的团、什么事件）
-            if item and item.detail and item.detail ~= "" then
-                table.insert(kids, UI.Panel {
-                    padding = 10, gap = 2,
-                    backgroundColor = COLORS.chip,
-                    borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
-                    children = {
-                        UI.Label {
-                            text = tostring(item.detail),
-                            fontSize = 11, fontColor = COLORS.text, whiteSpace = "normal",
-                        },
-                    },
-                })
-            end
-            table.insert(kids, UI.Label {
-                text = string.format("热度 %s",
-                    tostring(math.floor(tonumber(item and item.heat) or 0)) .. "万"),
-                fontSize = 11, fontColor = COLORS.caption, whiteSpace = "normal",
-            })
+            local heat = math.max(1, tonumber(item and item.heat) or 0)
+            -- 互动数据仅展示：按热度派生转发/评论/赞。
+            -- 下方评论区只展示 20 条热门评论，上方互动栏用热度派生的总量，不显示实际展示条数。
+            local likes = math.floor(heat * 10000 * 0.6)
+            local reposts = math.floor(heat * 10000 * 0.2)
+            local totalComments = math.floor(heat * 10000 * 0.35)
+
+            -- 排名徽标（沸/热/新）
+            local rank = tonumber(item and item.rank) or 99
+            local rankLabel, rankColor
+            if rank <= 3 then rankLabel, rankColor = "沸", COLORS.coral
+            elseif rank <= 6 then rankLabel, rankColor = "热", COLORS.lemonText
+            else rankLabel, rankColor = "新", COLORS.mintText end
+
+            -- 发布者：按话题稳定模拟一个营销号名字（同一条热搜始终是同一个号）
+            ---@type string
+            local publisherName = MarketingAccountName(item and (item.id or item.text) or topic)
+
+            -- 评论区：吐槽/好评不强制排序，按点赞数排（热门评论风格）
+            local commentKids = {}
             if #thread == 0 then
-                table.insert(kids, UI.Label {
+                table.insert(commentKids, UI.Label {
                     text = "这个话题暂时还没有讨论。",
                     fontSize = 12, fontColor = COLORS.caption, whiteSpace = "normal",
                 })
             else
-                for _, c in ipairs(thread) do
-                    table.insert(kids, CommentRow(ctx, c))
+                local ordered = {}
+                for _, c in ipairs(thread) do table.insert(ordered, c) end
+                table.sort(ordered, function(a, b)
+                    return (a.likes or 0) > (b.likes or 0)
+                end)
+                for _, c in ipairs(ordered) do
+                    table.insert(commentKids, CommentRow(ctx, c))
                 end
             end
-            return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = kids }
+
+            -- 资讯正文卡片：话题标签 chip + 纯文本正文（保持默认颜色与字号，不显示来源）
+            local cardKids = {
+                -- 话题标签（微博蓝话题 chip）
+                UI.Panel {
+                    alignSelf = "flex-start",
+                    padding = { 3, 9 },
+                    borderRadius = 10,
+                    backgroundColor = WEIBO_BLUE_SOFT,
+                    children = {
+                        UI.Label {
+                            text = "#" .. topic .. "#",
+                            fontSize = 11, fontWeight = "bold",
+                            fontColor = WEIBO_BLUE, maxLines = 1,
+                        },
+                    },
+                },
+                -- 正文：默认正文色、正常字号
+                UI.Label {
+                    text = tostring(item and item.detail or ""),
+                    fontSize = 12, fontColor = COLORS.text, whiteSpace = "normal",
+                },
+            }
+
+            return UI.Panel {
+                width = "100%",
+                height = bodyHeight,
+                flexDirection = "column",
+                gap = 8,
+                children = {
+                    -- 顶部资讯：发布者行（话题头像 + 昵称 + 认证 + 时间 + 排名徽标）
+                    UI.Panel {
+                        flexDirection = "row", gap = 10, alignItems = "center",
+                        children = {
+                            UI.Panel {
+                                width = 40, height = 40, borderRadius = 12, flexShrink = 0,
+                                backgroundColor = COLORS.coral,
+                                alignItems = "center", justifyContent = "center",
+                                pointerEvents = "none",
+                                children = {
+                                    UI.Label {
+                                        text = string.sub(publisherName, 1, 1),
+                                        fontSize = 20, fontWeight = "bold",
+                                        fontColor = COLORS.white, maxLines = 1,
+                                    },
+                                },
+                            },
+                            UI.Panel {
+                                flexGrow = 1, flexShrink = 1, gap = 2,
+                                pointerEvents = "none",
+                                children = {
+                                    UI.Panel {
+                                        flexDirection = "row", alignItems = "center", gap = 5,
+                                        children = {
+                                            UI.Label {
+                                                text = publisherName,
+                                                fontSize = 13, fontWeight = "bold",
+                                                fontColor = COLORS.text, maxLines = 1,
+                                            },
+                                            VerifyBadge(ctx, 14),
+                                        },
+                                    },
+                                    UI.Label {
+                                        text = string.format("热榜第 %d 名 · %s",
+                                            rank, PostTimeText(item, sim.state.now)),
+                                        fontSize = 10, fontColor = COLORS.caption, maxLines = 1,
+                                    },
+                                },
+                            },
+                            UI.Panel {
+                                width = 28, height = 20, flexShrink = 0,
+                                alignItems = "center", justifyContent = "center",
+                                backgroundColor = { rankColor[1], rankColor[2], rankColor[3], 26 },
+                                borderRadius = 7,
+                                pointerEvents = "none",
+                                children = {
+                                    UI.Label {
+                                        text = rankLabel, fontSize = 10, fontWeight = "bold",
+                                        fontColor = rankColor, maxLines = 1,
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    -- 资讯正文（话题标签 + 富文本正文 + 来源）
+                    UI.Panel {
+                        padding = 12, gap = 8,
+                        backgroundColor = COLORS.surface,
+                        borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
+                        children = cardKids,
+                    },
+                    -- 互动栏（转发 / 评论 / 赞，仅展示，参考微博三栏）
+                    UI.Panel {
+                        flexDirection = "row",
+                        alignItems = "center",
+                        justifyContent = "space-around",
+                        padding = { 6, 0 },
+                        children = {
+                            UI.Label {
+                                text = "转发 " .. FormatNumber(reposts),
+                                fontSize = 11, fontWeight = "bold",
+                                fontColor = COLORS.muted, maxLines = 1,
+                            },
+                            UI.Label {
+                                text = "评论 " .. FormatNumber(totalComments),
+                                fontSize = 11, fontWeight = "bold",
+                                fontColor = COLORS.muted, maxLines = 1,
+                            },
+                            UI.Label {
+                                text = "赞 " .. FormatNumber(likes),
+                                fontSize = 11, fontWeight = "bold",
+                                fontColor = COLORS.muted, maxLines = 1,
+                            },
+                        },
+                    },
+                    -- 分隔线
+                    UI.Panel {
+                        height = 1,
+                        backgroundColor = COLORS.line,
+                    },
+                    -- 评论区标题（热门评论，不带条数：列表仅展示部分热门评论）
+                    UI.Label {
+                        text = "热门评论",
+                        fontSize = 12, fontWeight = "bold", fontColor = COLORS.text,
+                    },
+                    -- 评论区：支持拖动滚动，隐藏进度条
+                    EnableDragScroll(UI.ScrollView {
+                        width = "100%",
+                        flexGrow = 1,
+                        flexBasis = 0,
+                        flexShrink = 1,
+                        scrollX = false,
+                        scrollY = true,
+                        showScrollbar = false,
+                        scrollbarInteractive = false,
+                        bounces = true,
+                        gap = 8,
+                        children = commentKids,
+                    }),
+                },
+            }
         end,
     })
 end
 
--- 热搜点击目标解析：优先 postId，缺失时按 releaseId 回退
-local function ResolveHotPost(sim, item)
-    if not item then return nil end
-    local posts = sim:GetWeiboPosts()
-    if item.postId then
-        for _, p in ipairs(posts) do
-            if p.id == item.postId then return p end
-        end
-    end
-    if item.releaseId then
-        for _, p in ipairs(posts) do
-            if p.releaseId == item.releaseId then return p end
-        end
-    end
-    return nil
-end
-
--- 热搜单行
+-- 热搜单行：所有趋势统一进入话题页，不提供原微博路径
 local function HotRow(ctx, item)
-    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
+    local UI, COLORS = ctx.UI, ctx.COLORS
     local rank = tonumber(item.rank) or 99
     local badge, badgeColor
     if rank <= 3 then badge, badgeColor = "沸", COLORS.coral
     elseif rank <= 6 then badge, badgeColor = "热", COLORS.lemonText
     else badge, badgeColor = "新", COLORS.mintText end
-    local linkable = ResolveHotPost(sim, item) ~= nil
-    -- 排名徽章：前三名红色圆形徽章，其余浅色圆底
+    -- 趋势统一打开话题页，不显示关联微博状态
     local rankBg = rank <= 3 and COLORS.coral or COLORS.chip
     local rankFg = rank <= 3 and COLORS.white or COLORS.caption
     return UI.Panel {
@@ -441,16 +680,11 @@ local function HotRow(ctx, item)
         gap = 10,
         padding = { 9, 12 },
         backgroundColor = COLORS.surface,
-        borderColor = linkable and WEIBO_BLUE or COLORS.line,
+        borderColor = COLORS.line,
         borderWidth = 1,
         borderRadius = 14,
         onClick = function()
-            local post = ResolveHotPost(sim, item)
-            if post then
-                M2Pages.OpenWeiboPost(ctx, post.id, item.text)
-            else
-                M2Pages.OpenHotTopic(ctx, item)
-            end
+            M2Pages.OpenHotTopic(ctx, item)
         end,
         children = {
             -- 排名徽章
@@ -477,11 +711,9 @@ local function HotRow(ctx, item)
                         fontColor = COLORS.text, whiteSpace = "normal",
                     },
                     UI.Label {
-                        text = string.format("热度 %s%s%s",
-                            tostring(math.floor(tonumber(item.heat) or 0)) .. "万",
-                            linkable and " · " or "",
-                            linkable and "查看微博" or ""),
-                        fontSize = 9, fontColor = linkable and WEIBO_BLUE or COLORS.caption, maxLines = 1,
+                        text = string.format("热度 %s万",
+                            tostring(math.floor(tonumber(item.heat) or 0))),
+                        fontSize = 9, fontColor = COLORS.caption, maxLines = 1,
                     },
                 },
             },

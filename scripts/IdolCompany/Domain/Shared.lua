@@ -209,9 +209,10 @@ end
 
 --- 累积当日涨粉（打歌/销量/活动/热搜等入口调用），日切时归档进 dailyReports。
 --- 供办公室「公司概况」昨日经营报告展示。source 建议用 FAN_SPLIT 同款键。
+--- 保留浮点累计：单 tick 的涨粉可能 <1，先累计再在展示时取整，避免小量来源被截断丢失。
 function Shared.TrackDayFanGain(state, amount, source)
     if not state or type(state) ~= "table" then return end
-    amount = math.max(0, math.floor(tonumber(amount) or 0))
+    amount = math.max(0, tonumber(amount) or 0)
     if amount <= 0 then return end
     state.dayStats = state.dayStats or { fanGain = 0, fanGainBySource = {} }
     state.dayStats.fanGain = (state.dayStats.fanGain or 0) + amount
@@ -432,6 +433,16 @@ function Shared.TraitSum(traits, key)
         end
     end
     return sum
+end
+
+--- 性格效果求和：性格与特质共用 effects 键（trendScore/snsMul/badTrendProb），
+--- 用 TraitSum 取特质部分、本函数取性格部分，组合时相加（倍率再进 TraitMul）。
+function Shared.PersonalitySum(personalityId, key)
+    local def = Catalogs.Personality(personalityId)
+    if def and def.effects then
+        return tonumber(def.effects[key]) or 0
+    end
+    return 0
 end
 
 --- 天赋倍率：final = 1 + Σ effects[key]（加法乘区，防多标签相乘爆炸）

@@ -39,13 +39,16 @@ function RemoteCompanySession.New()
     self.requestSequence = 0
     self.requestPrefix = tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
     self.pending = {}
+    self.unknownRequests = {}
     self.stateListener = nil
     self.leaderboardListener = nil
     self.statusListener = nil
+    self.resultQueries = {}
     self.lastRevision = -1
     self.serverUserId = nil
     self.sessionEpoch = nil
     self.lastSnapshotSequence = 0
+    self.snapshotChunks = nil
     self.retiredSessionEpochs = {}
     self.retryElapsed = 0
     self.elapsed = 0
@@ -53,6 +56,8 @@ function RemoteCompanySession.New()
     self.replaced = false
     self.transportState = "idle"
     self.transportGeneration = 0
+    self.eventNode = nil
+    self.eventHost = nil
     self.profile = nil
     self.started = false
     return self
@@ -100,20 +105,37 @@ function RemoteCompanySession:Start(profile)
     if self.started then return self:IsReady() end
     self.started = true
     self.profile = profile
+    self.eventNode = Node()
+    self.eventHost = self.eventNode:CreateScriptObject("LuaScriptObject")
     CompanyProtocol.RegisterClientEvents()
-    SubscribeToEvent(CompanyProtocol.EVENTS.COMMAND_RESPONSE, function(_, eventData)
+    self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.COMMAND_RESPONSE, function(_, _, eventData)
         if self.started then self:HandleCommandResponse(eventData) end
     end)
-    SubscribeToEvent(CompanyProtocol.EVENTS.STATE_SNAPSHOT, function(_, eventData)
+    self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.STATE_SNAPSHOT, function(_, _, eventData)
         if self.started then self:HandleStateSnapshot(eventData) end
     end)
-    SubscribeToEvent(CompanyProtocol.EVENTS.LEADERBOARD_RESPONSE, function(_, eventData)
+    self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.STATE_SNAPSHOT_CHUNK, function(_, _, eventData)
+        if self.started then self:HandleStateSnapshotChunk(eventData) end
+    end)
+    self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.LEADERBOARD_RESPONSE, function(_, _, eventData)
         if self.started then self:HandleLeaderboardResponse(eventData) end
     end)
-    SubscribeToEvent(CompanyProtocol.EVENTS.SESSION_REPLACED, function(_, eventData)
+    self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.SESSION_REPLACED, function(_, _, eventData)
         if self.started then self:HandleSessionReplaced(eventData) end
     end)
-    SubscribeToEvent("ServerDisconnected", function()
+    self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.SAVE_STATUS, function(_, _, eventData)
+        if not self.started then return end
+        local encoded = eventData:GetString("Payload")
+        local decoded, payload = pcall(cjson.decode, encoded)
+        if decoded and type(payload) == "table" then
+            if payload.ok == true then
+                self:NotifyStatus("save_ok", payload.message or "经营进度已保存。")
+            else
+                self:NotifyStatus("save_failed", payload.message or "云存档暂时保存失败，将自动重试。")
+            end
+        end
+    end)
+    self.eventHost:SubscribeToEvent("ServerDisconnected", function()
         if not self.started then return end
         local wasEstablished = self.ready or self.serverUserId ~= nil or self.sessionEpoch ~= nil
         self.transportGeneration = self.transportGeneration + 1
@@ -129,25 +151,29 @@ function RemoteCompanySession:Start(profile)
         self.sessionEpoch = nil
         self.lastSnapshotSequence = 0
         self.lastRevision = -1
+        self.snapshotChunks = nil
         if self.replaced then
             self:NotifyStatus("replaced", "该账号已在其他设备登录，当前会话已退出。")
             return
         end
-        if wasEstablished then
-            self:EnterReplacedState("该账号已在其他设备登录，当前会话已退出。")
-            return
-        end
         self.retryPending = true
         for requestId, callback in pairs(self.pending) do
-            if callback then callback(false, "连接中断，命令结果未知，请等待状态恢复。", { requestId = requestId }) end
+            self.unknownRequests[requestId] = { callback = callback }
+            if callback then
+                callback(false, "连接中断，命令结果未知，请重新同步结果。", {
+                    requestId = requestId,
+                    unknown = true,
+                    resultKnown = false,
+                })
+            end
         end
         self.pending = {}
-        self:NotifyStatus("disconnected", "与经营服务器的连接已断开，正在等待重连。")
+        self:NotifyStatus("disconnected", "与经营服务器的连接已断开，命令结果待重新确认。")
     end)
-    SubscribeToEvent("ServerReady", function()
+    self.eventHost:SubscribeToEvent("ServerReady", function()
         if self.started then self:SendReady() end
     end)
-    SubscribeToEvent("Update", function(_, eventData)
+    self.eventHost:SubscribeToEvent("Update", function(_, _, eventData)
         if not self.started then return end
         local ok, err = pcall(function()
             local delta = eventData:GetFloat("TimeStep")
@@ -176,10 +202,21 @@ function RemoteCompanySession:Stop()
     self.ready = false
     self.retryPending = false
     self.connection = nil
+    self.snapshotChunks = nil
     for requestId, callback in pairs(self.pending) do
         if callback then callback(false, "经营会话已停止。", { requestId = requestId }) end
     end
     self.pending = {}
+    self.unknownRequests = {}
+    if self.eventHost then
+        self.eventHost:UnsubscribeFromAllEvents()
+    end
+    if self.eventNode then
+        self.eventNode:Dispose()
+    end
+    self.eventHost = nil
+    self.eventNode = nil
+    self.resultQueries = {}
     self.stateListener = nil
     self.leaderboardListener = nil
     self.statusListener = nil
@@ -209,6 +246,9 @@ function RemoteCompanySession:Execute(command, callback, ...)
     if not payload then return false, message end
     self.requestSequence = self.requestSequence + 1
     local requestId = self.requestPrefix .. "-" .. tostring(self.requestSequence)
+    if not CompanyProtocol.IsValidRequestId(requestId) then
+        return false, "命令请求编号无效。"
+    end
     self.pending[requestId] = callback
     payload.requestId = requestId
     local eventData = VariantMap()
@@ -227,6 +267,33 @@ function RemoteCompanySession:RequestLeaderboard()
     return true
 end
 
+--- 手动存档：请求服务器立即持久化当前经营进度（结果通过 SAVE_STATUS 回执）
+function RemoteCompanySession:RequestManualSave()
+    local connection = GetServerConnection()
+    if self.replaced or not connection or not self.ready then
+        return false, "经营服务器尚未就绪，无法手动保存。"
+    end
+    self.connection = connection
+    local eventData = VariantMap()
+    eventData["RequestedAt"] = Variant(os.time())
+    connection:SendRemoteEvent(CompanyProtocol.EVENTS.SAVE_REQUEST, true, eventData)
+    return true, nil
+end
+
+function RemoteCompanySession:QueryCommandResult(requestId, callback)
+    if not CompanyProtocol.IsValidRequestId(requestId) then return false end
+    local connection = GetServerConnection()
+    if self.replaced or not connection or not self.ready then return false end
+    self.connection = connection
+    if callback then
+        self.resultQueries[requestId] = callback
+    end
+    local eventData = VariantMap()
+    eventData["RequestId"] = Variant(requestId)
+    connection:SendRemoteEvent(CompanyProtocol.EVENTS.COMMAND_RESULT_QUERY, true, eventData)
+    return true
+end
+
 function RemoteCompanySession:HandleCommandResponse(eventData)
     local encoded = eventData:GetString("Response")
     local ok, response = pcall(cjson.decode, encoded)
@@ -236,15 +303,102 @@ function RemoteCompanySession:HandleCommandResponse(eventData)
         return
     end
     local requestId = tostring(response.requestId or "")
+    local queryCallback = self.resultQueries[requestId]
+    if queryCallback then
+        self.resultQueries[requestId] = nil
+        queryCallback(response)
+        return
+    end
+    local unknown = self.unknownRequests[requestId]
+    if unknown and response.query == true and response.resultKnown == false then
+        if unknown.callback then
+            unknown.callback(false, response.message or "命令结果未知。", {
+                requestId = requestId,
+                unknown = true,
+                resultKnown = false,
+            })
+        end
+        return
+    end
     local callback = self.pending[requestId]
     self.pending[requestId] = nil
-    if callback then callback(response.ok == true, response.message or "", response) end
+    self.unknownRequests[requestId] = nil
+    if callback then
+        callback(response.ok == true, response.message or "", response)
+    elseif response.ok == false then
+        -- 命令响应已提前返回（成功），但服务器后续持久化失败并回滚：
+        -- 通知会话层纠正 UI（飘字提示 + 重建页面），随后到达的回滚快照会恢复权威状态。
+        self:NotifyStatus("command_rejected", response.message or "命令执行失败。")
+    end
+end
+
+function RemoteCompanySession:QueryUnknownCommands(callback)
+    if not callback or not self:IsReady() then return false end
+    local sent = false
+    for requestId, entry in pairs(self.unknownRequests) do
+        if self:QueryCommandResult(requestId, function(response)
+            if response.resultKnown == true then
+                self.unknownRequests[requestId] = nil
+                if entry.callback then
+                    entry.callback(response.ok == true, response.message or "", response)
+                end
+            else
+                if entry.callback then
+                    entry.callback(false, response.message or "命令结果未知。", {
+                        requestId = requestId,
+                        unknown = true,
+                        resultKnown = false,
+                    })
+                end
+            end
+            callback(requestId, response)
+        end) then
+            sent = true
+        end
+    end
+    return sent
 end
 
 function RemoteCompanySession:HandleStateSnapshot(eventData)
     local encoded = eventData:GetString("Snapshot")
     local ok, snapshot = pcall(cjson.decode, encoded)
-    if not ok or type(snapshot) ~= "table" or type(snapshot.state) ~= "table" then return end
+    if not ok or type(snapshot) ~= "table" then return end
+    self:HandleStateSnapshotDecoded(snapshot)
+end
+
+--- 分片快照重组：服务端把超大快照拆成多条 Chunk 事件（同一条 TCP 连接内按序到达），
+-- 收齐后拼回完整 JSON 再走统一的快照处理流程。
+function RemoteCompanySession:HandleStateSnapshotChunk(eventData)
+    local index = tonumber(eventData:GetInt("ChunkIndex")) or 0
+    local total = tonumber(eventData:GetInt("ChunkTotal")) or 0
+    local data = eventData:GetString("ChunkData")
+    if index <= 0 or total <= 0 or not data or index > total then return end
+    if index == 1 then
+        self.snapshotChunks = { parts = {}, received = 0, total = total }
+    end
+    local buffer = self.snapshotChunks
+    if not buffer or buffer.total ~= total then
+        buffer = { parts = {}, received = 0, total = total }
+        self.snapshotChunks = buffer
+    end
+    if not buffer.parts[index] then
+        buffer.parts[index] = data
+        buffer.received = buffer.received + 1
+    end
+    if buffer.received >= buffer.total and buffer.parts[buffer.total] then
+        local encoded = table.concat(buffer.parts)
+        self.snapshotChunks = nil
+        local ok, snapshot = pcall(cjson.decode, encoded)
+        if not ok or type(snapshot) ~= "table" then
+            print("[NETWORK] 状态快照分片解析失败")
+            return
+        end
+        self:HandleStateSnapshotDecoded(snapshot)
+    end
+end
+
+function RemoteCompanySession:HandleStateSnapshotDecoded(snapshot)
+    if type(snapshot.state) ~= "table" then return end
     if snapshot.protocolVersion ~= CompanyProtocol.VERSION or snapshot.seasonId ~= CompanyProtocol.SEASON_ID then return end
     local revision = tonumber(snapshot.revision)
     local sessionEpoch = tostring(snapshot.sessionEpoch or "")
@@ -257,6 +411,7 @@ function RemoteCompanySession:HandleStateSnapshot(eventData)
         self.sessionEpoch = sessionEpoch
         self.lastSnapshotSequence = 0
         self.lastRevision = -1
+        self.snapshotChunks = nil
     end
     if snapshotSequence <= self.lastSnapshotSequence or revision < self.lastRevision then return end
     self.serverUserId = tostring(snapshot.userId)
@@ -271,6 +426,7 @@ function RemoteCompanySession:HandleStateSnapshot(eventData)
             print("[NETWORK] 状态快照处理失败：" .. tostring(errL))
         end
     end
+    self:QueryUnknownCommands(function() end)
 end
 
 function RemoteCompanySession:HandleTransportDisconnected(eventData)
@@ -290,6 +446,7 @@ function RemoteCompanySession:EnterReplacedState(message)
     self.sessionEpoch = nil
     self.lastSnapshotSequence = 0
     self.lastRevision = -1
+    self.snapshotChunks = nil
     for requestId, callback in pairs(self.pending) do
         if callback then callback(false, message, { requestId = requestId, replaced = true }) end
     end
@@ -297,12 +454,31 @@ function RemoteCompanySession:EnterReplacedState(message)
     self:NotifyStatus("replaced", message)
 end
 
+function RemoteCompanySession:SendReplacementAck(token)
+    if type(token) ~= "string" or token == "" then return false end
+    local connection = GetServerConnection()
+    if not connection then return false end
+    local eventData = VariantMap()
+    eventData["ReplacementToken"] = Variant(token)
+    connection:SendRemoteEvent(CompanyProtocol.EVENTS.SESSION_REPLACED_ACK, true, eventData)
+    return true
+end
+
 function RemoteCompanySession:HandleSessionReplaced(eventData)
     local message = "该账号已在其他设备登录，当前会话已退出。"
+    local replacementToken = ""
     local encoded = eventData:GetString("Notice")
     local ok, notice = pcall(cjson.decode, encoded)
-    if ok and type(notice) == "table" and type(notice.message) == "string" and notice.message ~= "" then
-        message = notice.message
+    if ok and type(notice) == "table" then
+        if type(notice.message) == "string" and notice.message ~= "" then
+            message = notice.message
+        end
+        if type(notice.replacementToken) == "string" then
+            replacementToken = notice.replacementToken
+        end
+    end
+    if replacementToken ~= "" then
+        self:SendReplacementAck(replacementToken)
     end
     self:EnterReplacedState(message)
 end

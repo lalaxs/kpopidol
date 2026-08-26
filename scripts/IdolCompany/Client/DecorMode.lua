@@ -35,6 +35,15 @@ local LINE = { 228, 224, 232, 255 }
 local MINT = { 40, 150, 120, 255 }
 local RED = { 235, 80, 80, 255 }
 
+-- 各页签的空状态提示：引导玩家通过活动（打歌舞台一位的装修礼包等）获取装修内容
+local EMPTY_ZONE_TITLES = {
+    wallpaper = "还没有墙纸",
+    floor = "还没有地面装饰",
+    wall = "还没有墙面摆设",
+    floor_item = "还没有地面摆设",
+}
+local EMPTY_ZONE_HINT = "参加打歌舞台等活动，赢取装修礼包解锁吧"
+
 ---@type boolean
 local active = false
 ---@type string
@@ -160,6 +169,17 @@ local function IsPlacedHere(state, roomId, itemId)
     return DecorService.FindPlacement(state, roomId, itemId) ~= nil
 end
 
+--- 本区域已拥有（可布置）的家具列表：家具不可购买，仅显示装修礼包获得的家具
+local function OwnedItems(state, zone, roomId)
+    local items = {}
+    for _, item in ipairs(Catalogs.DecorItemsByZone(zone, roomId)) do
+        if DecorService.IsOwned(state, item.id) then
+            table.insert(items, item)
+        end
+    end
+    return items
+end
+
 --- 找一个不与其他物品重叠的自动空位（用服务端规范几何，保证服务器校验一致）
 --- 返回 nx, ny 或 nil（区域已满）
 local function AutoPosition(state, roomId, item)
@@ -244,11 +264,19 @@ local function DrawList(ctx, fontId, width, height)
         end
     end
     -- 当前标签的物品卡片：点卡片 = 直接放置/替换
-    local items = Catalogs.DecorItemsByZone(activeZone, roomId)
+    -- 家具不可购买：仅显示已拥有的家具（由打歌舞台一位的装修礼包获得）
+    local items = OwnedItems(sim.state, activeZone, roomId)
+    if #items == 0 then
+        -- 空状态提示：引导玩家通过活动获取装修内容
+        local ex, ey = barX + barW / 2, barY + TAB_H + (LIST_H - TAB_H) * 0.42
+        Common.Text(ctx, fontId, ex, ey, 14, NVG_ALIGN_CENTER + NVG_ALIGN_MIDDLE, CAPTION,
+            EMPTY_ZONE_TITLES[activeZone] or "暂无装饰物")
+        Common.Text(ctx, fontId, ex, ey + 26, 12, NVG_ALIGN_CENTER + NVG_ALIGN_MIDDLE, LINE, EMPTY_ZONE_HINT)
+        return
+    end
     for index, item in ipairs(items) do
         local cx, cy, cw, ch = CardRect(index - 1, height)
         if cx + cw >= 0 and cx <= width then
-            local owned = DecorService.IsOwned(sim.state, item.id)
             local placedHere = IsPlacedHere(sim.state, roomId, item.id)
             Common.FillRect(ctx, cx, cy, cw, ch, placedHere and PINK_LIGHT or { 248, 246, 250, 255 })
             Common.StrokeRect(ctx, cx, cy, cw, ch, placedHere and MINT or LINE, placedHere and 2 or 1)
@@ -256,15 +284,8 @@ local function DrawList(ctx, fontId, width, height)
             local tw, th = 60, 60
             DecorDrawing.Draw(ctx, fontId, item.id, cx + (cw - tw) / 2, cy + 8, tw, th)
             Common.Text(ctx, fontId, cx + cw / 2, cy + 74, 11, NVG_ALIGN_CENTER + NVG_ALIGN_TOP, TEXT, item.label)
-            local status, statusColor
-            if placedHere then
-                status, statusColor = "已摆", MINT
-            elseif owned then
-                status, statusColor = "仓库", CAPTION
-            else
-                status, statusColor = tostring(item.price), PINK
-            end
-            Common.Text(ctx, fontId, cx + cw / 2, cy + 92, 10, NVG_ALIGN_CENTER + NVG_ALIGN_TOP, statusColor, status)
+            Common.Text(ctx, fontId, cx + cw / 2, cy + 92, 10, NVG_ALIGN_CENTER + NVG_ALIGN_TOP,
+                placedHere and MINT or CAPTION, placedHere and "已摆" or "仓库")
         end
     end
 end
@@ -333,7 +354,7 @@ local function TapItem(index)
     local sim = Sim()
     if not sim then return end
     local roomId = RoomId()
-    local items = Catalogs.DecorItemsByZone(activeZone, roomId)
+    local items = OwnedItems(sim.state, activeZone, roomId)
     local item = items[index + 1]
     if not item then return end
     if item.zone == "wallpaper" or item.zone == "floor" then
@@ -511,9 +532,13 @@ function DecorMode.EndDrag(x, y, width, height)
     RoomRenderer.SetHiddenItem(nil)
 end
 
---- 列表最大滚动量（限制 scrollX，按当前标签物品数）
+--- 列表最大滚动量（限制 scrollX，按当前标签已拥有物品数）
 function DecorMode.ClampScroll(width)
-    local count = #Catalogs.DecorItemsByZone(activeZone, RoomId())
+    local sim = Sim()
+    local count = 0
+    if sim and sim.state then
+        count = #OwnedItems(sim.state, activeZone, RoomId())
+    end
     local total = count * (CARD_W + CARD_GAP) + CARD_X0 * 2
     scrollX = math.max(0, math.min(scrollX, math.max(0, total - width)))
 end

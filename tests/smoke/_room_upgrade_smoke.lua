@@ -26,7 +26,7 @@ function Start()
         assert(sim:GetRoomInfo("classroom").level == 1, "classroom starts Lv.1")
         assert(RoomService.GetGroupCap(sim.state) == 2, "office Lv.1 group cap=2")
         assert(RoomService.GetIdolCap(sim.state) == 6, "office Lv.1 idol cap=6")
-        assert(RoomService.GetStaffSlots(sim.state) == 1, "office Lv.1 staff slots=1")
+        assert(RoomService.GetStaffSlots(sim.state) == 3, "office Lv.1 staff slots=3")
         assert(RoomService.GetProduceSlots(sim.state) == 1, "office Lv.1 produce slots=1")
         assert(RoomService.GetRoomGainMul(sim.state, "practice") == 1.0, "practice Lv.1 gain=1.0")
         assert(RoomService.GetRoomCapacity(sim.state, "classroom") == 6, "classroom Lv.1 cap=6")
@@ -41,8 +41,8 @@ function Start()
         assert(fail2, "lounge upgrade should succeed: " .. tostring(fail2))
         assert(sim:GetRoomInfo("lounge").level == 2, "lounge now Lv.2")
         assert(math.abs(RoomService.GetLoungeRecoverMul(sim.state) - 1.2) < 0.001, "lounge recover=1.2")
-        assert(not RoomService.IsHourAllowed(sim.state, "lounge", 6), "lounge Lv.2 no 6h rest")
-        assert(RoomService.IsHourAllowed(sim.state, "lounge", 4), "lounge Lv.2 allows 4h rest")
+        assert(not RoomService.IsHourAllowed(sim.state, "lounge", 4), "lounge Lv.2 no 4h rest")
+        assert(RoomService.IsHourAllowed(sim.state, "lounge", 2), "lounge Lv.2 allows 2h rest")
 
         -- 4) 资金不足：classroom 升级被资金门槛拦截
         sim.state.resources.cash = 1000
@@ -55,7 +55,8 @@ function Start()
         exec("DebugSetCompanyLevel", { level = 4, force = true })
         assert(sim:UpgradeRoom({ roomId = "practice" }), "practice upgrade to Lv.2")
         assert(sim:GetRoomInfo("practice").level == 2, "practice now Lv.2")
-        assert(RoomService.IsHourAllowed(sim.state, "practice", 6), "practice Lv.2 allows 6h")
+        assert(RoomService.IsHourAllowed(sim.state, "practice", 2), "practice Lv.2 allows 2h")
+        assert(RoomService.IsHourAllowed(sim.state, "practice", 1), "practice Lv.2 allows 1h")
         assert(math.abs(RoomService.GetRoomGainMul(sim.state, "practice") - 1.15) < 0.001, "practice gain=1.15")
 
         -- 6) 教学室：升到 Lv.3 后班级容量 8
@@ -66,16 +67,16 @@ function Start()
         assert(RoomService.GetRoomCapacity(sim.state, "classroom") == 8, "classroom cap=8 at Lv.3")
 
         -- 7) 制作室：Lv.1 录音 4h / 1 轨；升到 Lv.3 后 3.2h / 2 轨
-        assert(math.abs(RoomService.RecordHours(sim.state) - 4.0) < 0.001, "record 4h at studio Lv.1")
+        assert(math.abs(RoomService.RecordHours(sim.state) - 2.0) < 0.001, "record 2h at studio Lv.1")
         assert(RoomService.RecordTracks(sim.state) == 1, "studio Lv.1 single track")
         exec("DebugSetCompanyLevel", { level = 10, force = true })
         assert(sim:UpgradeRoom({ roomId = "studio" }), "studio Lv.2")
         assert(sim:UpgradeRoom({ roomId = "studio" }), "studio Lv.3")
         assert(sim:GetRoomInfo("studio").level == 3, "studio now Lv.3")
-        assert(math.abs(RoomService.RecordHours(sim.state) - 3.2) < 0.001, "record 3.2h at studio Lv.3")
+        assert(math.abs(RoomService.RecordHours(sim.state) - 1.6) < 0.001, "record 1.6h at studio Lv.3")
         assert(RoomService.RecordTracks(sim.state) == 2, "studio Lv.3 2 tracks")
         assert(RoomService.MvSlots(sim.state) == 1, "studio Lv.3 1 mv slot")
-        assert(math.abs(RoomService.MvHours(sim.state) - 4.8) < 0.001, "mv 4.8h at studio Lv.3")
+        assert(math.abs(RoomService.MvHours(sim.state) - 2.4) < 0.001, "mv 2.4h at studio Lv.3")
 
         -- 8) 办公室升级到 Lv.2：组合上限 2→3、偶像上限 6→10、工位 1→2、队列 1→2
         exec("DebugSetCompanyLevel", { level = 3, force = true })
@@ -83,7 +84,7 @@ function Start()
         assert(sim:GetRoomInfo("office").level == 2, "office now Lv.2")
         assert(RoomService.GetGroupCap(sim.state) == 3, "office Lv.2 group cap=3")
         assert(RoomService.GetIdolCap(sim.state) == 10, "office Lv.2 idol cap=10")
-        assert(RoomService.GetStaffSlots(sim.state) == 2, "office Lv.2 staff slots=2")
+        assert(RoomService.GetStaffSlots(sim.state) == 4, "office Lv.2 staff slots=4")
         assert(RoomService.GetProduceSlots(sim.state) == 2, "office Lv.2 produce slots=2")
 
         -- 9) 组合数量上限：debug seed（office Lv.3）组合上限 4，建 2 个组合不受限
@@ -126,6 +127,7 @@ function Start()
         local failMax = sim:UpgradeRoom({ roomId = "lounge" })
         assert(not failMax, "max level upgrade blocked: " .. tostring(failMax))
 
+        engine:Exit()
         print("[ROOM_UPGRADE_SMOKE] all assertions passed")
     end)
     if not ok then

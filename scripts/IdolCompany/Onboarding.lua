@@ -23,6 +23,7 @@ function Onboarding:Init(characterEditor, callbacks)
     self.state = "boot"
     self.profile = nil
     self.draft = nil
+    self.loadWarning = ""
     self.managerNameError = ""
     self.companyNameError = ""
     self.errorMessage = ""
@@ -34,7 +35,8 @@ function Onboarding:NotifyChanged()
 end
 
 function Onboarding:Initialize()
-    local profile = PlayerProfile.Load()
+    self.loadWarning = ""
+    local profile, errorCode = PlayerProfile.Load()
     if profile then
         self.profile = profile
         self.characterEditor:ApplyPlayerAppearance(profile.manager.appearance)
@@ -47,6 +49,15 @@ function Onboarding:Initialize()
     if PlayerProfile.LoadDraft() then
         PlayerProfile.DeleteDraft()
         print("[ONBOARDING] 已丢弃未完成的创建草稿，创建过程不存档。")
+    end
+
+    -- 区分「首次进入」与「已有档案异常」：损坏/不完整的本地档案不能静默丢弃，需要告知玩家
+    if errorCode == "invalid_json" or errorCode == "invalid_profile" or errorCode == "incomplete" then
+        self.loadWarning = "检测到本地档案异常，已为你重置，请重新创建档案。"
+        print("[ONBOARDING] 已有档案异常（" .. tostring(errorCode) .. "），已重置档案。")
+    elseif errorCode == "open_failed" then
+        self.loadWarning = "档案读取暂时失败，请稍后重试进入游戏。"
+        print("[ONBOARDING] 档案读取暂时失败，稍后重试。")
     end
 
     self.state = "welcome"
@@ -79,6 +90,7 @@ function Onboarding:StartNew()
     local appearance = self.characterEditor:GetCurrentCopy()
     appearance.name = ""
     self.appearanceScrollPositions = {}
+    self.loadWarning = ""
     self.draft = PlayerProfile.CreateDraft(appearance)
     self.characterEditor:SetCurrent(self.draft.appearance)
     self.state = "appearance"
@@ -88,6 +100,7 @@ end
 
 function Onboarding:DiscardAndRestart()
     self.draft = nil
+    self.loadWarning = ""
     self.state = "welcome"
     print("[ONBOARDING] 已返回欢迎页，创建进度未保存。")
     self:NotifyChanged()

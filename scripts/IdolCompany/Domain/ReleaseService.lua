@@ -3,9 +3,9 @@
 ]]
 
 local MathUtil = require("IdolCompany.Core.MathUtil")
+local Time = require("IdolCompany.Core.Time")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Shared = require("IdolCompany.Domain.Shared")
-local PromotionService = require("IdolCompany.Domain.PromotionService")
 local AlbumService = require("IdolCompany.Domain.AlbumService")
 
 local ReleaseService = {}
@@ -56,6 +56,16 @@ function ReleaseService.PublishRelease(sim, payload)
     local release = sim.state.releases[payload.releaseId]
     if not release then return Shared.Fail("发行计划不存在") end
     if release.state ~= "preparing" then return Shared.Fail("当前不在发行筹备阶段") end
+    -- 回归周期在公开时由玩家选定（1/3/5/7 天）
+    local windowDays = tonumber(payload.windowDays)
+    if windowDays ~= nil then
+        local validWindow = false
+        for _, d in ipairs(Catalogs.WINDOW_DAYS) do
+            if d == windowDays then validWindow = true break end
+        end
+        if not validWindow then return Shared.Fail("回归期天数须为 1/3/5/7") end
+        release.windowDays = windowDays
+    end
     local ready, checklist = Shared.ReleaseReady(sim.state, release)
     if not ready then
         local missing = checklist and checklist.missing or {}
@@ -73,16 +83,18 @@ function ReleaseService.PublishRelease(sim, payload)
     local heatBonus = ActivityService.ConsumeHeat(group)
     release.heatBonus = heatBonus
     release.promo = {
-        shows = PromotionService.GenerateShowSchedule(sim, release),
-        booked = {},
-        stage = { sessions = 0, numberOnes = 0, fanGain = 0, heat = heatBonus.heatSpent or 0 },
         sales = { units = 0, revenue = 0 },
-        memberReports = {},
         comments = {},
         _commentAcc = 0,
         salesMul = heatBonus.salesMul or 1,
-        stageMul = heatBonus.stageMul or 1,
+        -- 舞台轨：打歌/综艺/电台节目结算累计（节目表见 ShowService.BuildShowSchedule）
+        stage = { sessions = 0, heat = 0, fanGain = 0, numberOnes = 0 },
     }
+    -- 回归期窗口：结束后自动结算
+    release.windowEndsAt = sim.state.now + release.windowDays * Time.DAY
+    -- 公开瞬间生成回归期节目日程（打歌固定排期 + 电台/综艺随机抽选）
+    local ShowService = require("IdolCompany.Domain.ShowService")
+    ShowService.BuildShowSchedule(sim, release)
     -- 公开瞬间评论
     local song = sim.state.songs[release.titleSongId]
     if song then
@@ -101,8 +113,10 @@ function ReleaseService.PublishRelease(sim, payload)
     end
 
     local label = kind == "debut" and "出道公开" or "回归公开"
+    -- heatSpent 来自 group.fanHeat，活动加粉可能是浮点（成员活动 ×0.7 系数），
+    -- Lua 5.4 的 string.format %d 要求整数类型，必须取整否则抛异常。
     Shared.PushNotice(sim.state, string.format("%s成功：《%s》进入 %d 天回归期（粉丝激情 %d → 销量 +%d%%）",
-        label, release.title, release.windowDays, heatBonus.heatSpent or 0, heatBonus.salesPct or 0))
+        label, release.title, release.windowDays, MathUtil.Round(heatBonus.heatSpent or 0), heatBonus.salesPct or 0))
     -- 模拟微博社区：公开瞬间发公司微博 + 网友评论 + 热搜
     local WeiboService = require("IdolCompany.Domain.WeiboService")
     WeiboService.OnReleasePublished(sim, release)

@@ -1,7 +1,7 @@
 --[[
   SpeedUpModal.lua — 加速弹窗（加速券选择器）
   挂机任务（制作歌曲/制作专辑/房间训练/录音/拍摄MV）的「加速」按钮统一打开此弹窗：
-  加速券以道具格子（图标 + 名字 + 数量）网格展示，点击累计选择，总时长不能超出剩余时间。
+  加速券以道具格子（图标 + 名字 + 数量）网格展示，点击累计选择，总时长允许超出剩余时间（超出部分不返还）。
 ]]
 
 local Shared = require("IdolCompany.UI.Shared")
@@ -93,6 +93,23 @@ return function(M2Pages)
             acceleratedSeconds = staff.trainAcceleratedSeconds or 0
             startedAt = staff.trainStartedAt or (endsAt - totalSeconds)
             title = "培训 · " .. tostring(staff.name or "员工")
+        elseif target.type == "room_upgrade" then
+            local RoomService = require("IdolCompany.Domain.RoomService")
+            local roomKey = RoomService.NormalizeRoomKey(id)
+            local rooms = RoomService.NormalizeState(sim.state)
+            local room = rooms and rooms[roomKey]
+            if not room or not room.upgrade then return nil end
+            local upgrade = room.upgrade
+            if (tonumber(upgrade.endsAt) or 0) <= now then return nil end
+            endsAt = upgrade.endsAt
+            totalSeconds = upgrade.totalSeconds or math.max(1, endsAt - (upgrade.startedAt or now))
+            acceleratedSeconds = upgrade.acceleratedSeconds or 0
+            startedAt = upgrade.startedAt or (endsAt - totalSeconds)
+            local info = RoomService.GetUpgradeInfo(sim, roomKey)
+            title = string.format("升级%s · Lv.%d → Lv.%d",
+                (info and info.label) or tostring(roomKey),
+                RoomService.GetRoomLevel(sim.state, roomKey),
+                upgrade.targetLevel)
         else
             return nil
         end
@@ -120,7 +137,7 @@ return function(M2Pages)
 
     -- 加速券道具格子：固定尺寸（一排 4 个），券图标（上）+ 时长名（中，紧贴图标）
     -- 持有数量红点角标挂在格子右上角（无描边）；单选：点击选中 1 张，再点取消
-    local function SpeedUpTile(ctx, UI, COLORS, def, owned, selected, remaining)
+    local function SpeedUpTile(ctx, UI, COLORS, def, owned, selected)
         local active = selected
         return UI.Panel {
             width = "23%",
@@ -143,10 +160,7 @@ return function(M2Pages)
                         ctx.SetNotice("该加速券数量不足")
                         return
                     end
-                    if def.seconds > remaining then
-                        ctx.SetNotice("选择的加速时间不能超出剩余时间")
-                        return
-                    end
+                    -- 允许券时长超出剩余时间：任务会立即完成，超出部分不返还
                     ui.speedUpSelected = def.id
                 end
                 if ctx.RefreshModal then ctx.RefreshModal() end
@@ -237,8 +251,7 @@ return function(M2Pages)
                     local def = Catalogs.SPEED_UP_ITEMS[itemId]
                     table.insert(grid, SpeedUpTile(ctx, UI, COLORS, def,
                         inventory[itemId] or 0,
-                        ui.speedUpSelected == itemId,
-                        info.remaining))
+                        ui.speedUpSelected == itemId))
                 end
                 table.insert(kids, UI.Panel {
                     flexDirection = "row",
@@ -252,6 +265,9 @@ return function(M2Pages)
                     summaryText = "尚未选择加速券"
                 else
                     summaryText = "已选：" .. SelectedTexts() .. "（加速 " .. Time.FormatDuration(selectedTotal) .. "）"
+                    if selectedTotal > info.remaining then
+                        summaryText = summaryText .. " · 超出剩余时间，将立即完成，超出部分不返还"
+                    end
                 end
                 table.insert(kids, UI.Label {
                     text = summaryText, fontSize = 12, fontWeight = "bold",
@@ -262,13 +278,15 @@ return function(M2Pages)
                 return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 10, children = kids }
             end,
             footer = function(close)
+                local submitting = false
+                -- 关闭走右上角 X，footer 只保留主操作按钮
                 return UI_Footer(ctx, {
-                    { text = "关闭", variant = "secondary", onClick = close },
                     {
                         text = "使用加速券",
                         variant = "primary",
                         disabled = SelectedTotal() <= 0,
                         onClick = function()
+                            if submitting then return end
                             local target = ui.speedUpTarget
                             if not target then return end
                             -- 单选：一次只用一张券
@@ -276,17 +294,18 @@ return function(M2Pages)
                             if ui.speedUpSelected then
                                 items[ui.speedUpSelected] = 1
                             end
-                            local ok, message = run("UseSpeedUpItems", {
+                            -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再关闭弹窗
+                            submitting = Shared.SubmitCommand(ctx, "UseSpeedUpItems", {
                                 targetType = target.type,
                                 targetId = target.id,
                                 items = items,
-                            })
-                            if ok ~= false then
-                                close()
-                                if ctx.Rebuild then ctx.Rebuild() end
-                            else
-                                ctx.SetNotice(message or "加速失败")
-                            end
+                            }, function(success)
+                                submitting = false
+                                if success then
+                                    close()
+                                    if ctx.Rebuild then ctx.Rebuild() end
+                                end
+                            end)
                         end,
                     },
                 })

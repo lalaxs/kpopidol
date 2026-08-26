@@ -1,7 +1,8 @@
 --[[
   CompanyGrowthService — 公司等级(1~30) / 经验 / 解锁门槛 / 每周评级(金·银·铜)
 
-  等级经验来源：活动结算、打歌舞台结算、回归结束（见 Catalogs.COMPANY_EXP_SOURCES）。
+  等级经验来源：活动结算、打歌舞台结算、回归结束、练习/上课/休息（按小时）、
+  歌曲制作完成、录音完成、MV 拍摄完成、专辑制作完成（见 Catalogs.COMPANY_EXP_SOURCES）。
   等级解锁：
     · 员工工位     ：工作室工位 + floor(level/5)（每 5 级 +1）
     · 高级试镜     ：高潜试镜 Lv.3 / 星级试镜 Lv.8
@@ -74,6 +75,16 @@ function CompanyGrowthService.GetInfo(sim)
     }
 end
 
+--- 房间行为按小时经验：练习/上课/休息（kind 取 "practice"/"lesson"/"rest"，hours 单位小时）。
+--- 返回应发放的经验值（四舍五入）；未配置或时长为 0 时返回 0。
+function CompanyGrowthService.RoomActionExp(kind, hours)
+    local key = kind == "rest" and "rest_hour"
+        or (kind == "lesson" and "lesson_hour" or "practice_hour")
+    local perHour = Catalogs.COMPANY_EXP_SOURCES[key] or 0
+    if perHour <= 0 then return 0 end
+    return MathUtil.Round((tonumber(hours) or 0) * perHour)
+end
+
 --- 加公司经验。opts: { silent } 为 true 时不弹升级提示（批量结算场景）。
 --- 返回 { gained, leveled, from, to }
 function CompanyGrowthService.AddExp(sim, amount, source, opts)
@@ -108,7 +119,7 @@ end
 
 -- ===== 等级门槛 =====
 
---- 员工额外工位：已并入办公室等级曲线（默认 3 席，升级最多拓展至 10 席），不再按公司等级加成。
+--- 员工额外工位：已并入办公室等级曲线（默认 3 席，升级最多拓展至 20 席），不再按公司等级加成。
 function CompanyGrowthService.StaffSlotsBonus(level)
     return 0
 end
@@ -265,49 +276,31 @@ end
 
 -- ===== 每周评级 =====
 
-local function NpcWeeklyScore(npc)
-    return (tonumber(npc.fans) or 0) * 0.5
-        + (tonumber(npc.weeklyStage) or 0) * 1.2
-        + (tonumber(npc.promoScore) or 0) * 0.8
-end
-
---- NPC 公司周实力评分（排行榜 / 竞争池复用）
-function CompanyGrowthService.NpcCompanyScore(npc)
-    return NpcWeeklyScore(npc)
-end
-
 --- 汇总本周回归表现分（进行中 + 最近结束的发行）
 local function CollectPromoScore(state)
     local score = 0
     local weekStart = Time.MondayStart(state.now)
     for _, release in pairs(state.releases or {}) do
         if release.state == "published" and release.promo then
-            score = score
-                + (release.promo.sales.units or 0) * 0.15
-                + (release.promo.stage.fanGain or 0) * 0.03
-                + (release.promo.stage.numberOnes or 0) * 40
+            score = score + (release.promo.sales.units or 0) * 0.15
         elseif release.state == "ended" and release.summary
             and (release.summary.endedAt or 0) >= weekStart then
-            score = score
-                + (release.summary.sales or 0) * 0.1
-                + (release.summary.stageFans or 0) * 0.05
-                + (release.summary.numberOnes or 0) * 30
+            score = score + (release.summary.sales or 0) * 0.1
         end
     end
     return score
 end
 
---- 本周公司实力评分构成（粉丝 / 回归 / 舞台），供公司实力榜复用
+--- 本周公司实力评分构成（粉丝 / 回归），供公司实力榜复用
 function CompanyGrowthService.WeeklyScoreParts(sim)
     local state = sim.state
     return {
         fans = MathUtil.Round((state.resources.fans or 0) * 0.5),
         promo = MathUtil.Round(CollectPromoScore(state)),
-        stage = MathUtil.Round(state.rankings.weeklyStage or 0),
     }
 end
 
---- 每周评级结算：粉丝 / 回归表现 / 舞台分 → 周评分 → 与竞争池分位对比 → 金/银/铜
+--- 每周评级结算：粉丝 / 回归表现 → 周评分 → 与竞争池分位对比 → 金/银/铜
 function CompanyGrowthService.SettleWeekly(sim)
     local state = sim.state
     local c = CompanyGrowthService.NormalizeState(sim)
@@ -316,38 +309,54 @@ function CompanyGrowthService.SettleWeekly(sim)
         return nil -- 本周已结算
     end
     c.ratingWeekKey = weekKey
-    -- 确保竞争池存在（NPC 假对手）
-    local RankingService = require("IdolCompany.Domain.RankingService")
-    RankingService.EnsureRankingNpcs(sim)
 
-    -- 周评分三构成
+    -- 周评分两构成
     local parts = {
         fans = MathUtil.Round((state.resources.fans or 0) * 0.5),
         promo = MathUtil.Round(CollectPromoScore(state)),
-        stage = MathUtil.Round(state.rankings.weeklyStage or 0),
     }
-    local myScore = parts.fans + parts.promo + parts.stage
+    local myScore = parts.fans + parts.promo
 
-    -- 竞争池分位：我的周评分 vs NPC 周评分
+    -- 竞争池：我的周评分 vs 全服真实玩家赛季分（无 NPC 假对手）
     local pool = { { name = state.name, score = myScore, me = true } }
-    for _, npc in ipairs(state.rankings.npc or {}) do
-        table.insert(pool, { name = npc.name, score = NpcWeeklyScore(npc), me = false })
+    local realCount = 0
+    for _, real in ipairs(state.rankings.realPool or {}) do
+        if not (real.me == true) then
+            table.insert(pool, { name = real.name or "经纪人", score = tonumber(real.score) or 0, me = false })
+            realCount = realCount + 1
+        end
     end
-    table.sort(pool, function(a, b)
-        if a.score == b.score then return tostring(a.name) < tostring(b.name) end
-        return a.score > b.score
-    end)
-    local myRank = 1
-    for index, entry in ipairs(pool) do
-        if entry.me then myRank = index break end
-    end
-    local total = #pool
-
-    -- 奖牌分配：前 10 名获奖（金 1-3 / 银 4-6 / 铜 7-10），其余无奖牌；低于保底分强制无奖牌
+    -- 竞争池名次：无真实玩家竞争时仅自己，视为第 1/1
+    local myRank, total = 1, 1
     local newRating = "none"
-    if myScore >= (Catalogs.COMPANY_RATING_MIN_SCORE or 900) then
-        for _, badge in ipairs(Catalogs.COMPANY_RATING_BADGES or {}) do
-            if myRank >= badge.rankFrom and myRank <= badge.rankTo then
+    if realCount >= 1 then
+        -- 有真实玩家竞争：分位评级，前 10 名奖牌（金 1-3 / 银 4-6 / 铜 7-10），低于保底分强制无奖牌
+        table.sort(pool, function(a, b)
+            if a.score == b.score then return tostring(a.name) < tostring(b.name) end
+            return a.score > b.score
+        end)
+        myRank = 1
+        total = #pool
+        for index, entry in ipairs(pool) do
+            if entry.me then myRank = index break end
+        end
+        if myScore >= (Catalogs.COMPANY_RATING_MIN_SCORE or 900) then
+            for _, badge in ipairs(Catalogs.COMPANY_RATING_BADGES or {}) do
+                if myRank >= badge.rankFrom and myRank <= badge.rankTo then
+                    newRating = badge.rating
+                    break
+                end
+            end
+        end
+    else
+        -- 无真实玩家竞争数据：按绝对分数评级（金/银/铜阈值，仍需达到保底分）
+        local absoluteBadges = {
+            { score = 1600, rating = "gold" },
+            { score = 1300, rating = "silver" },
+            { score = 1000, rating = "bronze" },
+        }
+        for _, badge in ipairs(absoluteBadges) do
+            if myScore >= badge.score and myScore >= (Catalogs.COMPANY_RATING_MIN_SCORE or 900) then
                 newRating = badge.rating
                 break
             end

@@ -76,12 +76,27 @@ function RemoteCompanySessionAdapter:Execute(command, payload, onCompleted)
     return false, message
 end
 
+function RemoteCompanySessionAdapter:QueryUnknownCommands(callback)
+    if not self.transport then return false end
+    return self.transport:QueryUnknownCommands(callback)
+end
+
 function RemoteCompanySessionAdapter:Update(rawDelta)
     return math.max(0, tonumber(rawDelta) or 0), false, false
 end
 
+--- 手动存档：请求服务器立即持久化当前经营进度。
+--- 结果通过 SAVE_STATUS 异步回执（save_ok / save_failed），由 statusListener 提示玩家。
 function RemoteCompanySessionAdapter:Save(manual)
-    return false, manual and "联网模式由服务器自动保存经营进度。" or ""
+    if not self.transport then return false, "经营会话尚未初始化。" end
+    if not self.transport:IsReady() then
+        return false, "经营服务器尚未就绪，无法手动保存。"
+    end
+    local ok, message = self.transport:RequestManualSave()
+    if not ok then
+        return false, message or "经营服务器尚未就绪，无法手动保存。"
+    end
+    return true, nil
 end
 
 function RemoteCompanySessionAdapter:LoadOrBootstrap()

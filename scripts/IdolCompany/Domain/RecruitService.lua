@@ -137,9 +137,27 @@ function RecruitService.UpdateIdolAppearance(sim, payload)
     if not idol then return Shared.Fail("成员不存在") end
     if type(payload.appearance) ~= "table" then return Shared.Fail("形象数据无效") end
 
+    -- 换装收费：按本次修改的部位计费（以价格表为权威，不信任客户端金额）
+    local prices = CharacterEditor.GetAppearanceEditPrices()
+    local cost = 0
+    local changed = payload.changedCategories
+    if type(changed) == "table" then
+        for _, categoryId in ipairs(changed) do
+            cost = cost + (prices[categoryId] or 0)
+        end
+    end
+    if cost > 0 and sim.state.resources.cash < cost then
+        return Shared.Fail(string.format("资金不足，更换外形需 %d（当前 %d）", cost, sim.state.resources.cash))
+    end
+
     idol.appearance = CharacterEditor.NormalizeAppearance(payload.appearance)
     idol.appearance.name = idol.name or idol.appearance.name
-    Shared.PushNotice(sim.state, "已更新 " .. tostring(idol.name or idolId) .. " 的外形")
+    if cost > 0 then
+        sim.state.resources.cash = sim.state.resources.cash - cost
+        Shared.PushNotice(sim.state, string.format("已更新 %s 的外形 · 花费 %d", tostring(idol.name or idolId), cost))
+    else
+        Shared.PushNotice(sim.state, "已更新 " .. tostring(idol.name or idolId) .. " 的外形")
+    end
     sim:_SyncLegacyViews()
     return Shared.Ok("外形已更新", idol.appearance)
 end

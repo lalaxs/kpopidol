@@ -7,25 +7,36 @@ CompanyProtocol.EVENTS = {
     CLIENT_READY = "IdolCompanyClientReady",
     COMMAND_REQUEST = "IdolCompanyCommandRequest",
     COMMAND_RESPONSE = "IdolCompanyCommandResponse",
+    COMMAND_RESULT_QUERY = "IdolCompanyCommandResultQuery",
     STATE_SNAPSHOT = "IdolCompanyStateSnapshot",
+    -- 快照超过 WebSocket 单消息上限（65535 字节）时走分片通道：ChunkIndex/ChunkTotal/ChunkData
+    STATE_SNAPSHOT_CHUNK = "IdolCompanyStateSnapshotChunk",
     LEADERBOARD_REQUEST = "IdolCompanyLeaderboardRequest",
     LEADERBOARD_RESPONSE = "IdolCompanyLeaderboardResponse",
     SESSION_REPLACED = "IdolCompanySessionReplaced",
     SESSION_REPLACED_ACK = "IdolCompanySessionReplacedAck",
+    -- 客户端 → 服务器：手动存档请求（立即持久化当前经营进度）
+    SAVE_REQUEST = "IdolCompanySaveRequest",
+    -- 服务器 → 客户端：云存档保存状态通知（手动存档回执 / autosave 兜底失败）
+    SAVE_STATUS = "IdolCompanySaveStatus",
 }
 
 CompanyProtocol.SERVER_EVENTS = {
     CompanyProtocol.EVENTS.CLIENT_READY,
     CompanyProtocol.EVENTS.COMMAND_REQUEST,
+    CompanyProtocol.EVENTS.COMMAND_RESULT_QUERY,
     CompanyProtocol.EVENTS.LEADERBOARD_REQUEST,
     CompanyProtocol.EVENTS.SESSION_REPLACED_ACK,
+    CompanyProtocol.EVENTS.SAVE_REQUEST,
 }
 
 CompanyProtocol.CLIENT_EVENTS = {
     CompanyProtocol.EVENTS.COMMAND_RESPONSE,
     CompanyProtocol.EVENTS.STATE_SNAPSHOT,
+    CompanyProtocol.EVENTS.STATE_SNAPSHOT_CHUNK,
     CompanyProtocol.EVENTS.LEADERBOARD_RESPONSE,
     CompanyProtocol.EVENTS.SESSION_REPLACED,
+    CompanyProtocol.EVENTS.SAVE_STATUS,
 }
 
 local MAX_ID_LENGTH = 80
@@ -33,11 +44,22 @@ local MAX_ARRAY_ITEMS = 8
 local MAX_GROUP_MEMBERS = 5
 local MAX_NAME_LENGTH = 40
 
+CompanyProtocol.LIMITS = {
+    maxRequestBytes = 16 * 1024,
+    maxProfileBytes = 8 * 1024,
+    maxRequestIdLength = 64,
+}
+
 local function BoundedString(value, maximum)
     if type(value) ~= "string" then return nil end
     local length = utf8.len(value)
     if not length or length > maximum then return nil end
     return value
+end
+
+local function IsSafeRequestId(requestId)
+    local text = BoundedString(requestId, CompanyProtocol.LIMITS.maxRequestIdLength)
+    return text ~= nil and text ~= "" and text:match("^[%w%-%._:]+$") ~= nil
 end
 
 local function TrimmedString(value, maximum)
@@ -120,10 +142,38 @@ local function NormalizeEmpty(params)
     return true, {}
 end
 
+-- 福利领取：scope = daily（每日档位，key 为档位数字）/ permanent（永久节点，key 为节点数字）/ daily_bonus（每日奖励，key 为 star|ticket）
+local function NormalizeWelfareClaim(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local scope = BoundedString(params.scope, 16)
+    if scope == "daily" or scope == "permanent" then
+        local ok, value = Number(params.key, "福利档位", 1, 200, true)
+        if not ok then return false, value end
+        return true, { scope = scope, key = math.floor(value) }
+    end
+    if scope == "daily_bonus" then
+        local kind = BoundedString(params.key, 16)
+        if kind ~= "star" and kind ~= "ticket" then return false, "福利参数无效" end
+        return true, { scope = scope, key = kind }
+    end
+    return false, "福利参数无效"
+end
+
+-- 资金兑换星光：count 一次兑换份数（1~20，服务端再校验每日剩余额度）
+local function NormalizeExchangeStarlight(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local count = 1
+    if params.count ~= nil then
+        local ok, value = Number(params.count, "数量", 1, 20, true)
+        if not ok then return false, value end
+        count = math.floor(value)
+    end
+    return true, { count = count }
+end
+
 local function NormalizeBootstrap(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
-    if params.debugSeed ~= nil and type(params.debugSeed) ~= "boolean" then return false, "开局模式无效" end
-    return true, { debugSeed = params.debugSeed }
+    return true, {}
 end
 
 local function NormalizeDebugGroup(params)
@@ -155,6 +205,29 @@ local function NormalizeIdPayload(field, label)
         if not ok then return false, value end
         return true, { [field] = value }
     end
+end
+
+-- 活动页节目报名：activityShowId + groupId；回归日程仍使用 releaseId + showId
+local function NormalizeShowBooking(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    if params.activityShowId ~= nil then
+        local showOk, showId = Id(params.activityShowId, "节目", true)
+        if not showOk then return false, showId end
+        local groupOk, groupId = Id(params.groupId, "组合", true)
+        if not groupOk then return false, groupId end
+        local out = { activityShowId = showId, groupId = groupId }
+        if params.memberIds ~= nil then
+            local idsOk, ids = StringArray(params.memberIds, "成员", 1, MAX_GROUP_MEMBERS)
+            if not idsOk then return false, ids end
+            out.memberIds = ids
+        end
+        return true, out
+    end
+    local releaseOk, releaseId = Id(params.releaseId, "发行计划", true)
+    if not releaseOk then return false, releaseId end
+    local showOk, showId = Id(params.showId, "节目", true)
+    if not showOk then return false, showId end
+    return true, { releaseId = releaseId, showId = showId }
 end
 
 local function NormalizeCreateGroup(params)
@@ -273,6 +346,8 @@ local function NormalizeCreateAlbum(params)
     if not titleOk then return false, titleSongId end
     local typeName = BoundedString(params.type or "", 16)
     if typeName ~= "single" and typeName ~= "mini" and typeName ~= "full" then return false, "专辑类型无效" end
+    local tierName = BoundedString(params.tier or "standard", 16)
+    if tierName ~= "standard" and tierName ~= "deluxe" and tierName ~= "premium" then return false, "专辑制作档位无效" end
     local title = TrimmedString(params.title or "", MAX_NAME_LENGTH)
     if params.title ~= nil and (not title or title == "") then return false, "专辑名称无效" end
     local bsideOk, bsideSongIds = StringArray(params.bsideSongIds or {}, "B-side", 0, MAX_ARRAY_ITEMS)
@@ -285,6 +360,7 @@ local function NormalizeCreateAlbum(params)
     return true, {
         groupId = groupId,
         type = typeName,
+        tier = tierName,
         title = title,
         titleSongId = titleSongId,
         bsideSongIds = bsideSongIds,
@@ -327,49 +403,18 @@ local function NormalizeStartAlbumRelease(params)
     return true, out
 end
 
-local function NormalizeBookShow(params)
+-- 公开：可在公开时指定回归周期（可选，1/3/5/7 天）
+local function NormalizePublishRelease(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
-    local out = {}
-    if params.releaseId ~= nil then
-        local releaseOk, releaseId = Id(params.releaseId, "发行计划", true)
-        if not releaseOk then return false, releaseId end
-        out.releaseId = releaseId
-    end
-    if params.showId ~= nil then
-        local showOk, showId = Id(params.showId, "节目", true)
-        if not showOk then return false, showId end
-        out.showId = showId
-    end
-    if params.groupId ~= nil then
-        local groupOk, groupId = Id(params.groupId, "组合", true)
-        if not groupOk then return false, groupId end
-        out.groupId = groupId
-    end
-    if params.albumId ~= nil then
-        local albumOk, albumId = Id(params.albumId, "专辑", true)
-        if not albumOk then return false, albumId end
-        out.albumId = albumId
-    end
-    if params.programId ~= nil then
-        local program = BoundedString(params.programId, 32)
-        if not program or program == "" then return false, "节目无效" end
-        out.programId = program
-    end
-    if params.songId ~= nil then
-        local songOk, songId = Id(params.songId, "曲目", true)
-        if not songOk then return false, songId end
-        out.songId = songId
-    end
-    if params.memberId ~= nil then
-        local memberOk, memberId = Id(params.memberId, "成员", true)
-        if not memberOk then return false, memberId end
-        out.memberId = memberId
-    end
-    if not out.releaseId and not out.groupId then
-        return false, "请选择组合"
-    end
-    if not out.showId and not out.programId then
-        return false, "请选择舞台"
+    local releaseOk, releaseId = Id(params.releaseId, "发行计划", true)
+    if not releaseOk then return false, releaseId end
+    local out = { releaseId = releaseId }
+    if params.windowDays ~= nil then
+        local daysOk, windowDays = Number(params.windowDays, "回归期", 1, 7, true)
+        if not daysOk or (windowDays ~= 1 and windowDays ~= 3 and windowDays ~= 5 and windowDays ~= 7) then
+            return false, "回归期天数须为 1/3/5/7"
+        end
+        out.windowDays = windowDays
     end
     return true, out
 end
@@ -692,52 +737,73 @@ local function NormalizeDebugSpeedUpItems(params)
     return true, { count = math.floor(count) }
 end
 
+local function NormalizeDebugDecorGift(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local countOk, count = Number(params.count or 1, "数量", 1, 99, true)
+    if not countOk then return false, count end
+    return true, { count = math.floor(count) }
+end
+
+-- 测试期开关：游戏正式运营前放行调试命令的在线提交（客户端与常驻服共用同一份协议表）。
+-- 正式运营时改回 false：调试命令恢复仅本地可用，服务器会拒绝在线提交。
+local DEBUG_COMMANDS_ONLINE = true
+
 local COMMANDS = {
-    -- 调试命令允许提交服务器（权威模式）：服务器执行后快照回传，避免本地修改被服务器状态覆盖回退
-    BootstrapNewGame = { method = "BootstrapNewGame", localAllowed = true, remoteAllowed = true, normalize = NormalizeBootstrap },
-    SwitchStartMode = { method = "SwitchStartMode", localAllowed = true, remoteAllowed = true, normalize = function(params)
-        if type(params) ~= "table" or type(params.debugSeed) ~= "boolean" then return false, "开局模式无效" end
-        return true, { debugSeed = params.debugSeed }
-    end },
-    SetDebugSpeed = { method = "SetDebugSpeed", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugSpeed },
-    DebugEnsureGroup = { method = "DebugEnsureGroup", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugGroup },
-    DebugAddPrep = { method = "DebugAddPrep", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugPrep },
-    DebugFinishAlbum = { method = "DebugFinishAlbum", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
-    DebugSkipTraining = { method = "DebugSkipTraining", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
-    DebugAddCash = { method = "DebugAddCash", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugCash },
-    DebugFinishMusicVideo = { method = "DebugFinishMusicVideo", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
-    DebugFinishSongProduction = { method = "DebugFinishSongProduction", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
-    DebugSetCompanyLevel = { method = "DebugSetCompanyLevel", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugLevel },
-    DebugMaxEverything = { method = "DebugMaxEverything", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
-    DebugSettleShow = { method = "DebugSettleShow", localAllowed = true, remoteAllowed = true, normalize = function(params)
-        if type(params) ~= "table" then return false, "参数格式错误" end
-        local out = {}
-        if params.programId ~= nil then
-            local program = BoundedString(params.programId, 32)
-            if not program or program == "" then return false, "节目无效" end
-            out.programId = program
-        end
-        if params.showId ~= nil then
-            local ok, showId = Id(params.showId, "舞台", true)
-            if not ok then return false, showId end
-            out.showId = showId
-        end
-        if not out.programId and not out.showId then
-            return false, "请选择舞台"
-        end
-        return true, out
-    end },
+    -- 调试命令：测试期放行在线提交；正式运营时将 DEBUG_COMMANDS_ONLINE 改回 false，
+    -- 调试命令恢复仅本地开发网关可用，正式服务器绝不接受客户端提交。
+    BootstrapNewGame = { method = "BootstrapNewGame", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeBootstrap },
+    SetDebugSpeed = { method = "SetDebugSpeed", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeDebugSpeed },
+    DebugEnsureGroup = { method = "DebugEnsureGroup", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeDebugGroup },
+    DebugAddPrep = { method = "DebugAddPrep", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeDebugPrep },
+    DebugFinishAlbum = { method = "DebugFinishAlbum", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeEmpty },
+    DebugSkipTraining = { method = "DebugSkipTraining", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeEmpty },
+    DebugAddCash = { method = "DebugAddCash", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeDebugCash },
+    DebugAddDecorGift = { method = "DebugAddDecorGift", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeDebugDecorGift },
+    DebugFinishMusicVideo = { method = "DebugFinishMusicVideo", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeEmpty },
+    DebugFinishSongProduction = { method = "DebugFinishSongProduction", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeEmpty },
+    DebugSetCompanyLevel = { method = "DebugSetCompanyLevel", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeDebugLevel },
+    DebugMaxEverything = { method = "DebugMaxEverything", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeEmpty },
 
     StartAudition = { method = "StartAudition", localAllowed = true, remoteAllowed = true, normalize = NormalizeAudition },
     SignTrainee = { method = "SignTrainee", localAllowed = true, remoteAllowed = true, normalize = NormalizeCard },
     EndAudition = { method = "EndAudition", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
-    ExchangeStarlight = { method = "ExchangeStarlight", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    ExchangeStarlight = { method = "ExchangeStarlight", localAllowed = true, remoteAllowed = true, normalize = NormalizeExchangeStarlight },
     UpdateIdolAppearance = { method = "UpdateIdolAppearance", localAllowed = true, remoteAllowed = true, normalize = function(params)
         if type(params) ~= "table" then return false, "参数格式错误" end
         local ok, idolId = Id(params.idolId, "成员", true)
         if not ok then return false, idolId end
         if type(params.appearance) ~= "table" then return false, "外形数据无效" end
-        return true, { idolId = idolId, appearance = params.appearance }
+        local count = 0
+        for key, value in pairs(params.appearance) do
+            if type(key) ~= "string" or #key > 32 then return false, "外形数据无效" end
+            if type(value) ~= "string" and type(value) ~= "number" and type(value) ~= "table" then
+                return false, "外形数据无效"
+            end
+            count = count + 1
+            if count > 32 then return false, "外形数据过多" end
+            if type(value) == "table" then
+                local colorCount = 0
+                for index, component in pairs(value) do
+                    if type(index) ~= "number" or index < 1 or index > 4
+                        or type(component) ~= "number" then
+                        return false, "外形颜色数据无效"
+                    end
+                    colorCount = colorCount + 1
+                end
+                if colorCount > 4 then return false, "外形颜色数据无效" end
+            end
+        end
+        -- changedCategories：本次修改过的部位（可选，用于换装收费）
+        local changedCategories = nil
+        if params.changedCategories ~= nil then
+            if type(params.changedCategories) ~= "table" then return false, "更换部位数据无效" end
+            changedCategories = {}
+            for _, categoryId in ipairs(params.changedCategories) do
+                if type(categoryId) ~= "string" or #categoryId > 32 then return false, "更换部位数据无效" end
+                table.insert(changedCategories, categoryId)
+            end
+        end
+        return true, { idolId = idolId, appearance = params.appearance, changedCategories = changedCategories }
     end },
     FireTrainee = { method = "FireTrainee", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("idolId", "成员") },
 
@@ -765,16 +831,7 @@ local COMMANDS = {
     end },
     CreateReleasePlan = { method = "CreateReleasePlan", localAllowed = true, remoteAllowed = true, normalize = NormalizeReleasePlan },
     CancelReleasePlan = { method = "CancelReleasePlan", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
-    PublishRelease = { method = "PublishRelease", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
-    BookShow = { method = "BookShow", localAllowed = true, remoteAllowed = true, normalize = NormalizeBookShow },
-    CancelBooking = { method = "CancelBooking", localAllowed = true, remoteAllowed = true, normalize = function(params)
-        if type(params) ~= "table" then return false, "参数格式错误" end
-        local releaseOk, releaseId = Id(params.releaseId, "发行计划", true)
-        if not releaseOk then return false, releaseId end
-        local bookingOk, bookingId = Id(params.bookingId or params.showId, "报名", true)
-        if not bookingOk then return false, bookingId end
-        return true, { releaseId = releaseId, bookingId = bookingId }
-    end },
+    PublishRelease = { method = "PublishRelease", localAllowed = true, remoteAllowed = true, normalize = NormalizePublishRelease },
     EndPromoWindow = { method = "EndPromoWindow", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
     CloseRelease = { method = "CloseRelease", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("releaseId", "发行计划") },
     BookActivity = { method = "BookActivity", localAllowed = true, remoteAllowed = true, normalize = function(params)
@@ -790,21 +847,6 @@ local COMMANDS = {
             if not idolsOk then return false, idolIds end
             out.idolIds = idolIds
         end
-        if params.weekday ~= nil then
-            local dayOk, weekday = Number(params.weekday, "星期", 0, 6, true)
-            if not dayOk then return false, weekday end
-            out.weekday = math.floor(weekday)
-        end
-        if params.slotId ~= nil then
-            local slot = BoundedString(params.slotId, 16)
-            if not slot then return false, "时段无效" end
-            out.slotId = slot
-        end
-        if params.weekOffset ~= nil then
-            local weekOk, weekOffset = Number(params.weekOffset, "周偏移", 0, 2, true)
-            if not weekOk then return false, weekOffset end
-            out.weekOffset = math.floor(weekOffset)
-        end
         if params.startAt ~= nil then
             local startOk, startAt = Number(params.startAt, "开始时间", 1, 4102444800, true)
             if not startOk then return false, startAt end
@@ -813,6 +855,9 @@ local COMMANDS = {
         return true, out
     end },
     CancelActivity = { method = "CancelActivity", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("scheduleId", "活动") },
+    -- 回归期舞台节目表：报名 / 取消报名
+    BookShow = { method = "BookShow", localAllowed = true, remoteAllowed = true, normalize = NormalizeShowBooking },
+    CancelBooking = { method = "CancelBooking", localAllowed = true, remoteAllowed = true, normalize = NormalizeShowBooking },
 
     PlaceMembersInRoom = { method = "PlaceMembersInRoom", localAllowed = true, remoteAllowed = true, normalize = NormalizePlaceMembers },
     StartPractice = { method = "StartPractice", localAllowed = true, remoteAllowed = true, normalize = NormalizePractice },
@@ -823,6 +868,7 @@ local COMMANDS = {
     UpgradeRoom = { method = "UpgradeRoom", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("roomId", "房间") },
     PlaceDecor = { method = "PlaceDecor", localAllowed = true, remoteAllowed = true, normalize = NormalizePlaceDecor },
     RemoveDecor = { method = "RemoveDecor", localAllowed = true, remoteAllowed = true, normalize = NormalizeRemoveDecor },
+    ClaimDecorGift = { method = "ClaimDecorGift", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
     HireTeacher = { method = "HireTeacher", localAllowed = true, remoteAllowed = true, normalize = NormalizeHireTeacher },
     AssignTeacher = { method = "AssignTeacher", localAllowed = true, remoteAllowed = true, normalize = NormalizeTeacherAssignment },
 
@@ -838,11 +884,20 @@ local COMMANDS = {
     StartSongProduction = { method = "StartSongProduction", localAllowed = true, remoteAllowed = true, normalize = NormalizeSongProduction },
     StartRecording = { method = "StartRecording", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
     StartMusicVideo = { method = "StartMusicVideo", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
+    DeleteSong = { method = "DeleteSong", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("songId", "歌曲") },
 
     -- 加速道具（加速券）：挂机任务加速 + 调试发放（不支持资金购买）
     UseSpeedUpItems = { method = "UseSpeedUpItems", localAllowed = true, remoteAllowed = true, normalize = NormalizeUseSpeedUpItems },
-    DebugAddSpeedUpItems = { method = "DebugAddSpeedUpItems", localAllowed = true, remoteAllowed = true, normalize = NormalizeDebugSpeedUpItems },
+    DebugAddSpeedUpItems = { method = "DebugAddSpeedUpItems", localAllowed = true, remoteAllowed = DEBUG_COMMANDS_ONLINE, normalize = NormalizeDebugSpeedUpItems },
+
+    -- 看广告福利：记录广告 + 领取奖励（每日档位 / 永久节点 / 每日星光或加速券）
+    RecordWelfareAd = { method = "RecordWelfareAd", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    ClaimWelfareReward = { method = "ClaimWelfareReward", localAllowed = true, remoteAllowed = true, normalize = NormalizeWelfareClaim },
 }
+
+function CompanyProtocol.IsValidRequestId(requestId)
+    return IsSafeRequestId(requestId)
+end
 
 function CompanyProtocol.RegisterServerEvents()
     for _, eventName in ipairs(CompanyProtocol.SERVER_EVENTS) do

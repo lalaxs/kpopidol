@@ -324,7 +324,13 @@ function StaffService.ProduceDailyTag(sim, payload)
 
     Shared.PushNotice(sim.state, string.format("今日词条：%s 产出【%s/%s】", staff.name, axis, picked.name))
     sim:_SyncLegacyViews()
-    return Shared.Ok("词条已产出", { axis = axis, tag = result })
+    -- 返回权威的当日已用次数/上限，供客户端即时刷新按钮次数与飘字
+    return Shared.Ok("已产出词条【" .. tostring(result.name) .. "】", {
+        axis = axis,
+        tag = result,
+        dailyTagUsed = staff.dailyTagUsed,
+        dailyTagLimit = limit,
+    })
 end
 
 function StaffService.AdvanceResearch(sim, hours)

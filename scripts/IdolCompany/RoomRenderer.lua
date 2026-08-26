@@ -55,8 +55,10 @@ local function SubmitRoomActor(actor, actorSimulation, activityX, activityY, act
     local personX = activityX + activityWidth * actor.x
     local groundY = activityY + activityHeight * actor.y
     local scale = roomHeight / 620 * (0.52 + actor.y * 0.14) * 0.8
+    local visualLiftPixels = activityHeight * (actor.visualHeight or 0)
     characterRenderer:Submit(actor, personX, groundY, scale, actorSimulation:GetAnimationTime(actor),
-        roomX, roomY, roomWidth, roomHeight, roomHeight)
+        roomX, roomY, roomWidth, roomHeight, roomHeight, nil,
+        visualLiftPixels, actor.squashX or 1, actor.squashY or 1)
 end
 
 local function RoomKind(roomId)

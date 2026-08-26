@@ -101,8 +101,11 @@ function AlbumService.CreateAlbum(sim, payload)
     local title = tostring(payload.title or ""):gsub("^%s+", ""):gsub("%s+$", "")
     if title == "" then title = titleSong.title end
 
-    local makeFee = typeDef.makeFee or 0
-    local makeHours = typeDef.makeHours or 0
+    -- 专辑制作档位：高档位费用与耗时更高，但给专辑销量加成（回归期销量 ×(1+salesBonus)）
+    -- 选择规模本身不收费，费用全部来自档位（按规模区分）
+    local tier = Catalogs.AlbumTier(payload.tier)
+    local makeFee = Catalogs.AlbumTierFee(tier.id, typeDef.id)
+    local makeHours = (typeDef.makeHours or 0) + (tier.hours or 0)
     if sim.state.resources.cash < makeFee then
         return Shared.Fail("资金不足，制作专辑需要 " .. makeFee)
     end
@@ -118,6 +121,8 @@ function AlbumService.CreateAlbum(sim, payload)
         state = assembling and "assembling" or "library",
         makeFee = makeFee,
         makeHours = makeHours,
+        makeTier = tier.id,
+        makeTierMul = 1 + (tier.salesBonus or 0),
         assembleEndsAt = assembling and (sim.state.now + makeHours * Time.HOUR) or nil,
         -- 原始计划时长与累计加速量：加速不改变总时长，进度按已消耗+加速量计算
         assembleStartedAt = assembling and sim.state.now or nil,
@@ -128,8 +133,14 @@ function AlbumService.CreateAlbum(sim, payload)
     BindSongs(sim, album)
     sim.state.albums[album.id] = album
     Shared.PushNotice(sim.state, assembling
-        and string.format("开始制作专辑《%s》· %s · %s", album.title, group.name, Time.FormatHours(makeHours))
-        or string.format("已制作专辑《%s》· 指定给 %s · 已入库", album.title, group.name))
+        and string.format("开始制作专辑《%s》· %s · %s · %s制作", album.title, group.name, Time.FormatHours(makeHours), tier.label)
+        or string.format("已制作专辑《%s》· 指定给 %s · %s制作 · 已入库", album.title, group.name, tier.label))
+    -- 无制作耗时的专辑立即入库：同样视为「制作完成」发放公司经验
+    if not assembling then
+        local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+        CompanyGrowthService.AddExp(sim, Catalogs.COMPANY_EXP_SOURCES.album_made or 80,
+            "制作专辑《" .. tostring(album.title or "未命名") .. "》")
+    end
     sim:_SyncLegacyViews()
     return Shared.Ok(assembling and "专辑制作中" or "专辑已入库", album)
 end
@@ -141,6 +152,10 @@ function AlbumService.AdvanceAssembling(sim)
             album.state = "library"
             album.assembleEndsAt = nil
             Shared.PushNotice(state, string.format("专辑《%s》制作完成，已入库", album.title or "未命名"))
+            -- 公司经验：专辑制作完成入库
+            local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+            CompanyGrowthService.AddExp(sim, Catalogs.COMPANY_EXP_SOURCES.album_made or 80,
+                "制作专辑《" .. tostring(album.title or "未命名") .. "》")
         end
     end
 end
@@ -274,6 +289,10 @@ function AlbumService.CreateReleasePlan(sim, payload)
     if album.state == "assembling" then
         album.state = "library"
         album.assembleEndsAt = nil
+        -- 兼容路径直接入库：视为「制作完成」发放公司经验
+        local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+        CompanyGrowthService.AddExp(sim, Catalogs.COMPANY_EXP_SOURCES.album_made or 80,
+            "制作专辑《" .. tostring(album.title or "未命名") .. "》")
     end
     return AlbumService.StartAlbumRelease(sim, {
         albumId = album.id,

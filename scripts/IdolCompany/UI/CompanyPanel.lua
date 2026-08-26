@@ -61,11 +61,10 @@ function M2Pages.OpenCompanyPanel(ctx)
         modalSize = "sm",
         body = function()
             local parts = rating.parts or {}
-            local partTotal = math.max(1, (parts.fans or 0) + (parts.promo or 0) + (parts.stage or 0))
+            local partTotal = math.max(1, (parts.fans or 0) + (parts.promo or 0))
             local partDefs = {
                 { id = "fans", label = "粉丝", value = parts.fans or 0 },
                 { id = "promo", label = "回归", value = parts.promo or 0 },
-                { id = "stage", label = "舞台", value = parts.stage or 0 },
             }
             local history = rating.history or {}
             local historyTail = {}
@@ -112,7 +111,7 @@ function M2Pages.OpenCompanyPanel(ctx)
                                 borderColor = COLORS.line, borderWidth = 1,
                             },
                             UI.Label {
-                                text = "通过活动 / 打歌 / 回归获得公司经验，提升等级可解锁更多上限。",
+                                text = "通过练习 / 休息 / 制作 / 活动 / 回归获得公司经验，提升等级可解锁更多上限。",
                                 fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
                             },
                         },
@@ -220,7 +219,7 @@ function M2Pages.OpenCompanyPanel(ctx)
                                 label = "员工工位",
                                 value = string.format("%d 席", (cap.staffSlots or 1)),
                                 unlocked = true,
-                                next = "办公室升级最多拓展至 10 席",
+                                next = "办公室升级最多拓展至 20 席",
                             }),
                             UnlockRow(UI, COLORS, {
                                 label = "高潜试镜",
@@ -274,14 +273,7 @@ function M2Pages.OpenCompanyPanel(ctx)
                 },
             }
         end,
-        footer = function(close)
-            return UI.Button {
-                text = "关闭",
-                variant = "secondary",
-                width = "100%",
-                onClick = close,
-            }
-        end,
+        -- 关闭走右上角 X，不再提供 footer 关闭按钮
     })
 end
 

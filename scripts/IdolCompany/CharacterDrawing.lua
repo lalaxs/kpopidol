@@ -21,19 +21,21 @@ CharacterDrawing.FillRect = FillRect
 CharacterDrawing.Text = Text
 CharacterDrawing.DrawBlockBody = DrawBlockBody
 
-function CharacterDrawing.DrawCharacter(ctx, config, x, baseY, scale, pose, skinColor, elapsed, liftAmount)
+function CharacterDrawing.DrawCharacter(ctx, config, x, baseY, scale, pose, skinColor, elapsed, liftAmount, visual)
+    visual = visual or {}
     local lift = liftAmount or 0
-    if lift > 0 then
-        local liftPixels = 28 * lift
-        nvgSave(ctx)
-        nvgTranslate(ctx, x, baseY - liftPixels)
-        nvgRotate(ctx, math.sin((elapsed or 0) * 5.0) * 0.035 * lift)
-        nvgTranslate(ctx, -x, -baseY)
-        DrawBlockBody(ctx, config, x, baseY, scale * (1 + 0.05 * lift), skinColor, pose)
-        nvgRestore(ctx)
-    else
-        DrawBlockBody(ctx, config, x, baseY, scale, skinColor, pose)
-    end
+    local liftPixels = (visual.liftPixels or 0) + 28 * lift
+    local scaleX = visual.scaleX or (1 + 0.05 * lift)
+    local scaleY = visual.scaleY or (1 + 0.05 * lift)
+    local rotation = visual.rotation or (math.sin((elapsed or 0) * 5.0) * 0.035 * lift)
+    nvgSave(ctx)
+    nvgTranslate(ctx, 0, -liftPixels)
+    nvgTranslate(ctx, x, baseY)
+    nvgRotate(ctx, rotation)
+    nvgScale(ctx, scaleX, scaleY)
+    nvgTranslate(ctx, -x, -baseY)
+    DrawBlockBody(ctx, config, x, baseY, scale, skinColor, pose)
+    nvgRestore(ctx)
 end
 
 function CharacterDrawing.DrawAvatar(ctx, config, centerX, centerY, diameter, maskColor, maskPadding, skinColor, pose)

@@ -19,6 +19,7 @@ local MathUtil = require("IdolCompany.Core.MathUtil")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Schema = require("IdolCompany.Data.Schema")
 local Shared = require("IdolCompany.Domain.Shared")
+local NetizenNames = require("IdolCompany.Domain.NetizenNames")
 
 local WeiboService = {}
 
@@ -37,6 +38,29 @@ local HOT_AGE_STAGES = {
 }
 local MAX_COMMENTS = 20      -- 单条微博评论区上限
 local MAX_POSTS = 500        -- 微博流保护性上限（实际不限制：正常游玩不会触到，仅防御极端数据膨胀）
+-- 评论区持久化窗口见 Schema.TrimWeiboCommentsForSave（仅最近 30 帖保留评论，更旧的可确定性重建）
+
+-- ===== 确定性随机源（讨论串生成专用） =====
+-- 同一热搜的讨论串要求任何会话打开都一致：用基于条目稳定标识的 LCG 替代全局随机。
+-- 接口与 math.random 完全兼容：rng() → [0,1)；rng(n) → [1,n]；rng(a,b) → [a,b]。
+local DeterministicRng = {}
+DeterministicRng.__index = DeterministicRng
+function DeterministicRng.New(seedStr)
+    local state = 0
+    seedStr = tostring(seedStr or "")
+    for i = 1, #seedStr do
+        state = (state * 33 + string.byte(seedStr, i)) % 2147483647
+    end
+    if state == 0 then state = 123456789 end
+    return setmetatable({ _state = state }, DeterministicRng)
+end
+function DeterministicRng:__call(a, b)
+    self._state = (self._state * 1103515245 + 12345) % 2147483647
+    local u = self._state / 2147483647
+    if a == nil then return u end
+    if b == nil then return math.floor(u * a) + 1 end
+    return math.floor(u * (b - a + 1)) + a
+end
 
 -- 个人趋势对心情的影响（每 10 分钟结算一次，SettleTrendEffects 与 tips 展示共用）
 local TREND_MOOD_PER_TICK = {
@@ -44,34 +68,31 @@ local TREND_MOOD_PER_TICK = {
     bad = -0.6,  -- 坏趋势：心情 -0.6 / 10分钟（-3.6 / 小时）
 }
 
-local function EnsureDefaultHotTopics(board)
-    if board.defaultHotInitialized then return end
-    board.defaultHotInitialized = true
-    local presets = {}
-    for _, preset in ipairs(Catalogs.WEIBO_DEFAULT_HOT_TOPICS or {}) do
-        table.insert(presets, preset)
+-- 清理旧档/缓存中残留的默认热搜假数据（source == "default"），
+-- 热搜榜只保留真实玩家事件构成的条目。
+local function PurgeDefaultHotTopics(wb)
+    if wb.defaultHotPurged then return end
+    wb.defaultHotPurged = true
+    if type(wb.hot) ~= "table" then return end
+    local list = {}
+    local removed = 0
+    for _, item in ipairs(wb.hot) do
+        if tostring(item.source or "") == "default" then
+            removed = removed + 1
+        else
+            table.insert(list, item)
+        end
     end
-    local targetCount = math.min(3, #presets)
-    for index = #presets, 2, -1 do
-        local swap = math.random(1, index)
-        presets[index], presets[swap] = presets[swap], presets[index]
-    end
-    for index = 1, targetCount do
-        local preset = presets[index]
-        WeiboService.ApplyHotEntry(board, {
-            text = preset.text,
-            heat = preset.heat,
-            source = "default",
-            at = 0,
-            detail = preset.detail,
-        })
+    if removed > 0 then
+        wb.hot = list
+        print("[WEIBO] 已清理残留的默认热搜假数据 " .. tostring(removed) .. " 条。")
     end
 end
 
 function WeiboService.InitializeDefaultHot(board)
     board = board or { entries = {}, _seq = 0 }
     board.entries = board.entries or board.hot or {}
-    EnsureDefaultHotTopics(board)
+    PurgeDefaultHotTopics(board)
     return board
 end
 
@@ -81,13 +102,19 @@ local function EnsureState(sim)
             hot = {},
             posts = {},
             _seq = 0,
+            _trendAcc = 0,
+            _postAcc = 0,
+            trendSettlementAt = tonumber(sim.state.now) or 0,
         }
     end
     local wb = sim.state.weibo
     wb.hot = wb.hot or {}
     wb.posts = wb.posts or {}
     wb._seq = tonumber(wb._seq) or 0
-    EnsureDefaultHotTopics(wb)
+    wb._trendAcc = tonumber(wb._trendAcc) or 0
+    wb._postAcc = tonumber(wb._postAcc) or 0
+    wb.trendSettlementAt = tonumber(wb.trendSettlementAt) or tonumber(sim.state.now) or 0
+    PurgeDefaultHotTopics(wb)
     return wb
 end
 
@@ -111,7 +138,21 @@ local function Fill(template, vars)
 end
 
 local function NetizenName()
-    return Pick(Catalogs.WEIBO_NETIZENS)
+    return NetizenNames.Generate()
+end
+
+local function HotEntryKey(entry)
+    if entry.eventKey and entry.eventKey ~= "" then return tostring(entry.eventKey) end
+    return table.concat({
+        tostring(entry.ownerId or "local"),
+        tostring(entry.source or "event"),
+        tostring(entry.groupId or ""),
+        tostring(entry.releaseId or ""),
+        tostring(entry.songId or ""),
+        tostring(entry.targetType or ""),
+        tostring(entry.targetId or ""),
+        tostring(entry.text or ""),
+    }, "|")
 end
 
 local function NextHotId(board)
@@ -134,10 +175,19 @@ local function InsertPost(sim, kind, text, group, opts)
     local post = {
         id = Id.Next("wbpost"),
         kind = kind,
+        source = opts.source or kind,
+        ownerId = sim.ownerId or "local",
         groupId = group.id,
         groupName = group.name,
         albumTitle = opts.albumTitle,
         releaseId = opts.releaseId,
+        songId = opts.songId,
+        songTitle = opts.songTitle,
+        showName = opts.showName,
+        magazineName = opts.magazineName,
+        groupStyle = opts.groupStyle or group.groupStyle,
+        tone = opts.tone,
+        feedback = opts.feedback,
         text = text .. " #" .. group.name .. "#",
         at = sim.state.now,
         likes = likes,
@@ -150,6 +200,9 @@ local function InsertPost(sim, kind, text, group, opts)
     while #wb.posts > MAX_POSTS do
         table.remove(wb.posts)
     end
+    -- 存档瘦身：仅最近 POST_COMMENTS_PERSIST 条微博保留评论区，更旧的清空
+    -- （玩家打开旧帖时 EnsurePostComments 会按需重新补齐，数据可确定性重建）
+    Schema.TrimWeiboCommentsForSave(wb)
     return post
 end
 
@@ -182,38 +235,40 @@ end
 --   好趋势下（逆风黑）：赞少、被踩很多（粉丝团建）
 --   中性：赞中等、踩少量
 -- 中性评论：不参与舆论反差，赞踩温和
-local function RollCommentLikes(base, tone, trendTone)
-    local rnd = math.random()
+---@param rndFn function? math.random 兼容随机源（nil 用全局 math.random；讨论串生成传确定性 RNG）
+local function RollCommentLikes(base, tone, trendTone, rndFn)
+    local rnd = rndFn or math.random
+    local u = rnd()
     local likes, dislikes
     if tone == "praise" then
         if trendTone == "bad" then
-            likes = base * (0.8 + rnd * 0.6)          -- 逆风力挺：粉丝点赞也多
-            dislikes = base * (0.8 + math.random() * 1.2) -- 被踩很多
+            likes = base * (0.8 + u * 0.6)          -- 逆风力挺：粉丝点赞也多
+            dislikes = base * (0.8 + rnd() * 1.2) -- 被踩很多
         elseif trendTone == "good" then
-            likes = base * (1.1 + rnd * 0.7)
-            if math.random() < 0.3 then
-                dislikes = base * (0.8 + math.random() * 0.8) -- 无脑夸被踩
+            likes = base * (1.1 + u * 0.7)
+            if rnd() < 0.3 then
+                dislikes = base * (0.8 + rnd() * 0.8) -- 无脑夸被踩
             else
-                dislikes = base * math.random() * 0.2
+                dislikes = base * rnd() * 0.2
             end
         else
-            likes = base * (0.8 + rnd * 0.6)
-            dislikes = base * math.random() * 0.2
+            likes = base * (0.8 + u * 0.6)
+            dislikes = base * rnd() * 0.2
         end
     elseif tone == "critic" then
         if trendTone == "bad" then
-            likes = base * (1.2 + rnd * 0.8)          -- 顺势差评：赞多
-            dislikes = base * math.random() * 0.3      -- 踩少
+            likes = base * (1.2 + u * 0.8)          -- 顺势差评：赞多
+            dislikes = base * rnd() * 0.3      -- 踩少
         elseif trendTone == "good" then
-            likes = base * (0.4 + rnd * 0.4)          -- 逆风黑：赞少
-            dislikes = base * (0.6 + math.random() * 1.0) -- 被踩很多
+            likes = base * (0.4 + u * 0.4)          -- 逆风黑：赞少
+            dislikes = base * (0.6 + rnd() * 1.0) -- 被踩很多
         else
-            likes = base * (0.8 + rnd * 0.6)
-            dislikes = base * (0.3 + math.random() * 0.4)
+            likes = base * (0.8 + u * 0.6)
+            dislikes = base * (0.3 + rnd() * 0.4)
         end
     else
-        likes = base * (0.6 + rnd * 0.6)
-        dislikes = base * math.random() * 0.25
+        likes = base * (0.6 + u * 0.6)
+        dislikes = base * rnd() * 0.25
     end
     return MathUtil.Round(math.max(10, likes)), MathUtil.Round(math.max(0, dislikes))
 end
@@ -242,6 +297,7 @@ local function MakeComment(poolKey, vars, tone, topic, idolId, songId, likeBase,
         topic = topic or "general",
         idolId = idolId,
         songId = songId,
+        feedback = vars and vars.feedback,
     }
 end
 
@@ -257,12 +313,22 @@ local function AppendComments(post, comments, now)
     end
 end
 
---- 按热度降序返回热搜榜，附带 rank 序号
+function WeiboService.GetActiveTrendEntries(sim)
+    if sim._hotBoardProvider then
+        return sim._hotBoardProvider() or {}
+    end
+    return EnsureState(sim).hot or {}
+end
+
+--- 按热度降序返回热搜榜，附带 rank 序号。
+-- 返回条目为浅拷贝（rank 只写在副本上），避免展示层字段污染持久化 state。
 function WeiboService.GetHotSearch(sim)
     local wb = EnsureState(sim)
     local list = {}
     for _, item in ipairs(wb.hot or {}) do
-        table.insert(list, item)
+        local copy = {}
+        for key, value in pairs(item) do copy[key] = value end
+        table.insert(list, copy)
     end
     table.sort(list, function(a, b)
         local ha, hb = tonumber(a.heat) or 0, tonumber(b.heat) or 0
@@ -281,7 +347,7 @@ function WeiboService.GetPosts(sim)
     return wb.posts or {}
 end
 
---- 某组合/某回归相关的微博热搜热度合计（SNS 热度评分轴数据源）。
+--- 某组合/某回归相关的趋势热度合计（趋势热度评分轴数据源）。
 --- 匹配组合维（出道/回归/舞台热搜、成员趋势等）与回归维（专辑/主打话题）。
 function WeiboService.GroupHotHeat(sim, groupId, releaseId)
     local wb = EnsureState(sim)
@@ -298,17 +364,27 @@ end
 --- 按发行计划定位对应微博
 function WeiboService.FindPostByRelease(sim, releaseId)
     local wb = EnsureState(sim)
+    local fallback
     for _, post in ipairs(wb.posts or {}) do
-        if post.releaseId == releaseId then return post end
+        if post.releaseId == releaseId then
+            if post.kind == "debut" or post.kind == "comeback" then
+                return post
+            end
+            fallback = fallback or post
+        end
     end
-    return nil
+    return fallback
 end
 
 --- 查询某偶像当前在榜的个人趋势（心情变化来源，供档案弹窗感叹号 tips 使用）
 function WeiboService.GetIdolTrends(sim, idolId)
     local wb = EnsureState(sim)
+    local source = wb.hot or {}
+    if sim._hotBoardProvider then
+        source = sim._hotBoardProvider() or {}
+    end
     local trends = {}
-    for _, item in ipairs(wb.hot or {}) do
+    for _, item in ipairs(source) do
         if item.targetType == "idol" and item.targetId == idolId
             and (item.tone == "good" or item.tone == "bad") then
             table.insert(trends, {
@@ -324,48 +400,297 @@ function WeiboService.GetIdolTrends(sim, idolId)
     return trends
 end
 
---- 热搜话题讨论：热搜点击后展示的网友讨论（至少 10 条）。
---- 事件热搜带 topicComments 时用其专属讨论；否则用通用评论池生成。
-function WeiboService.EnsureTopicThread(sim, item)
-    if not item then return {} end
-    if type(item.thread) == "table" and #item.thread > 0 then return item.thread end
-    local pool = item.topicComments
-    if type(pool) ~= "table" or #pool == 0 then
-        pool = (Catalogs.WEIBO_COMMENTS or {}).general or {}
+--- 热搜话题讨论串参数：约 20 条，60% 主角向 / 40% 团体歌曲向。
+local TOPIC_THREAD_COUNT = 20
+local TOPIC_LEAD_RATIO = 0.6
+-- 讨论串缓存版本号：生成逻辑升级后（如评论池/计划调整），旧缓存自动失效重建
+local TOPIC_THREAD_VERSION = 4
+
+-- 角色 → 赞踩基调（配合 RollCommentLikes 与热搜 tone 形成真实舆论反差）
+local TOPIC_ROLE_TONE = {
+    fan_control = "praise",
+    fan_praise = "praise",
+    fan_defend = "praise",
+    fan_staff = "praise",
+    fan_mom = "praise",
+    passerby = "praise",
+    passerby_curious = "neutral",
+    passerby_roast = "critic",
+    hater = "critic",
+    fan_doubter = "critic",
+    pundit = "neutral",
+    fun = "neutral",
+    anti_hot = "neutral",
+    marketing = "neutral",
+    song_review = "neutral",
+    song_dims = "neutral",
+    emergence = "neutral",
+    group_style = "neutral",
+    trait_focus = "neutral",
+}
+
+-- 角色 → 昵称风格（名字与身份匹配，但每次随机抽取，不绑定固定账号）
+local TOPIC_NAME_STYLE = {
+    fan_control = "fan", fan_praise = "fan", fan_defend = "fan", fan_doubter = "fan",
+    fan_staff = "fan", fan_mom = "fan",
+    passerby = "passerby", passerby_curious = "passerby", passerby_roast = "passerby",
+    hater = "hater", pundit = "pundit", fun = "fun", anti_hot = "anti", marketing = "marketing",
+    song_review = "passerby", song_dims = "passerby", emergence = "passerby", group_style = "passerby", trait_focus = "passerby",
+}
+
+-- 会话级昵称近期去重已由 NetizenNames 模块统一维护（见 NetizenNames.lua）
+
+--- 按角色风格抽昵称（名字与身份匹配，但每次随机，不绑定固定账号）
+---@param rnd function math.random 兼容随机源（nil 用全局）
+local function TopicNetizenName(role, rnd)
+    local style = TOPIC_NAME_STYLE[role] or "passerby"
+    return NetizenNames.GenerateForStyle(style, rnd)
+end
+
+--- 按权重抽取一个角色
+---@param rnd function math.random 兼容随机源（nil 用全局）
+local function WeightedRolePick(roles, rnd)
+    local total = 0
+    for _, r in ipairs(roles or {}) do
+        total = total + (tonumber(r.weight) or 1)
     end
-    local thread = {}
-    local want = math.min(10, #pool)
-    if want <= 0 then
-        item.thread = thread
-        return thread
+    if total <= 0 then return nil end
+    local rndFn = rnd or math.random
+    local roll = rndFn() * total
+    for _, r in ipairs(roles or {}) do
+        roll = roll - (tonumber(r.weight) or 1)
+        if roll <= 0 then return r.role end
     end
-    local used = {}
-    local guard = 0
-    -- 话题讨论点赞随热搜热度缩放：热度(万)×100 为基准，0.5~2 倍浮动
-    local heatBase = math.max(1, tonumber(item and item.heat) or 50) * 100
-    while #thread < want and guard < 60 do
-        guard = guard + 1
-        local line = pool[math.random(1, #pool)]
-        if line and not used[line] then
-            used[line] = true
-            local base = heatBase * (0.5 + math.random() * 1.5)
-            local likes, dislikes = RollCommentLikes(base, "neutral", nil)
-            table.insert(thread, {
-                author = NetizenName(),
-                text = line,
-                likes = likes,
-                dislikes = dislikes,
-                tone = "neutral",
-                topic = "general",
-            })
+    return roles[#roles].role
+end
+
+--- 模板占位符是否都有可用值（对象缺失的模板直接跳过，避免出现空书名号）
+local function TemplateReady(text, ctx)
+    for key in tostring(text):gmatch("%{(%w+)%}") do
+        local value = ctx[key]
+        if value == nil or value == "" then return false end
+    end
+    return true
+end
+
+--- 特殊角色动态池：song_review/emergence 按歌曲数值分档（需本地 song 数据，无则降级）；
+--- song_dims 按四维组合分档（优先用热搜持久化的 dimsPoolKeys）；
+--- group_style/trait_focus 已由 TopicContext 直接给出文本。
+---@param rnd function math.random 兼容随机源（nil 用全局；讨论串生成传确定性 RNG）
+local function RolePool(role, ctx, rnd)
+    if role == "song_review" then
+        if ctx.song == "" or ctx.qualityBand == "" then return nil end
+        return (Catalogs.WEIBO_SONG_REVIEW or {})[ctx.qualityBand]
+    end
+    if role == "song_dims" then
+        local keys = ctx.dimsPoolKeys
+        if ctx.song == "" or type(keys) ~= "table" or #keys == 0 then return nil end
+        return (Catalogs.WEIBO_SONG_DIMS_REVIEW or {})[keys[(rnd or math.random)(1, #keys)]]
+    end
+    if role == "emergence" then
+        if ctx.song == "" or ctx.emergenceBand == "" then return nil end
+        return (Catalogs.WEIBO_EMERGENCE_FEEDBACK or {})[ctx.emergenceBand]
+    end
+    return (Catalogs.WEIBO_TOPIC_ROLES or {})[role]
+end
+
+--- 热搜评论对象上下文：解析热搜条目的团体/主角成员/歌曲/专辑及数值反馈来源。
+--- 团名/歌名/专辑名/风格优先用条目持久化字段（默认热搜、跨服热搜不依赖本地 state）；
+--- 涌现与质量反馈需要本地 song（song.emergenceBonus / song.quality），无本地数据时置 -1 哨兵降级。
+---@param rnd function math.random 兼容随机源（nil 用全局；讨论串生成传确定性 RNG）
+local function TopicContext(sim, item, rnd)
+    local rndFn = rnd or math.random
+    local ctx = {
+        group = "", member = "", song = "", album = "",
+        style = "", focus = "",
+        qualityBand = "", emergenceBand = "",
+        dimsPoolKeys = {},
+    }
+    local state = sim and sim.state or {}
+    local group
+    if item.groupId then group = state.groups and state.groups[item.groupId] end
+    if not group and item.targetType == "group" and item.targetId then
+        group = state.groups and state.groups[item.targetId]
+    end
+    ctx.group = item.groupName or (group and group.name) or ""
+    local styleKey = item.groupStyle or (group and group.groupStyle) or "pure"
+    local stylePool = (Catalogs.WEIBO_GROUP_STYLE or {})[styleKey]
+    if stylePool and #stylePool > 0 then
+        ctx.style = stylePool[rndFn(1, #stylePool)]
+    end
+    local idol
+    if item.targetType == "idol" and item.targetId then
+        idol = state.idols and state.idols[item.targetId]
+    end
+    if idol then
+        ctx.member = idol.name or ""
+        local focusPool
+        if type(idol.traits) == "table" then
+            for _, traitId in ipairs(idol.traits) do
+                local pool = (Catalogs.WEIBO_TRAIT_FOCUS or {})[traitId]
+                if pool then focusPool = pool break end
+            end
+        end
+        if not focusPool then focusPool = { "状态是真的好" } end
+        ctx.focus = focusPool[rndFn(1, #focusPool)] or ""
+    elseif item.memberName then
+        ctx.member = item.memberName
+    end
+    local song
+    if item.songId then
+        song = state.songs and state.songs[item.songId]
+    elseif item.releaseId then
+        local release = state.releases and state.releases[item.releaseId]
+        if release and release.titleSongId then
+            song = state.songs and state.songs[release.titleSongId]
         end
     end
-    item.thread = thread
+    ctx.song = item.songTitle or (song and song.title) or ""
+    local feedback = item.feedback or {}
+    ctx.qualityBand = feedback.qualityBand or ""
+    ctx.emergenceBand = feedback.emergenceBand or ""
+    ctx.dimsPoolKeys = (type(feedback.dimsPoolKeys) == "table") and feedback.dimsPoolKeys or {}
+    if song then
+        ctx.qualityBand = ctx.qualityBand ~= "" and ctx.qualityBand or (tonumber(song.quality) or 0) >= 78 and "hot" or ((tonumber(song.quality) or 0) <= 56 and "weak" or "mid")
+        ctx.emergenceBand = ctx.emergenceBand ~= "" and ctx.emergenceBand or (tonumber(song.emergenceBonus) or 0) >= 15 and "high" or ((tonumber(song.emergenceBonus) or 0) >= 11 and "mid" or "miss")
+        if #ctx.dimsPoolKeys == 0 then
+            ctx.dimsPoolKeys = Catalogs.DimsFeedbackKeys(song.dims)
+        end
+    end
+    ctx.album = item.albumTitle or ""
+    if ctx.album == "" and item.releaseId then
+        local release = state.releases and state.releases[item.releaseId]
+        if release then ctx.album = release.title or "" end
+    end
+    return ctx
+end
+
+--- 热搜话题讨论：点击热搜后展示的网友讨论串。
+--- 按热搜类型评论构成计划生成约 20 条：60% 主角向（针对成员/团体），40% 团体/歌曲向
+--- 讨论串缓存 key：优先事件 key/id，伪条目（EnsurePostComments）按对象维度拼接
+local function ThreadCacheKey(item)
+    if item.eventKey and item.eventKey ~= "" then return "evt_" .. tostring(item.eventKey) end
+    if item.eventId and item.eventId ~= "" then return "evt_" .. tostring(item.eventId) end
+    if item.id then return "id_" .. tostring(item.id) end
+    return "obj_" .. table.concat({
+        tostring(item.kind or ""), tostring(item.source or ""),
+        tostring(item.groupId or ""), tostring(item.releaseId or ""),
+        tostring(item.songId or ""), tostring(item.targetType or ""),
+        tostring(item.targetId or ""),
+    }, "|")
+end
+
+--- （歌曲质量、涌现配方、团体风格、整体评价）；歌曲相关热搜注入涌现与质量反馈。
+function WeiboService.EnsureTopicThread(sim, item)
+    if not item then return {} end
+    -- 讨论串缓存本地化：存 state.weibo._threadCache（不入存档/共享快照，按需重建）。
+    -- 带版本号：生成逻辑升级时旧缓存自动失效重建。
+    local wb = EnsureState(sim)
+    wb._threadCache = wb._threadCache or {}
+    local cacheKey = ThreadCacheKey(item)
+    local cached = wb._threadCache[cacheKey]
+    if type(cached) == "table" and #cached > 0
+        and cached._version == TOPIC_THREAD_VERSION then
+        return cached
+    end
+    -- 确定性随机源：同一热搜（同 cacheKey）任何会话生成的讨论串完全一致
+    local rng = DeterministicRng.New(cacheKey)
+
+    -- 兼容：热搜自带纯文本讨论池（旧字段）时直接从中抽取
+    if type(item.topicComments) == "table" and #item.topicComments > 0 then
+        local thread = {}
+        local used = {}
+        local heatBase = math.max(1, tonumber(item.heat) or 50) * 100
+        local guard = 0
+        while #thread < TOPIC_THREAD_COUNT and guard < TOPIC_THREAD_COUNT * 8 do
+            guard = guard + 1
+            local line = item.topicComments[rng(1, #item.topicComments)]
+            if line and not used[line] then
+                used[line] = true
+                local base = heatBase * (0.5 + rng() * 1.5)
+                local likes, dislikes = RollCommentLikes(base, "neutral", item.tone, rng)
+                table.insert(thread, {
+                    author = TopicNetizenName(nil, rng),
+                    text = line,
+                    likes = likes,
+                    dislikes = dislikes,
+                    tone = "neutral",
+                    topic = "general",
+                })
+            end
+        end
+        thread._version = TOPIC_THREAD_VERSION
+        wb._threadCache[cacheKey] = thread
+        return thread
+    end
+
+    -- 事件类型选计划：kind 优先（默认热搜等显式指定），回退 source（提交时的事件来源）
+    local planKey = item.kind or item.source
+    local planName = (Catalogs.WEIBO_TOPIC_KIND_PLANS or {})[planKey] or "default"
+    local plan = (Catalogs.WEIBO_TOPIC_PLANS or {})[planName] or {}
+    local ctx = TopicContext(sim, item, rng)
+    local feedback = item.feedback or {}
+    ctx.style = ""
+    local styleKey = feedback.styleKey or item.groupStyle
+    local stylePool = (Catalogs.WEIBO_GROUP_STYLE or {})[styleKey]
+    if stylePool and #stylePool > 0 then
+        ctx.style = stylePool[rng(1, #stylePool)]
+    end
+    local thread = {}
+    local used = {}
+    local heatBase = math.max(1, tonumber(item.heat) or 50) * 100
+    local guard = 0
+    local made = 0
+    while made < TOPIC_THREAD_COUNT and guard < TOPIC_THREAD_COUNT * 8 do
+        guard = guard + 1
+        local side = rng() < TOPIC_LEAD_RATIO and plan.lead or plan.support
+        local role = WeightedRolePick(side, rng)
+        if not role then break end
+        local text
+        if role == "group_style" then
+            text = ctx.style
+        elseif role == "trait_focus" then
+            text = ctx.focus
+        else
+            local pool = RolePool(role, ctx, rng)
+            if not pool or #pool == 0 then
+                pool = (Catalogs.WEIBO_TOPIC_ROLES or {}).fun or {}
+            end
+            text = pool[rng(1, #pool)]
+        end
+        if text == nil or text == "" then
+            local fallback = (Catalogs.WEIBO_TOPIC_ROLES or {}).fun or {}
+            text = fallback[rng(1, #fallback)]
+        end
+        if text and not used[text] and TemplateReady(text, ctx) then
+            used[text] = true
+            text = Fill(text, {
+                group = ctx.group,
+                member = ctx.member,
+                song = ctx.song,
+                album = ctx.album,
+            })
+            local base = math.max(1, tonumber(item.heat) or 50) * 100
+            local tone = TOPIC_ROLE_TONE[role] or "neutral"
+            local likes, dislikes = RollCommentLikes(base, tone, item.tone, rng)
+            table.insert(thread, {
+                author = TopicNetizenName(role, rng),
+                text = text,
+                likes = likes,
+                dislikes = dislikes,
+                tone = tone,
+                topic = role,
+            })
+            made = made + 1
+        end
+    end
+    thread._version = TOPIC_THREAD_VERSION
+    wb._threadCache[cacheKey] = thread
     return thread
 end
 
 --- 微博评论区补足：确保至少 minCount 条评论（打开微博弹窗时调用）。
---- 不足时从通用评论池补生成，让弹窗评论数达到要求。
+--- 不足时复用热搜生态位引擎补齐（角色话术 + 涌现/歌曲反馈），不再用通用吃瓜池。
 function WeiboService.EnsurePostComments(sim, post, minCount)
     if not post then return end
     minCount = math.max(1, tonumber(minCount) or 10)
@@ -375,19 +700,55 @@ function WeiboService.EnsurePostComments(sim, post, minCount)
         post.comments = comments
     end
     if #comments >= minCount then return end
+    -- 构造伪热搜条目，复用生态位讨论串引擎（60% 主角向 / 40% 团体歌曲向）
+    local pseudoItem = {
+        kind = (post.kind == "show" and (post.source == "stage_low" and "stage_low" or "stage_high"))
+            or (post.kind == "magazine" and "magazine")
+            or (post.kind == "debut" and "debut")
+            or (post.kind == "comeback" and "comeback")
+            or "default",
+        source = post.source,
+        groupId = post.groupId,
+        releaseId = post.releaseId,
+        songId = post.songId,
+        groupName = post.groupName,
+        songTitle = post.songTitle,
+        albumTitle = post.albumTitle,
+        groupStyle = post.groupStyle,
+        memberName = post.memberName,
+        tone = post.tone or "good",
+        feedback = post.feedback,
+        heat = math.max(1, MathUtil.Round((post.likes or 6000) / 100)),
+    }
+    local thread = WeiboService.EnsureTopicThread(sim, pseudoItem)
+    -- 补足赞踩也用确定性随机源（基于帖子 id），同一帖子任何会话补齐结果一致
+    local rng = DeterministicRng.New("post_" .. tostring(post.id or post.kind or ""))
     local used = {}
     for _, c in ipairs(comments) do
         used[c.text] = true
     end
     local guard = 0
-    while #comments < minCount and guard < 60 do
+    for _, c in ipairs(thread) do
+        if #comments >= minCount then break end
         guard = guard + 1
-        local line = Pick((Catalogs.WEIBO_COMMENTS or {}).general or {})
-        if line and not used[line] then
-            used[line] = true
-            local comment = MakeComment("general", {}, "neutral", "general", nil, nil, post.likes)
-            comment.at = sim.state.now
-            table.insert(comments, comment)
+        if guard > 80 then break end
+        if c.text and not used[c.text] then
+            used[c.text] = true
+            local likes, dislikes = RollCommentLikes(
+                math.max(1, tonumber(post.likes) or 6000) * (0.05 + rng() * 0.45),
+                c.tone, post.tone, rng)
+            local postLikes = math.max(1, tonumber(post.likes) or 6000)
+            likes = math.min(postLikes * 0.65, math.max(postLikes * 0.02, likes))
+            table.insert(comments, {
+                id = Id.Next("wbcmt"),
+                author = c.author,
+                text = c.text,
+                likes = likes,
+                dislikes = dislikes,
+                tone = c.tone,
+                topic = c.topic,
+                at = sim.state.now,
+            })
         end
     end
     while #comments > MAX_COMMENTS do
@@ -397,7 +758,7 @@ end
 
 --- 向热搜榜提交一个事件候选（核心规则）。
 -- board：热搜容器，读取 board.hot（数组）
--- candidate：{ text, heat, source, at, groupId, releaseId, postId, ownerId?, detail? }
+-- candidate：{ text, heat, source, at, groupId, releaseId, ownerId?, detail? }
 -- 规则：
 --   1. 同一事件重复触发（同 source 且同 text）→ 刷新热度与时间，不新增词条
 --   2. 不同词条（同一玩家的其他团体 / 其他玩家的事件）→ 共存上榜，互不顶替
@@ -417,16 +778,29 @@ function WeiboService.ApplyHotEntry(board, candidate)
 
     -- 同一事件重复触发：刷新热度与时间，不新增词条
     for _, item in ipairs(entries) do
-        if item.source == source and item.text == text then
+        if HotEntryKey(item) == HotEntryKey(candidate) then
             item.heat = math.max(item.heat or 0, heat)
+            item.peakHeat = math.max(tonumber(item.peakHeat) or 0, heat)
             item.at = candidate.at
             item.groupId = candidate.groupId or item.groupId
             item.releaseId = candidate.releaseId or item.releaseId
-            item.postId = candidate.postId or item.postId
+            item.songId = candidate.songId or item.songId
+            item.kind = candidate.kind or item.kind
+            item.groupName = candidate.groupName or item.groupName
+            item.groupStyle = candidate.groupStyle or item.groupStyle
+            item.songTitle = candidate.songTitle or item.songTitle
+            item.albumTitle = candidate.albumTitle or item.albumTitle
+            item.memberName = candidate.memberName or item.memberName
             item.detail = candidate.detail or item.detail
             item.tone = candidate.tone or item.tone
             item.targetType = candidate.targetType or item.targetType
             item.targetId = candidate.targetId or item.targetId
+            item.ownerId = candidate.ownerId or item.ownerId
+            item.feedback = candidate.feedback or item.feedback
+            item.eventKey = candidate.eventKey or item.eventKey
+            item.eventId = candidate.eventId or item.eventId
+            item.activeSince = math.min(tonumber(item.activeSince) or tonumber(item.at) or candidate.at or 0,
+                tonumber(candidate.activeSince) or tonumber(candidate.at) or 0)
             WeiboService.SortAndTrim(entries)
             return item
         end
@@ -436,19 +810,29 @@ function WeiboService.ApplyHotEntry(board, candidate)
     if heat < HOT_MIN_HEAT then return nil end
     local item = {
         id = NextHotId(board),
-        rank = 0,
+        eventId = candidate.eventId or candidate.eventKey,
+        -- rank 为展示字段，仅由 GetHotSearch 写在返回副本上，不落 state/存档
         text = text,
         heat = heat,
         source = source,
         at = candidate.at,
         groupId = candidate.groupId,
         releaseId = candidate.releaseId,
-        postId = candidate.postId,
+        songId = candidate.songId,
+        kind = candidate.kind,
+        groupName = candidate.groupName,
+        groupStyle = candidate.groupStyle,
+        songTitle = candidate.songTitle,
+        albumTitle = candidate.albumTitle,
+        memberName = candidate.memberName,
         ownerId = candidate.ownerId,
+        eventKey = candidate.eventKey,
+        activeSince = candidate.activeSince or candidate.at,
         detail = candidate.detail,
         tone = candidate.tone,
         targetType = candidate.targetType,
         targetId = candidate.targetId,
+        feedback = candidate.feedback,
     }
     table.insert(entries, item)
     WeiboService.SortAndTrim(entries)
@@ -468,7 +852,7 @@ function WeiboService.SortAndTrim(entries)
     end
 end
 
---- 热搜热度衰减：模拟真实热搜「爆发→维持→冷却」生命周期。
+--- 趋势热度衰减：模拟真实热搜「爆发→维持→冷却」生命周期。
 -- 衰减速率随在榜时长分段递增（发酵期几乎不降，尾声快速过气），
 -- 同时热度越高衰减越慢（大事件持久），低热度出榜让位给新事件。
 function WeiboService.DecayBoard(board, now, hours)
@@ -513,509 +897,19 @@ function WeiboService.DecayHot(sim, hours)
 end
 
 --- 微博互动推进：所有在流微博的点赞/转发随时间持续增长（评论保持固定，不随时间追加）
-function WeiboService.AdvancePosts(sim, hours)
-    local wb = EnsureState(sim)
-    wb._postAcc = (tonumber(wb._postAcc) or 0) + math.max(0, tonumber(hours) or 0)
-    if wb._postAcc < 8 then return end
-    wb._postAcc = 0
-    for _, post in ipairs(wb.posts or {}) do
-        -- 互动量增长：点赞 +1%~5%，转发约为新增点赞的 30%
-        local growth = MathUtil.Round((post.likes or 0) * (0.01 + math.random() * 0.04))
-        post.likes = (post.likes or 0) + growth
-        post.reposts = (post.reposts or 0) + math.max(1, MathUtil.Round(growth * 0.3))
-    end
-end
 
---- 事件热搜提交分发：
---- 服务端（多人模式）挂 _hotSubmitter 后提交到全局共享榜；
---- 未挂载时（单机模式）提交到本地榜。
-local function SubmitEvent(sim, candidate)
-    candidate = candidate or {}
-    candidate.at = candidate.at or sim.state.now
-    -- 路人粉拉动趋势热度（热搜话题涨得快）
-    if candidate.groupId and sim.state.groups[candidate.groupId] then
-        local group = sim.state.groups[candidate.groupId]
-        local casual = Shared.GroupCasual(sim.state, group)
-        candidate.heat = (candidate.heat or 0) * (1 + casual / (Catalogs.FAN_POWER.trendCasualCoef or 15000))
-    end
-    local submitter = sim._hotSubmitter
-    if submitter then
-        return submitter(sim, candidate)
-    end
-    local wb = EnsureState(sim)
-    return WeiboService.ApplyHotEntry(wb, candidate)
-end
-
--- 组合级热搜的好/坏来源映射（个人趋势 source 自带 idol_good/idol_bad）
-local GOOD_GROUP_SOURCES = {
-    debut = true,
-    comeback = true,
-    numberOne = true,
-    stage_high = true,
-    song_hot = true,
-    sales = true,
-}
-
---- 热搜来源 → 好坏基调（用于组合趋势的粉丝增减；旧数据无 tone 时回退）
-local function SourceTone(source)
-    if source == "idol_good" then return "good" end
-    if source == "idol_bad" then return "bad" end
-    if GOOD_GROUP_SOURCES[source] then return "good" end
-    if source == "stage_low" then return "bad" end
-    return nil
-end
-
--- 个人趋势的「讨论热度」：
--- 热度代表全网讨论量（单位：万），只与「被多少人关注」和「事件有多夸张」有关。
--- 好趋势：越亮眼越被夸 → 热度随关注度 / 完成度走高
--- 坏趋势：越翻车传播越快 → 热度随关注度走高 + 表现越差加成越高（黑红也是红）
-local function PersonTrendHeat(attention, performance, tone)
-    if tone == "good" then
-        return MathUtil.Round(38 + attention * 0.4 + math.max(0, (performance or 0) - 70) * 0.2)
-    end
-    -- 坏趋势：表演越差（performance 越低）翻车加成越高，传播越快（黑红也是红）
-    return MathUtil.Round(38 + attention * 0.3 + math.max(0, 45 - (performance or 45)) * 1.2)
-end
-
---- 提交一条个人趋势（单人热搜）：好趋势吸粉+心情，坏趋势掉粉+心情
--- heat 由调用方按讨论度计算（见 PersonTrendHeat）
-local function SubmitPersonTrend(sim, idol, tone, releaseId, heat)
-    if not idol then return nil end
-    -- 天赋：SNS 热度产出（社牛 +10%、社恐 -10%、天生上镜 +8% 等）
-    heat = MathUtil.Round(heat * Shared.TraitMul(idol.traits, "snsMul"))
-    local source = tone == "good" and "idol_good" or "idol_bad"
-    local defs = (Catalogs.WEIBO_PERSON_TRENDS or {})[source]
-    if not defs or #defs == 0 then return nil end
-    local def = defs[math.random(1, #defs)]
-    return SubmitEvent(sim, {
-        text = Fill(def.text, { name = idol.name }),
-        heat = heat,
-        source = source,
-        groupId = idol.groupId,
-        releaseId = releaseId,
-        tone = tone,
-        targetType = "idol",
-        targetId = idol.id,
-        detail = Fill(def.detail, { name = idol.name }),
-    })
-end
-
---- 趋势效果结算：每 10 分钟运行一次，作用于所有在榜趋势。
--- 个人趋势（idol_good/idol_bad）→ 偶像个人粉丝 + 心情；
--- 组合趋势（出道/回归/一位/封神/销量=好，舞台争议=坏）→ 团体粉丝。
--- 影响幅度随热度缩放：热度越高，在榜期间影响越大。
-function WeiboService.SettleTrendEffects(sim)
-    local wb = EnsureState(sim)
-    for _, item in ipairs(wb.hot or {}) do
-        local heat = tonumber(item.heat) or 0
-        local factor = 1 + heat / 100
-        if item.targetType == "idol" and item.targetId then
-            local idol = sim.state.idols[item.targetId]
-            if idol and idol.status ~= "retired" then
-                idol.condition = idol.condition or {}
-                local mood = tonumber(idol.condition.mood) or 80
-                local moodDelta = TREND_MOOD_PER_TICK[item.tone] or 0
-                -- 黑粉压制个人吸粉；坏趋势掉粉并累积黑粉
-                local haterFactor = Shared.HaterGrowthFactor(idol.haters or 0)
-                if item.tone == "good" then
-                    local gain = MathUtil.Round(6 * factor * haterFactor)
-                    Shared.AddIdolFans(idol, gain, "trend")
-                    -- 当日涨粉累计：热搜趋势（办公室「公司概况」昨日经营报告）
-                    Shared.TrackDayFanGain(sim.state, gain, "trend")
-                    idol.condition.mood = MathUtil.Clamp(mood + moodDelta, 0, 100)
-                elseif item.tone == "bad" then
-                    Shared.RemoveIdolFans(idol, MathUtil.Round(9 * factor))
-                    idol.condition.mood = MathUtil.Clamp(mood + moodDelta, 0, 100)
-                    idol.haters = math.max(0, (idol.haters or 0) + Catalogs.HATER.gainBadTrend)
-                end
-            end
-        elseif item.targetType == "group" and item.targetId then
-            local group = sim.state.groups[item.targetId]
-            if group then
-                local tone = item.tone or SourceTone(item.source)
-                -- 专属团粉盘：组合粉 = 成员个人粉之和 + 团粉盘；黑粉压制吸粉
-                local haterFactor = Shared.HaterGrowthFactor(Shared.GroupHaters(sim.state, group))
-                if tone == "good" then
-                    local gain = MathUtil.Round(12 * factor * haterFactor)
-                    group.dedicatedFans = (group.dedicatedFans or 0) + gain
-                    -- 当日涨粉累计：热搜趋势（办公室「公司概况」昨日经营报告）
-                    Shared.TrackDayFanGain(sim.state, gain, "trend")
-                elseif tone == "bad" then
-                    group.dedicatedFans = math.max(0, (group.dedicatedFans or 0) - MathUtil.Round(16 * factor))
-                    -- 组合坏趋势：每位成员累积黑粉
-                    for _, idolId in ipairs(group.memberIds or {}) do
-                        local idol = sim.state.idols[idolId]
-                        if idol then
-                            idol.haters = math.max(0, (idol.haters or 0) + Catalogs.HATER.gainBadGroupTrend)
-                        end
-                    end
-                end
-            end
-        end
-    end
-    -- 趋势直接改个人粉/团粉盘：同步派生缓存（公司粉丝/组合粉）
-    local Shared = require("IdolCompany.Domain.Shared")
-    Shared.SyncCompanyFans(sim)
-    Shared.SyncGroupFans(sim)
-end
-
---- 出道/回归公开：发公司微博 + 初始评论区反馈 + 热搜
-function WeiboService.OnReleasePublished(sim, release)
-    local wb = EnsureState(sim)
-    local group = sim.state.groups[release.groupId]
-    if not group then return nil end
-
-    local kind = release.kind == "debut" and "debut" or "comeback"
-    local albumTitle = release.title or "未命名专辑"
-    local song = sim.state.songs[release.titleSongId]
-    local songQuality = song and (song.quality or 50) or 50
-
-    -- 基础互动量：出道 > 回归；曲目质量加成（团体粉丝加成由 InsertPost 统一处理）
-    local qualityFactor = 0.7 + songQuality / 150
-    local likesBase = MathUtil.Round((kind == "debut" and 18000 or 9000) * qualityFactor)
-    local post = InsertPost(sim, kind,
-        Fill(Pick(Catalogs.WEIBO_POST_TEMPLATES[kind]),
-            { group = group.name, album = albumTitle }),
-        group, {
-            albumTitle = albumTitle,
-            releaseId = release.id,
-            likesBase = likesBase,
-        })
-
-    -- 初始评论：谁人气高（前两名成员）＋ 谁不受喜欢（垫底且分低）＋ 歌曲评价
-    local comments = {}
-    local scored = {}
-    for _, idolId in ipairs(group.memberIds or {}) do
-        local idol = sim.state.idols[idolId]
-        if idol then
-            table.insert(scored, {
-                idol = idol,
-                score = MemberFeedbackScore(sim, idol, release),
-            })
-        end
-    end
-    table.sort(scored, function(a, b) return a.score > b.score end)
-    local praiseCount = 0
-    for _, entry in ipairs(scored) do
-        if praiseCount >= 2 then break end
-        if entry.score >= 64 then
-            table.insert(comments, MakeComment("idol_praise", { member = entry.idol.name },
-                "praise", "idol", entry.idol.id, nil, post.likes, "good"))
-            praiseCount = praiseCount + 1
-        end
-    end
-    local weakest = scored[#scored]
-    if weakest and weakest.score <= 52 then
-        table.insert(comments, MakeComment("idol_critique", { member = weakest.idol.name },
-            "critic", "idol", weakest.idol.id, nil, post.likes, "good"))
-    end
-
-    -- 歌曲反馈：主打质量决定好评/中性/差评（始终给出反馈）
-    local titleSong = sim.state.songs[release.titleSongId]
-    if titleSong then
-        if titleSong.quality >= 78 then
-            table.insert(comments, MakeComment("song_praise", { song = titleSong.title },
-                "praise", "song", nil, titleSong.id, post.likes, "good"))
-        elseif titleSong.quality <= 56 then
-            table.insert(comments, MakeComment("song_critique", { song = titleSong.title },
-                "critic", "song", nil, titleSong.id, post.likes, "good"))
-        else
-            table.insert(comments, MakeComment("song_neutral", { song = titleSong.title },
-                "neutral", "song", nil, titleSong.id, post.likes, "good"))
-        end
-    end
-    -- B-side 里最差的一首也会被点出来
-    local worstBside
-    for _, songId in ipairs(release.bsideSongIds or {}) do
-        local bside = sim.state.songs[songId]
-        if bside and bside.quality < 56 then
-            if not worstBside or bside.quality < worstBside.quality then
-                worstBside = bside
-            end
-        end
-    end
-    if worstBside then
-        table.insert(comments, MakeComment("song_critique", { song = worstBside.title },
-            "critic", "song", nil, worstBside.id, post.likes, "good"))
-    end
-    if #comments < 3 then
-        table.insert(comments, MakeComment("general", {}, "neutral", "general", nil, nil, post.likes, "good"))
-    end
-    AppendComments(post, comments, sim.state.now)
-
-    -- 个人趋势（单人热搜）：出道/回归公开时，只有关注度最高的成员被讨论（好趋势）。
-    -- 此时还没有舞台表现，不产生坏趋势（无人翻车）；无人关注的成员不会产生任何趋势。
-    local attentionMin = 45 -- 关注度门槛：低于此值无人讨论，不产生趋势
-    local top = scored[1]
-    if top and top.score >= 60 and top.score >= attentionMin then
-        SubmitPersonTrend(sim, top.idol, "good", release.id,
-            PersonTrendHeat(top.score, 70, "good"))
-    end
-
-    -- 热搜：出道/回归话题（跨玩家共享榜，词条共存；热度单位：万）
-    local heat = MathUtil.Round((kind == "debut" and 42 or 30) + songQuality * 0.25
-        + math.min(30, (group.groupFans or 0) / 100))
-    SubmitEvent(sim, {
-        text = HotTopic(kind, { group = group.name, album = albumTitle }),
-        heat = heat,
-        source = kind,
-        groupId = group.id,
-        releaseId = release.id,
-        postId = post.id,
-        tone = "good",
-        targetType = "group",
-        targetId = group.id,
-        detail = string.format("「%s」%s，《%s》正式公开，粉丝讨论热度持续走高。",
-            group.name, kind == "debut" and "出道" or "回归", albumTitle),
-    })
-    -- 主打质量高 → 曲目话题
-    if titleSong and titleSong.quality >= 78 then
-        SubmitEvent(sim, {
-            text = HotTopic("song_hot", { song = titleSong.title }),
-            heat = math.max(heat * 0.8, 38),
-            source = "song_hot",
-            groupId = group.id,
-            releaseId = release.id,
-            postId = post.id,
-            tone = "good",
-            targetType = "group",
-            targetId = group.id,
-            detail = string.format("《%s》成为热门安利曲，乐评人给出了高度评价。", titleSong.title),
-        })
-    end
-    return post
-end
-
---- 舞台结算：追加舞台/成员反馈评论 + 事件热搜（一位 / 封神 / 争议）
-function WeiboService.OnShowSettled(sim, release, show)
-    local wb = EnsureState(sim)
-    local post = WeiboService.FindPostByRelease(sim, release.id)
-    local group = sim.state.groups[release.groupId]
-    local result = show and show.result or {}
-    local score = tonumber(result.score) or 0
-    local comments = {}
-    local groupName = group and group.name or ""
-    local likeBase = post and post.likes
-    -- 舞台舆论方向：高分/一位=好趋势，低分=坏趋势，中性分无方向
-    local trendTone = score >= 72 and "good" or (score < 55 and "bad" or nil)
-
-    -- 舞台反馈
-    if score >= 72 then
-        table.insert(comments, MakeComment("stage_praise", { show = show.name },
-            "praise", "stage", nil, nil, likeBase, trendTone))
-    elseif score < 55 then
-        table.insert(comments, MakeComment("stage_critique", { show = show.name },
-            "critic", "stage", nil, nil, likeBase, trendTone))
-    end
-
-    -- 成员反馈：本场完成度最高 → 夸；最低且偏低 → 点出拖后腿
-    local members = {}
-    for _, m in ipairs(result.members or {}) do
-        table.insert(members, m)
-    end
-    table.sort(members, function(a, b)
-        return (tonumber(a.completion) or 0) > (tonumber(b.completion) or 0)
-    end)
-    local best, worst = members[1], members[#members]
-    if best and (tonumber(best.completion) or 0) >= 70 then
-        table.insert(comments, MakeComment("idol_praise", { member = best.name },
-            "praise", "idol", best.idolId, nil, likeBase, trendTone))
-    end
-    if worst and worst ~= best and (tonumber(worst.completion) or 0) <= 55 then
-        table.insert(comments, MakeComment("idol_critique", { member = worst.name },
-            "critic", "idol", worst.idolId, nil, likeBase, trendTone))
-    end
-
-    -- 非主打的登台曲目反馈
-    local songId = show.bookedSongId or release.titleSongId
-    if songId and songId ~= release.titleSongId then
-        local song = sim.state.songs[songId]
-        if song then
-            if (song.quality or 50) >= 76 then
-                table.insert(comments, MakeComment("song_praise", { song = song.title },
-                    "praise", "song", song.id, nil, likeBase, trendTone))
-            elseif (song.quality or 50) < 56 then
-                table.insert(comments, MakeComment("song_critique", { song = song.title },
-                    "critic", "song", song.id, nil, likeBase, trendTone))
-            end
-        end
-    end
-
-    -- 发布本次节目的新微博（正文带「#组合名#」话题），本场反馈评论挂在节目微博上
-    local showPost = nil
-    if group and group.name and group.name ~= "" then
-        local showSong = sim.state.songs[show.bookedSongId or release.titleSongId]
-        showPost = InsertPost(sim, "show",
-            Fill(Pick(Catalogs.WEIBO_POST_TEMPLATES.show), {
-                group = group.name,
-                show = show and show.name or "舞台",
-                song = showSong and showSong.title or "",
-            }),
-            group, { likesBase = 6000 })
-        if #comments > 0 then
-            AppendComments(showPost, comments, sim.state.now)
-        end
-    end
-
-    -- 个人趋势（单人热搜）：只有关注度达标的成员会被讨论。
-    -- 表现好 → 好趋势；表现差（翻车）→ 坏趋势，且表演越差讨论热度越高。
-    local attentionMin = 45 -- 关注度门槛：低于此值无人讨论，不产生趋势
-    for _, m in ipairs(members) do
-        local idol = sim.state.idols[m.idolId]
-        if idol then
-            local attention = MemberFeedbackScore(sim, idol, release)
-            local completion = tonumber(m.completion) or 50
-            if attention >= attentionMin then
-                if completion >= 78 then
-                    SubmitPersonTrend(sim, idol, "good", release.id,
-                        PersonTrendHeat(attention, completion, "good"))
-                elseif completion <= 45 then
-                    SubmitPersonTrend(sim, idol, "bad", release.id,
-                        PersonTrendHeat(attention, completion, "bad"))
-                end
-            end
-        end
-    end
-
-    -- 事件热搜：同类事件（一位/封神/争议）跨玩家共享榜
-    local vars = {
-        groupId = release.groupId,
-        releaseId = release.id,
-        postId = showPost and showPost.id or nil,
-    }
-    if show.category == "music_show" and result.numberOne then
-        local heat = MathUtil.Round(88 + (score or 0) * 0.4 + math.min(40, (group and group.groupFans or 0) / 80))
-        SubmitEvent(sim, {
-            text = HotTopic("numberOne", { group = groupName }),
-            heat = heat,
-            source = "numberOne",
-            groupId = vars.groupId,
-            releaseId = vars.releaseId,
-            postId = vars.postId,
-            tone = "good",
-            targetType = "group",
-            targetId = release.groupId,
-            detail = string.format("「%s」在%s获得打歌一位，舞台热度爆棚。",
-                groupName, show.name or "打歌舞台"),
-        })
-    elseif score >= 72 then
-        local heat = MathUtil.Round(52 + score * 0.3)
-        SubmitEvent(sim, {
-            text = HotTopic("stage_high", { group = groupName }),
-            heat = heat,
-            source = "stage_high",
-            groupId = vars.groupId,
-            releaseId = vars.releaseId,
-            postId = vars.postId,
-            tone = "good",
-            targetType = "group",
-            targetId = release.groupId,
-            detail = string.format("「%s」在%s的舞台完成度极高，网友评价「封神」。",
-                groupName, show.name or "舞台"),
-        })
-    elseif score < 55 then
-        local heat = MathUtil.Round(38 + (55 - score) * 0.4)
-        SubmitEvent(sim, {
-            text = HotTopic("stage_low", { group = groupName }),
-            heat = heat,
-            source = "stage_low",
-            groupId = vars.groupId,
-            releaseId = vars.releaseId,
-            postId = vars.postId,
-            tone = "bad",
-            targetType = "group",
-            targetId = release.groupId,
-            detail = string.format("「%s」在%s的舞台表现引发争议，网友吐槽居多。",
-                groupName, show.name or "舞台"),
-        })
-    end
-end
-
---- 杂志拍摄结算：发布杂志新微博（#组合名# 话题）+ 杂志热搜
-function WeiboService.PublishMagazinePost(sim, group, schedule)
-    if not group or not group.name or group.name == "" then return nil end
-    local magazine = Pick(Catalogs.MAGAZINE_NAMES)
-    local post = InsertPost(sim, "magazine",
-        Fill(Pick(Catalogs.WEIBO_POST_TEMPLATES.magazine), {
-            group = group.name,
-            magazine = magazine,
-        }),
-        group, { likesBase = 6000 })
-    local comment = MakeComment("general", {}, "neutral", "general", nil, nil, post.likes, "good")
-    comment.at = sim.state.now
-    AppendComments(post, { comment }, sim.state.now)
-    -- 杂志话题热搜
-    SubmitEvent(sim, {
-        text = HotTopic("magazine", { group = group.name }),
-        heat = MathUtil.Round(40 + math.min(60, (group.groupFans or 0) / 150)),
-        source = "magazine",
-        groupId = group.id,
-        postId = post.id,
-        tone = "good",
-        targetType = "group",
-        targetId = group.id,
-        detail = string.format("「%s」登上《%s》杂志，新造型引发讨论。", group.name, magazine),
-    })
-    return post
-end
-
---- 回归结算：销量达标 → 销量热搜 + 一条收尾评论
-function WeiboService.OnReleaseEnded(sim, release)
-    local wb = EnsureState(sim)
-    local promo = release.promo
-    local sales = promo and promo.sales and promo.sales.units or 0
-    local group = sim.state.groups[release.groupId]
-    if not group then return end
-
-    if sales >= 400 then
-        local heat = MathUtil.Round(42 + math.min(60, sales * 0.05))
-        SubmitEvent(sim, {
-            text = HotTopic("sales", { album = release.title }),
-            heat = heat,
-            source = "sales",
-            groupId = release.groupId,
-            releaseId = release.id,
-            tone = "good",
-            targetType = "group",
-            targetId = release.groupId,
-            detail = string.format("《%s》本轮回归销量达到 %.0f 张，粉丝购买力强劲。",
-                release.title, sales),
-        })
-    end
-    local post = WeiboService.FindPostByRelease(sim, release.id)
-    if post then
-        local summary = release.summary or {}
-        local tones = (summary.numberOnes or 0) > 0
-            and "这次回归的成绩单很漂亮，评论区一起庆祝吧！"
-            or "这次回归告一段落，谢谢大家的支持与建议。"
-        -- 收尾评论：按回归成绩的舆论方向计算赞踩
-        local tone = (summary.numberOnes or 0) > 0 and "praise" or "neutral"
-        local trendTone = (summary.numberOnes or 0) > 0 and "good" or nil
-        local base = math.max(200, (post.likes or 0) * (0.05 + math.random() * 0.45))
-        local likes, dislikes = RollCommentLikes(base, tone, trendTone)
-        local comment = {
-            id = Id.Next("wbcmt"),
-            author = NetizenName(),
-            text = tones,
-            likes = likes,
-            dislikes = dislikes,
-            at = sim.state.now,
-            tone = tone,
-            topic = "general",
-        }
-        AppendComments(post, { comment }, sim.state.now)
-    end
-end
-
---- 回归期推进：微博点赞随回归期推进小幅增长（评论保持固定，不随时间追加）
-function WeiboService.AdvancePromotion(sim, release, hours)
-    local post = WeiboService.FindPostByRelease(sim, release.id)
-    if not post then return end
-    post._ambientAcc = (post._ambientAcc or 0) + (hours or 0)
-    if post._ambientAcc < 6 then return end
-    post._ambientAcc = 0
-    -- 互动量随热度增长
-    post.likes = post.likes + math.random(800, 6000)
-end
+-- 微博事件驱动组（拆分自本文件，见 IdolCompany/Domain/WeiboEvents.lua）
+require("IdolCompany.Domain.WeiboEvents").Install(WeiboService, {
+    AppendComments = AppendComments,
+    EnsureState = EnsureState,
+    Fill = Fill,
+    HotTopic = HotTopic,
+    InsertPost = InsertPost,
+    MakeComment = MakeComment,
+    MemberFeedbackScore = MemberFeedbackScore,
+    NetizenName = NetizenName,
+    Pick = Pick,
+    RollCommentLikes = RollCommentLikes,
+})
 
 return WeiboService

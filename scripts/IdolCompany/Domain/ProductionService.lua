@@ -319,6 +319,10 @@ function ProductionService.AdvanceProducing(sim)
                 freeIdol(song.credits.lyricistId, song.credits.lyricistKind)
             end
             Shared.PushNotice(state, "成曲揭晓：" .. song.title .. "（" .. song.grade .. "）进入 demo 就绪，请去录音棚录音。")
+            -- 公司经验：制作完成一首歌
+            local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+            CompanyGrowthService.AddExp(sim, Catalogs.COMPANY_EXP_SOURCES.song_produced or 40,
+                "制作歌曲《" .. tostring(song.title or "未命名") .. "》")
         end
     end
 end

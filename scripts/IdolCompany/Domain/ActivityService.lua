@@ -1,5 +1,5 @@
 --[[
-  ActivityService — 筹备/回归活动、粉丝激情、一周档期占用
+  ActivityService — 筹备/回归活动、粉丝激情（档期占用机制已移除，活动即时开始）
 ]]
 
 local Id = require("IdolCompany.Core.Id")
@@ -10,8 +10,6 @@ local Shared = require("IdolCompany.Domain.Shared")
 
 local ActivityService = {}
 
-local SHOW_HOURS = 3
-local MAX_STACK = 2
 
 local function Overlaps(aStart, aEnd, bStart, bEnd)
     return (tonumber(aStart) or 0) < (tonumber(bEnd) or 0)
@@ -68,25 +66,10 @@ function ActivityService.ConsumeHeat(group)
     return bonus
 end
 
-function ActivityService.SlotStartAt(now, weekOffset, weekday, slotId)
-    local monday = Time.MondayStart(now) + (tonumber(weekOffset) or 0) * 7 * Time.DAY
-    local wd = tonumber(weekday)
-    if wd == nil then return nil end
-    local dayIndex = (wd == 0) and 6 or (wd - 1)
-    local dayStart = monday + dayIndex * Time.DAY
-    local slot = Catalogs.SlotDef(slotId)
-    return dayStart + (slot.startHour or 10) * Time.HOUR, dayStart + (slot.endHour or 13) * Time.HOUR, dayStart
-end
-
 function ActivityService.ResolveStartAt(now, payload)
     payload = payload or {}
     -- 杂志/综艺/见面会：点了就从现在开始做，不再预约到某个空格。
     return Time.AsUnix(now)
-end
-
-local function ShowRange(show)
-    local startAt = tonumber(show.startAt) or 0
-    return startAt, startAt + SHOW_HOURS * Time.HOUR
 end
 
 function ActivityService.CollectOccupancy(state, idolId)
@@ -193,209 +176,6 @@ function ActivityService.StatusText(state, idol)
     return "空闲"
 end
 
-local function CollectGroupEvents(state, group, rangeStart, rangeEnd)
-    local events = {}
-    local memberSet = {}
-    for _, idolId in ipairs(group.memberIds or {}) do memberSet[idolId] = true end
-
-    local function add(event)
-        if Overlaps(rangeStart, rangeEnd, event.startAt, event.endsAt) then
-            table.insert(events, event)
-        end
-    end
-
-    for _, schedule in ipairs(state.schedules or {}) do
-        local names, ids = {}, {}
-        for _, idolId in ipairs(schedule.idolIds or {}) do
-            if memberSet[idolId] and state.idols[idolId] then
-                table.insert(ids, idolId)
-                table.insert(names, state.idols[idolId].name)
-            end
-        end
-        if #ids > 0 then
-            local def = schedule.activityId and Catalogs.Activity(schedule.activityId) or nil
-            local label = def and def.label or (schedule.kind == "rest" and "休息" or (schedule.kind == "practice" and "练习" or "档期"))
-            add({
-                kind = schedule.kind or "activity",
-                activityId = schedule.activityId,
-                label = label,
-                startAt = schedule.startedAt or schedule.startAt,
-                endsAt = schedule.endsAt,
-                groupWide = schedule.scope == "group" or #ids == #(group.memberIds or {}),
-                sourceId = schedule.id,
-                idolIds = ids,
-                names = names,
-                color = def and def.color or "muted",
-                cancelable = true,
-            })
-        end
-    end
-
-    local PromotionService = require("IdolCompany.Domain.PromotionService")
-    local release = group.currentReleaseId and state.releases[group.currentReleaseId] or nil
-    if release and release.promo then
-        for _, show in ipairs(release.promo.shows or {}) do
-            if show.status == "open" or show.status == "booked" or show.status == "live" or show.status == "done" then
-                local startAt, endsAt = ShowRange(show)
-                if show.status == "live" and show.live then
-                    startAt = show.live.startedAt or startAt
-                    endsAt = show.live.endsAt or endsAt
-                end
-                add({
-                    kind = "show",
-                    label = show.name,
-                    startAt = startAt,
-                    endsAt = endsAt,
-                    groupWide = true,
-                    sourceId = show.id,
-                    releaseId = release.id,
-                    showStatus = PromotionService.JoinState(state.now, show),
-                    idolIds = MathUtil.DeepCopy(group.memberIds or {}),
-                    names = {
-                        show.status == "live" and "进行中"
-                            or (show.status == "booked" and "已报名"
-                                or (show.status == "done" and "已出结果" or "可报名")),
-                    },
-                    color = "show",
-                    cancelable = false,
-                })
-            end
-        end
-    end
-    return events
-end
-
-local function BuildBlocks(events)
-    local groupBlocks, personal = {}, {}
-    for _, event in ipairs(events) do
-        if event.kind == "show" then
-            local statusText = event.names and event.names[1] or "舞台"
-            if event.showStatus == "live" then statusText = "进行中"
-            elseif event.showStatus == "done" then statusText = "已出结果"
-            elseif event.showStatus == "booked" then statusText = "已报名"
-            elseif event.showStatus == "open" then statusText = "可报名"
-            end
-            table.insert(groupBlocks, {
-                kind = event.kind,
-                label = event.label,
-                names = { statusText },
-                count = 1,
-                more = 0,
-                color = event.showStatus == "done" and "show" or ((event.showStatus == "booked" or event.showStatus == "open") and "show" or "muted"),
-                sourceId = event.sourceId,
-                releaseId = event.releaseId,
-                groupWide = true,
-                showStatus = event.showStatus,
-                startAt = event.startAt,
-                endsAt = event.endsAt,
-            })
-        elseif event.groupWide then
-            table.insert(groupBlocks, {
-                kind = event.kind,
-                label = event.label,
-                names = { "全员" },
-                count = #(event.idolIds or {}),
-                more = 0,
-                color = event.color,
-                sourceId = event.sourceId,
-                releaseId = event.releaseId,
-                groupWide = true,
-                showStatus = event.showStatus,
-                startAt = event.startAt,
-                endsAt = event.endsAt,
-            })
-        else
-            for i, name in ipairs(event.names or {}) do
-                table.insert(personal, {
-                    kind = event.kind,
-                    label = event.label,
-                    names = { name },
-                    idolId = event.idolIds and event.idolIds[i] or nil,
-                    count = 1,
-                    more = 0,
-                    color = event.color,
-                    sourceId = event.sourceId,
-                    groupWide = false,
-                    startAt = event.startAt,
-                    endsAt = event.endsAt,
-                })
-            end
-        end
-    end
-
-    local blocks = {}
-    for _, block in ipairs(groupBlocks) do table.insert(blocks, block) end
-    table.sort(personal, function(a, b) return tostring(a.names[1]) < tostring(b.names[1]) end)
-    local shown = 0
-    for _, block in ipairs(personal) do
-        if shown < MAX_STACK then
-            table.insert(blocks, block)
-            shown = shown + 1
-        end
-    end
-    local extra = #personal - shown
-    if extra > 0 and #blocks > 0 then
-        blocks[#blocks].more = extra
-    elseif extra > 0 then
-        table.insert(blocks, {
-            kind = "more",
-            label = "+" .. extra,
-            names = {},
-            count = extra,
-            more = extra,
-            color = "muted",
-            groupWide = false,
-        })
-    end
-    return blocks, events
-end
-
-function ActivityService.BuildWeekGrid(sim, groupId, weekOffset)
-    local state = sim.state
-    local group = state.groups[groupId]
-    if not group then return nil end
-    weekOffset = tonumber(weekOffset) or 0
-    local now = state.now
-    local monday = Time.MondayStart(now) + weekOffset * 7 * Time.DAY
-    local days = {}
-    for _, weekday in ipairs(Catalogs.WEEKDAY_ORDER) do
-        local dayIndex = (weekday == 0) and 6 or (weekday - 1)
-        local dayStart = monday + dayIndex * Time.DAY
-        local slots = {}
-        for _, slot in ipairs(Catalogs.SCHEDULE_SLOTS) do
-            local startAt = dayStart + slot.startHour * Time.HOUR
-            local endsAt = dayStart + slot.endHour * Time.HOUR
-            local events = CollectGroupEvents(state, group, startAt, endsAt)
-            local blocks = BuildBlocks(events)
-            table.insert(slots, {
-                slotId = slot.id,
-                label = slot.label,
-                startAt = startAt,
-                endsAt = endsAt,
-                past = now >= endsAt,
-                current = now >= startAt and now < endsAt,
-                empty = #blocks == 0,
-                blocks = blocks,
-                events = events,
-            })
-        end
-        table.insert(days, {
-            weekday = weekday,
-            label = Catalogs.WEEKDAY_SHORT[weekday] or "?",
-            dateText = Time.FormatMd(dayStart),
-            dayStart = dayStart,
-            isToday = Time.DayKey(dayStart) == Time.DayKey(now),
-            slots = slots,
-        })
-    end
-    return {
-        weekOffset = weekOffset,
-        mondayStart = monday,
-        phase = ActivityService.PhaseOf(state, group),
-        days = days,
-    }
-end
-
 local function ResolveMembers(state, group, def, payload)
     local scope = payload.scope or def.scope
     if def.scope == "group" then scope = "group" end
@@ -456,17 +236,7 @@ function ActivityService.BookActivity(sim, payload)
     local idolIds, scopeOrErr = ResolveMembers(state, group, def, payload)
     if not idolIds then return Shared.Fail(scopeOrErr) end
     local scope = scopeOrErr
-    if scope == "group" then
-        for _, idolId in ipairs(group.memberIds or {}) do
-            local reason = ActivityService.BusyReason(state, idolId, startAt, endsAt)
-            if reason then return Shared.Fail(reason) end
-        end
-    else
-        for _, idolId in ipairs(idolIds) do
-            local reason = ActivityService.BusyReason(state, idolId, startAt, endsAt)
-            if reason then return Shared.Fail(reason) end
-        end
-    end
+    -- 档期预约机制已移除：活动点了就从现在开始做，成员无需避让档期，可重复报名。
     local fee = def.fee or 0
     if state.resources.cash < fee then
         return Shared.Fail("资金不足，活动费 " .. tostring(fee))
@@ -599,9 +369,6 @@ function ActivityService.SettleActivity(sim, schedule)
         group.trophyCounts.magazine = (group.trophyCounts.magazine or 0) + 1
         local magazineSales = MathUtil.Round((group.groupFans or 0) * 6 + 8000)
         group.trophyCounts.magazineSales = (group.trophyCounts.magazineSales or 0) + magazineSales
-        -- 模拟微博：杂志拍摄结束后发布一条公司微博（#组合名# 话题）
-        local WeiboService = require("IdolCompany.Domain.WeiboService")
-        WeiboService.PublishMagazinePost(sim, group, schedule)
     end
     if def.fans then
         -- 固定基础 + 对数缩放加粉：体量越大单次吸粉越多，但增长率递减（不指数膨胀）
@@ -634,6 +401,10 @@ function ActivityService.SettleActivity(sim, schedule)
     -- 公司经验：完成活动获得
     local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
     CompanyGrowthService.AddExp(sim, Catalogs.ActivityCompanyExp(def.id), def.label)
+    -- 活动结算 → 热搜（预告片/杂志/见面会/社交；内部带概率与冷却节流，
+    -- 杂志分支同时发布公司微博，替代原悬空的 PublishMagazinePost）
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    WeiboService.OnActivitySettled(sim, schedule, def, group)
     -- 活动改了成员个人粉/团粉盘：同步派生缓存（公司粉丝/组合粉）
     Shared.SyncCompanyFans(sim)
     Shared.SyncGroupFans(sim)

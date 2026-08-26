@@ -49,6 +49,11 @@ local function ResolveRoomKey(roomId)
     return roomId
 end
 
+--- 公开的子房间 → 主键归一化（供加速弹窗等外部按 targetId 查找升级任务）
+function RoomService.NormalizeRoomKey(roomId)
+    return ResolveRoomKey(roomId)
+end
+
 local function RoomLabel(roomId)
     local key = ResolveRoomKey(roomId)
     local suffix = type(roomId) == "string" and roomId:match("_(%d+)$")
@@ -222,6 +227,17 @@ function RoomService.GetUpgradeInfo(sim, roomId)
     local nextDef = not isMax and Catalogs.RoomLevelDef(roomId, level + 1) or nil
     local companyLevel = CompanyGrowthService.NormalizeState({ state = state }).level
     local cash = (state.resources and state.resources.cash) or 0
+    -- 进行中升级任务（升级期间不可再次升级）
+    local upgrade = rooms[roomKey] and rooms[roomKey].upgrade or nil
+    local now = state.now or 0
+    local upgradeRemain = 0
+    local upgradeProgress = 0
+    if upgrade then
+        upgradeRemain = math.max(0, (tonumber(upgrade.endsAt) or 0) - now)
+        local total = tonumber(upgrade.totalSeconds) or 1
+        local elapsed = math.max(0, now - (tonumber(upgrade.startedAt) or 0) + (tonumber(upgrade.acceleratedSeconds) or 0))
+        upgradeProgress = MathUtil.Clamp(elapsed / total, 0, 1)
+    end
     return {
         roomId = roomId,
         label = RoomLabel(roomId),
@@ -236,6 +252,12 @@ function RoomService.GetUpgradeInfo(sim, roomId)
         canAfford = nextDef and cash >= nextDef.fee or false,
         cash = cash,
         effects = nextDef and BuildEffectRows(roomId, def, nextDef) or {},
+        -- 升级任务状态：进行中（含剩余时间与进度，供弹窗/进度条展示）
+        isUpgrading = upgrade ~= nil,
+        upgradeTargetLevel = upgrade and upgrade.targetLevel or nil,
+        upgradeRemain = upgradeRemain,
+        upgradeProgress = upgradeProgress,
+        upgradeEndsAt = upgrade and tonumber(upgrade.endsAt) or nil,
     }
 end
 
@@ -246,16 +268,59 @@ function RoomService.GetRoomInfo(sim, roomId)
     local roomKey = ResolveRoomKey(roomId)
     local config = Catalogs.RoomLevelConfig(roomKey)
     local level = RoomService.GetRoomLevel(state, roomId)
+    local rooms = RoomService.NormalizeState(state)
+    local upgrade = rooms[roomKey] and rooms[roomKey].upgrade or nil
     return {
         roomId = roomId,
         label = RoomLabel(roomId),
         level = level,
         maxLevel = config and config.maxLevel or 1,
         isMax = level >= (config and config.maxLevel or 1),
+        isUpgrading = upgrade ~= nil,
+        upgradeTargetLevel = upgrade and upgrade.targetLevel or nil,
+        upgradeRemain = upgrade and math.max(0, (tonumber(upgrade.endsAt) or 0) - (state.now or 0)) or 0,
     }
 end
 
---- 核心升级命令：公司等级达标 + 资金充足 → 扣款并升级
+--- 升级任务字段：升级命令启动时写入 room.upgrade，
+--- 推进循环（AdvanceRoomUpgrades）在到期时完成升级。
+--- 加速逻辑通过缩短 endsAt / 累计 acceleratedSeconds 提前完成。
+
+--- 完成房间升级（推进到期 / 加速耗尽共用）：设置新等级并清空升级任务。
+--- @return number|nil 新等级；无进行中升级返回 nil
+function RoomService.CompleteUpgrade(sim, roomKey)
+    local state = sim and (sim.state or sim)
+    if not state then return nil end
+    local rooms = RoomService.NormalizeState(state)
+    local room = rooms and rooms[roomKey]
+    if not room or not room.upgrade then return nil end
+    local upgrade = room.upgrade
+    local targetLevel = upgrade.targetLevel
+    room.level = targetLevel
+    room.upgrade = nil
+    Shared.PushNotice(state, string.format("%s升至 Lv.%d 级", RoomLabel(roomKey), targetLevel))
+    if sim._SyncLegacyViews then sim:_SyncLegacyViews() end
+    return targetLevel
+end
+
+--- 推进房间升级任务：检查所有房间进行中的升级，到期时完成。
+--- 由模拟推进循环（SimulationFacade:_Advance）每帧调用。
+function RoomService.AdvanceRoomUpgrades(sim)
+    local state = sim and (sim.state or sim)
+    if not state then return end
+    local rooms = state.rooms
+    if type(rooms) ~= "table" then return end
+    for roomKey, room in pairs(rooms) do
+        if type(room) == "table" and room.upgrade then
+            if (tonumber(room.upgrade.endsAt) or 0) <= (state.now or 0) then
+                RoomService.CompleteUpgrade(sim, roomKey)
+            end
+        end
+    end
+end
+
+--- 核心升级命令：公司等级达标 + 资金充足 → 扣款并启动升级任务
+--- （升级耗时后完成，见 Catalogs.ROOM_LEVELS[].upgradeHours）
 function RoomService.UpgradeRoom(sim, payload)
     payload = payload or {}
     local roomId = payload.roomId
@@ -268,6 +333,9 @@ function RoomService.UpgradeRoom(sim, payload)
     if info.isMax then
         return Shared.Fail("该房间已满级")
     end
+    if info.isUpgrading then
+        return Shared.Fail("该房间正在升级中")
+    end
     if not info.levelOk then
         return Shared.Fail(string.format("公司等级不足：需 Lv.%d（当前 Lv.%d）",
             info.needCompanyLevel, info.companyLevel))
@@ -275,14 +343,25 @@ function RoomService.UpgradeRoom(sim, payload)
     if not info.canAfford then
         return Shared.Fail(string.format("资金不足：升级需 %d（当前 %d）", info.fee, info.cash))
     end
+    -- 升级耗时（目标等级 def.upgradeHours，缺省 2 小时）
+    local nextDef = Catalogs.RoomLevelDef(roomKey, info.nextLevel)
+    local totalSeconds = (tonumber(nextDef and nextDef.upgradeHours) or 2) * Time.HOUR
     local rooms = RoomService.NormalizeState(sim)
     sim.state.resources.cash = sim.state.resources.cash - info.fee
-    rooms[roomKey].level = info.nextLevel
-    Shared.PushNotice(sim.state, string.format("%s升至 Lv.%d 级", info.label, info.nextLevel))
+    rooms[roomKey].upgrade = {
+        targetLevel = info.nextLevel,
+        startedAt = sim.state.now,
+        endsAt = sim.state.now + totalSeconds,
+        totalSeconds = totalSeconds,
+        acceleratedSeconds = 0,
+    }
+    Shared.PushNotice(sim.state, string.format("%s升级开始：约 %s 后升至 Lv.%d",
+        info.label, Time.FormatDuration(totalSeconds), info.nextLevel))
     sim:_SyncLegacyViews()
-    return Shared.Ok("升级成功", {
+    return Shared.Ok("升级开始", {
         roomId = roomId,
-        level = info.nextLevel,
+        targetLevel = info.nextLevel,
+        endsAt = rooms[roomKey].upgrade.endsAt,
         cash = sim.state.resources.cash,
     })
 end

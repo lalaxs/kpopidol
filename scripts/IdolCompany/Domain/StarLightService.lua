@@ -68,32 +68,36 @@ function StarLightService.MaybeDailyLogin(sim)
     return { granted = true, amount = amount, balance = balance }
 end
 
---- 资金兑换星光：每日限量（按现实日期重置）。
-function StarLightService.Exchange(sim)
+--- 资金兑换星光：每日限量（按现实日期重置）。count 支持一次兑换多份。
+function StarLightService.Exchange(sim, count)
     local state = StarLightService.NormalizeState(sim.state)
     local ex = Config().exchange or {}
     local perUse = math.max(1, tonumber(ex.perUse) or 10)
     local cashCost = math.max(1, tonumber(ex.cashCost) or 10000)
-    local dailyLimit = math.max(1, tonumber(ex.dailyLimit) or 2)
+    local dailyLimit = math.max(1, tonumber(ex.dailyLimit) or 5)
+    count = math.max(1, math.floor(tonumber(count) or 1))
     local today = Time.DayKey(os.time())
     if state.starlight.exchangeDay ~= today then
         state.starlight.exchangeDay = today
         state.starlight.exchangeCount = 0
     end
-    if state.starlight.exchangeCount >= dailyLimit then
-        return Shared.Fail(string.format("今日兑换已达上限（%d/%d），明天再来", state.starlight.exchangeCount, dailyLimit))
+    local remaining = math.max(0, dailyLimit - state.starlight.exchangeCount)
+    if count > remaining then
+        return Shared.Fail(string.format("今日兑换已达上限（%d/%d），还可兑换 %d 次", state.starlight.exchangeCount, dailyLimit, remaining))
     end
-    if state.resources.cash < cashCost then
-        return Shared.Fail(string.format("资金不足：兑换 %d 星光需 %d 资金（当前 %d）", perUse, cashCost, state.resources.cash))
+    local totalCost = cashCost * count
+    if state.resources.cash < totalCost then
+        return Shared.Fail(string.format("资金不足：兑换 %d 份星光需 %d 资金（当前 %d）", count, totalCost, state.resources.cash))
     end
-    state.resources.cash = state.resources.cash - cashCost
-    state.starlight.exchangeCount = state.starlight.exchangeCount + 1
-    local balance = StarLightService.Grant(sim, perUse, "（资金兑换）")
+    state.resources.cash = state.resources.cash - totalCost
+    state.starlight.exchangeCount = state.starlight.exchangeCount + count
+    local gained = perUse * count
+    local balance = StarLightService.Grant(sim, gained, "（资金兑换）")
     Shared.PushNotice(state, string.format("兑换成功：资金 -%d → 星光 +%d（今日 %d/%d，当前星光 %d）",
-        cashCost, perUse, state.starlight.exchangeCount, dailyLimit, balance))
+        totalCost, gained, state.starlight.exchangeCount, dailyLimit, balance))
     if sim._SyncLegacyViews then sim:_SyncLegacyViews() end
     return Shared.Ok("兑换成功", {
-        gained = perUse,
+        gained = gained,
         cash = state.resources.cash,
         balance = balance,
         exchangeCount = state.starlight.exchangeCount,
@@ -132,7 +136,7 @@ end
 function StarLightService.GetInfo(sim)
     local state = StarLightService.NormalizeState(sim.state)
     local ex = Config().exchange or {}
-    local dailyLimit = math.max(1, tonumber(ex.dailyLimit) or 2)
+    local dailyLimit = math.max(1, tonumber(ex.dailyLimit) or 5)
     local today = Time.DayKey(os.time())
     if state.starlight.exchangeDay ~= today then
         state.starlight.exchangeDay = today

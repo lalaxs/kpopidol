@@ -211,6 +211,21 @@ function M2Pages.OpenMusicChart(ctx)
                     end
                 end
             end
+            if #listRows == 0 and not mineEntry then
+                -- 无 NPC 假作品池：没有在榜作品时展示空态提示
+                table.insert(listRows, UI.Panel {
+                    padding = { 40, 0 },
+                    alignItems = "center",
+                    children = {
+                        UI.Label {
+                            text = "暂无在榜作品 · 发行新曲后即可上榜",
+                            fontSize = 13,
+                            fontColor = COLORS.muted,
+                            maxLines = 2,
+                        },
+                    },
+                })
+            end
             local column = {
                 -- 平台页签
                 SegmentedTabs(UI, COLORS, CHART_TABS, ui.musicChartSeg, function(sid)

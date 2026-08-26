@@ -31,14 +31,8 @@ end
 function ClientSessionController:Start(profile)
     if self.session then return end
     local deps = self.deps
-    if deps.IsOnlineMode() and not profile then return end
-
-    if not deps.IsOnlineMode() then
-        self.session = deps.CreateLocalSession(deps.GetSimulation())
-        self.rankingProvider = self.session:GetRankingProvider()
-        self.session:Start(profile)
-        return
-    end
+    -- 纯服务器模式：经营会话只能基于服务器权威状态，等待玩家档案就绪后启动
+    if not profile then return end
 
     self.session = deps.CreateRemoteSession()
     self.rankingProvider = self.session:GetRankingProvider()
@@ -56,7 +50,6 @@ function ClientSessionController:Start(profile)
             simulation:SetPlayerProfile(snapshot.profile)
             deps.SyncOfficeManager(snapshot.profile)
         end
-        deps.MarkSaveClean()
         print("[NETWORK] 服务器经营状态已同步，版本 " .. tostring(snapshot.revision or 0)
             .. "，竞争池 " .. tostring(snapshot.competitionPoolId or "未分配") .. "。")
         local okBuild, errBuild = pcall(function()
@@ -76,11 +69,17 @@ function ClientSessionController:Start(profile)
             self.blockedMessage = message
             if deps.ClearNotice then deps.ClearNotice() end
             deps.ShowSessionReplaced(message)
-        elseif (status == "disconnected" or status == "unavailable") and not self.accessBlocked then
+        elseif status == "disconnected" and not self.accessBlocked then
             deps.SetNotice(message)
         elseif status == "command_rejected" then
             deps.SetNotice(message)
             deps.BuildUI()
+        elseif status == "save_ok" then
+            -- 手动存档成功回执
+            deps.SetNotice(message, "success")
+        elseif status == "save_failed" then
+            -- 云存档保存失败（手动存档回执 / autosave 兜底失败）：仅提示，不打断当前操作
+            deps.SetNotice(message)
         end
     end)
     self.session:Start(profile)
@@ -90,19 +89,13 @@ function ClientSessionController:Save(manual)
     if not self.session then return false end
     local ok, message = self.session:Save(manual)
     if message and message ~= "" and manual then self.deps.SetNotice(message) end
-    if ok then
-        self.deps.MarkSaveClean()
-        print("[SAVE] 经营进度已保存（" .. self.session:GetSource() .. "）。")
-    end
     return ok
 end
 
 function ClientSessionController:LoadOrBootstrap()
     if not self.session then return false end
-    if self.session:IsOnline() then return true end
     local ok, message = self.session:LoadOrBootstrap()
-    print("[SAVE] " .. tostring(message))
-    if not ok then self.deps.MarkSaveDirty() end
+    if message and message ~= "" then print("[SAVE] " .. tostring(message)) end
     return ok
 end
 
@@ -125,27 +118,19 @@ function ClientSessionController:Execute(command, payload, onCompleted)
         deps.SetSelectedLoungeRoom(result.id)
     end
     -- 装饰/招聘命令成功时不弹全局提示（装修模式内已即时反馈、招聘由弹窗回调统一提示）；
+    -- 发现词条同样由弹窗回调统一弹出具体获得的词条，避免再叠一条笼统的「已产出」。
     -- 失败仍照常提示。
-    local silentSuccess = ok and (command == "PlaceDecor" or command == "RemoveDecor" or command == "HireStaff")
+    local silentSuccess = ok and (command == "PlaceDecor" or command == "RemoveDecor" or command == "HireStaff" or command == "ProduceDailyTag")
     -- 联网模式下命令提交成功的同步消息只是占位（「命令已提交。」），
     -- 真实结果由服务端快照/异步回调反馈，避免每个操作都飘一次冗余提示。
     local onlineSubmit = ok and self.session:IsOnline() == true
     if command ~= "ResolveReleaseAlbum" or not ok then
         if not silentSuccess and not onlineSubmit then deps.SetNotice(message) end
     end
-    if not self.session:IsOnline() then
-        deps.MarkSaveDirty()
-        if command ~= "ResolveReleaseAlbum" and not deps.HasActiveModal() then
-            deps.BuildUI()
-        elseif not ok then
-            print("[CMD] " .. tostring(command) .. " 失败：" .. tostring(message))
-        end
+    if not ok then
+        print("[CMD] " .. tostring(command) .. " 失败：" .. tostring(message))
     end
     return ok, message, result
-end
-
-function ClientSessionController:IsSaveDirty()
-    return self.session and self.session.saveDirty == true or false
 end
 
 function ClientSessionController:Update(rawDelta)
@@ -155,7 +140,6 @@ end
 
 function ClientSessionController:Stop()
     if not self.session then return end
-    if self.session.Save then self.session:Save(false) end
     self.session:Stop()
     self.session = nil
     self.rankingProvider = nil

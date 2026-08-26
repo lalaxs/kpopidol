@@ -5,7 +5,11 @@ function MathUtil.Clamp(value, minimum, maximum)
 end
 
 function MathUtil.Round(value)
-    return math.floor((tonumber(value) or 0) + 0.5)
+    -- Lua 5.4 中 math.floor 对浮点参数返回 float（即使数值为整数），
+    -- 而 string.format("%d", ...) 严格要求 integer 类型。
+    -- 用 math.tointeger 转回整数类型，避免 "number has no integer representation" 崩溃。
+    local rounded = math.floor((tonumber(value) or 0) + 0.5)
+    return math.tointeger(rounded) or rounded
 end
 
 function MathUtil.Average(list, getter)

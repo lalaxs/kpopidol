@@ -117,7 +117,8 @@ function SongLibraryService.StartRecording(sim, payload)
         end
         return Shared.Fail("同时最多录 " .. tostring(tracks) .. " 首")
     end
-    local fee = Catalogs.RECORDING.fee
+    -- 录音费随歌曲+专辑造价波动（基础价上调见 Catalogs）
+    local fee = Catalogs.RecordingFee(song, sim.state)
     if sim.state.resources.cash < fee then return Shared.Fail("资金不足，录音费 " .. fee) end
     sim.state.resources.cash = sim.state.resources.cash - fee
     local previousState = song.state
@@ -224,6 +225,10 @@ function SongLibraryService.AdvanceRecording(sim)
                 end
             end
             Shared.PushNotice(state, "录音完成：" .. song.title)
+            -- 公司经验：录音完成一首
+            local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+            CompanyGrowthService.AddExp(sim, Catalogs.COMPANY_EXP_SOURCES.recording_done or 30,
+                "录音《" .. tostring(song.title or "未命名") .. "》")
         end
     end
 end
@@ -251,7 +256,8 @@ function SongLibraryService.StartMusicVideo(sim, payload)
     if CountShootingMvs(sim.state) >= slots then
         return Shared.Fail("摄影棚正在拍摄其他 MV，同时最多拍 " .. tostring(slots) .. " 首")
     end
-    local fee = (Catalogs.MV and Catalogs.MV.fee) or 22000
+    -- MV 拍摄费随歌曲+专辑造价波动（基础价上调见 Catalogs）
+    local fee = Catalogs.MvFee(song, sim.state)
     local hours = RoomService.MvHours(sim.state)
     if sim.state.resources.cash < fee then
         return Shared.Fail("资金不足，拍摄 MV 需要 " .. fee)
@@ -293,8 +299,52 @@ function SongLibraryService.AdvanceMusicVideo(sim)
                 end
             end
             Shared.PushNotice(state, "MV 拍摄完成：" .. (song.title or "未命名"))
+            -- 公司经验：MV 拍摄完成一首
+            local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+            CompanyGrowthService.AddExp(sim, Catalogs.COMPANY_EXP_SOURCES.mv_done or 35,
+                "拍摄MV《" .. tostring(song.title or "未命名") .. "》")
         end
     end
+end
+
+-- 曲库可见状态（制作中/待录音/录音中/可入盘）。已入专辑（locked_in_*）不在曲库展示，也不允许删除。
+local function IsLibraryVisibleSong(song)
+    if not song then return false end
+    if song.ownerAlbumId or song.ownerReleaseId then return false end
+    local state = song.state
+    return state == "producing" or state == "demo_ready"
+        or state == "recording" or state == "library_idle"
+end
+
+-- 删除歌曲：从曲库移除该曲目。制作费/录音费/MV 费等已投入资金与词条一律不退还。
+function SongLibraryService.DeleteSong(sim, payload)
+    payload = payload or {}
+    local song = payload.songId and sim.state.songs[payload.songId] or nil
+    if not song then return Shared.Fail("歌曲不存在") end
+    if not IsLibraryVisibleSong(song) then
+        return Shared.Fail("已入专辑的歌曲不能删除")
+    end
+    local title = song.title or "未命名"
+    -- 释放该曲目占用的成员席位（制作席/创作席/录音棚/摄影棚），避免删除后成员持续被占用
+    for _, staff in pairs(sim.state.staff or {}) do
+        if staff.busySongId == song.id then
+            staff.busySongId = nil
+        end
+    end
+    for _, idol in pairs(sim.state.idols or {}) do
+        if idol.busySongId == song.id then
+            idol.busySongId = nil
+        end
+        if idol.studioBusySongId == song.id then
+            idol.studioBusySongId = nil
+            idol.studioBusyUntil = nil
+            idol.studioBusyLabel = nil
+        end
+    end
+    sim.state.songs[song.id] = nil
+    Shared.PushNotice(sim.state, string.format("已删除歌曲《%s》，制作投入不退还", title))
+    sim:_SyncLegacyViews()
+    return Shared.Ok("歌曲已删除", { id = song.id, title = title })
 end
 
 return SongLibraryService

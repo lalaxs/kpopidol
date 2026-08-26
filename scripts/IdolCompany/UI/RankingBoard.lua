@@ -56,10 +56,10 @@ local function EnableDragScroll(scroll)
     return scroll
 end
 
---- NPC/对手的稳定占位形象（按名字哈希生成，多次查看一致）
+--- 真实玩家/对手的稳定占位形象（按名字哈希生成，多次查看一致）
 local function NpcAvatarAppearance(entry)
     return IdolWidgets.EnsureAppearance({
-        id = "npc_" .. tostring(entry.name or entry.company or "npc"),
+        id = "rival_" .. tostring(entry.name or entry.company or "rival"),
         name = entry.name or entry.company or "对手",
         gender = "F",
     })
@@ -129,13 +129,16 @@ end
 
 --- 明细副标题（榜上条目与底部固定我方条目使用同一套格式）
 local function EntrySubtitle(entry)
-    if entry.kind == "company" or entry.kind == "npc" then
-        -- 公司实力榜：公司名下方显示粉丝数量
+    if entry.kind == "company" then
+        -- 公司实力榜我方条目：公司名下方显示粉丝数量
         return "粉丝 " .. FormatNumber(entry.fans or 0)
-    elseif entry.kind == "group" or entry.kind == "npc_group" then
+    elseif entry.kind == "real" then
+        -- 公司实力榜真实玩家条目：显示赛季实力口径
+        return "赛季实力"
+    elseif entry.kind == "group" then
         -- 团体热度榜：显示最新回归作品
         return entry.latestTitle and ("最新回归 " .. tostring(entry.latestTitle)) or "暂无回归"
-    elseif entry.kind == "idol" or entry.kind == "npc_idol" then
+    elseif entry.kind == "idol" then
         -- 粉丝总榜（单角色）：显示所属组合/公司
         return entry.company or ""
     end
@@ -272,6 +275,21 @@ function M2Pages.OpenRankingBoard(ctx)
                         end
                     end
                 end
+            end
+            if #listRows == 0 and not mineEntry then
+                -- 分数为 0（初始/无经营数据）的条目不上榜，全空时展示空态提示
+                table.insert(listRows, UI.Panel {
+                    padding = { 40, 0 },
+                    alignItems = "center",
+                    children = {
+                        UI.Label {
+                            text = "暂无上榜数据 · 提升经营数据后上榜",
+                            fontSize = 13,
+                            fontColor = COLORS.muted,
+                            maxLines = 2,
+                        },
+                    },
+                })
             end
             local column = {
                 -- 顶部直接是页签

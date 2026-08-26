@@ -130,11 +130,10 @@ local function DailyStreams(sim, release, at)
         + (state.resources.fans or 0) / 260000
     -- 回归周期曲线
     local curve = ComebackMultiplier(release, at)
-    -- 舞台热度与销量联动（打歌/综艺带动音源）
+    -- 回归期销量联动音源（销量热度带动播放）
     local promo = release.promo or {}
-    local stage = promo.stage or {}
     local sales = promo.sales or {}
-    local promoMul = 1 + (stage.heat or 0) / 280 + (sales.units or 0) / 40000
+    local promoMul = 1 + (sales.units or 0) / 40000
     return math.floor(base * fanMul * curve * promoMul)
 end
 
@@ -179,81 +178,6 @@ local function PlatformStreams(sim, release, platform, at, timeId)
     return math.floor(base * platform.share * style)
 end
 
--- ===== NPC 竞争作品池（确定性虚拟作品，覆盖各平台窗口） =====
-
-local NPC_SONG_TITLES = {
-    "夜航", "水晶雨", "心电感应", "月晕", "潮汐", "霓虹信号", "白昼流星", "逆光",
-    "平行线", "蒲公英信", "雾中灯塔", "星尘", "初雪约定", "荒原玫瑰", "虚拟花园",
-    "倒数计时", "银河流转", "薄暮", "黄昏庭院", "未接来电", "蓝雨伞", "第七感",
-    "余温", "回眸", "幻影", "幽蓝", "心跳频率", "月光邮差", "冷焰", "玻璃温室",
-}
-
---- 每 NPC 生成的作品数（覆盖 0.5~25.5 天，每 1 天一首）
-local SONGS_PER_NPC = 26
-
---- 确定性生成一个 NPC 的全部作品（同一 NPC 每次计算一致）
-local function NpcSongPool(npc)
-    local id = tostring(npc.name or npc.company or "npc")
-    local hash = 2166136261
-    for i = 1, #id do
-        hash = (hash * 16777619 + id:byte(i)) % 2147483647
-    end
-    local function roll(maximum)
-        hash = (hash * 1103515245 + 12345) % 2147483647
-        return hash % maximum
-    end
-    local songs = {}
-    for i = 1, SONGS_PER_NPC do
-        local dims = {
-            melody = 40 + roll(60),
-            hook = 40 + roll(60),
-        }
-        -- 实力基数随作品波动：竞争池回归表现 + 粉丝
-        local base = (npc.promoScore or 200) * (50 + roll(35))
-            + (npc.fans or 0) * 1.2 * (0.8 + roll(40) / 100)
-        songs[i] = {
-            ageDays = 0.5 + (i - 1), -- 0.5 ~ 25.5
-            title = NPC_SONG_TITLES[roll(#NPC_SONG_TITLES) + 1],
-            dims = dims,
-            base = math.floor(base),
-        }
-    end
-    return songs
-end
-
---- NPC 作品是否在指定时间维窗口内（无滞后：实时/日榜/周榜当天新作都在榜）
-local function NpcSongOnChart(song, timeId, maxAgeDays)
-    return song.ageDays <= maxAgeDays
-end
-
---- NPC 作品日播放量（应用回归曲线，公开即冲榜；与玩家侧新曲保护一致）
-local function NpcSongDaily(song)
-    local curve
-    if song.ageDays <= 12 then
-        local rise = math.max(0.8, math.min(song.ageDays / 2, 1))
-        local decay = math.max(0.55, 1 - math.max(0, song.ageDays - 9) * 0.035)
-        curve = rise * decay
-    else
-        curve = (song.ageDays - 12) < 1 and 0.25 or 0.08
-    end
-    return math.floor(song.base * curve)
-end
-
---- NPC 作品平台播放量（份额 × 平台风格系数；周榜为周累计近似）
-local function NpcSongPlatformStreams(song, platform, timeId)
-    local daily = NpcSongDaily(song)
-    local style = PlatformStyle(song.dims, platform, 0, 0)
-    if timeId == "weekly" then
-        -- 近似本周累计：窗口内天数 × 日播放
-        return math.floor(daily * math.min(7, song.ageDays + 1) * platform.share * style)
-    end
-    return math.floor(daily * platform.share * style)
-end
-
-local function NpcSongKey(npc, index)
-    return "npc_" .. tostring(npc.name or npc.company or "npc") .. "_" .. tostring(index)
-end
-
 -- ===== 榜单构建 =====
 
 --- 构建单平台单时间维榜单
@@ -262,8 +186,6 @@ end
 ---@param at number 统计时刻
 local function BuildBoard(sim, platform, timeId, at)
     local state = sim.state
-    local RankingService = require("IdolCompany.Domain.RankingService")
-    RankingService.EnsureRankingNpcs(sim)
 
     local timeDef = CHART_TIMES[timeId] or CHART_TIMES.realtime
     local onChart = ON_CHART[timeDef.onChart or "realtime"]
@@ -272,7 +194,7 @@ local function BuildBoard(sim, platform, timeId, at)
     local entries = {}
     local prevEntries = {}
 
-    -- 我方作品
+    -- 我方作品（真实玩家作品，无 NPC 假作品池）
     for _, release in pairs(state.releases or {}) do
         if onChart(release, at) then
             local group = state.groups[release.groupId]
@@ -289,23 +211,6 @@ local function BuildBoard(sim, platform, timeId, at)
             })
         end
     end
-    -- NPC 竞争作品池（覆盖平台窗口，保证榜单位次充足）
-    for _, npc in ipairs(state.rankings.npc or {}) do
-        local pool = NpcSongPool(npc)
-        for index, song in ipairs(pool) do
-            if NpcSongOnChart(song, timeId, maxAgeDays) then
-                table.insert(entries, {
-                    key = NpcSongKey(npc, index),
-                    title = song.title,
-                    artist = npc.name,
-                    company = npc.company,
-                    streams = NpcSongPlatformStreams(song, platform, timeId),
-                    isNew = song.ageDays <= 2,
-                    me = false,
-                })
-            end
-        end
-    end
 
     -- 上一统计时刻的榜单（用于名次变化）
     local prevAt = at - timeDef.prevDelta
@@ -315,17 +220,6 @@ local function BuildBoard(sim, platform, timeId, at)
                 key = "release_" .. tostring(release.id),
                 streams = PlatformStreams(sim, release, platform, prevAt, timeId),
             })
-        end
-    end
-    for _, npc in ipairs(state.rankings.npc or {}) do
-        local pool = NpcSongPool(npc)
-        for index, song in ipairs(pool) do
-            if NpcSongOnChart(song, timeId, maxAgeDays) then
-                table.insert(prevEntries, {
-                    key = NpcSongKey(npc, index),
-                    streams = NpcSongPlatformStreams(song, platform, timeId),
-                })
-            end
         end
     end
     table.sort(prevEntries, function(a, b)
@@ -378,8 +272,6 @@ end
 --- 作品在指定平台 × 时间维榜的名次（与榜单同口径排序）
 local function ChartRankOf(sim, releaseId, platform, at, timeId)
     local state = sim.state
-    local RankingService = require("IdolCompany.Domain.RankingService")
-    RankingService.EnsureRankingNpcs(sim)
 
     local timeDef = CHART_TIMES[timeId or "realtime"]
     local onChart = ON_CHART[timeDef.onChart or "realtime"]
@@ -392,17 +284,6 @@ local function ChartRankOf(sim, releaseId, platform, at, timeId)
                 key = "release_" .. tostring(release.id),
                 streams = PlatformStreams(sim, release, platform, at, timeId),
             })
-        end
-    end
-    for _, npc in ipairs(state.rankings.npc or {}) do
-        local pool = NpcSongPool(npc)
-        for index, song in ipairs(pool) do
-            if NpcSongOnChart(song, timeId, maxAgeDays) then
-                table.insert(list, {
-                    key = NpcSongKey(npc, index),
-                    streams = NpcSongPlatformStreams(song, platform, timeId),
-                })
-            end
         end
     end
     table.sort(list, function(a, b) return a.streams > b.streams end)

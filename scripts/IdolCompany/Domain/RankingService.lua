@@ -1,5 +1,5 @@
 --[[
-  RankingService — 三轨榜与竞争池（本地假对手）
+  RankingService — 三轨榜与竞争池（全部由真实玩家构成，无 NPC 假数据）
 ]]
 
 local MathUtil = require("IdolCompany.Core.MathUtil")
@@ -9,56 +9,21 @@ local Catalogs = require("IdolCompany.Data.Catalogs")
 
 local RankingService = {}
 
+-- 保留函数名以兼容既有调用方；不再创建任何假 NPC，竞争数据由服务器注入的真实玩家排行提供。
 function RankingService.EnsureRankingNpcs(sim)
     local state = sim.state
-    state.rankings = state.rankings or { weeklyStage = 0, weekKey = Time.WeekKey(state.now), npc = {} }
-    -- 竞争池 16 家：本机玩家 + 15 家 NPC（周评级只发前 10 名奖牌）
-    if type(state.rankings.npc) == "table" and #state.rankings.npc >= 15 then return end
-    local templates = {
-        { name = "星野澪", company = "STARLIGHT", fans = 980, weeklyStage = 42, promoScore = 160, latestTitle = "《星轨》" },
-        { name = "沈知夏", company = "MUSE LAB", fans = 860, weeklyStage = 55, promoScore = 210, latestTitle = "《夏至》" },
-        { name = "韩智", company = "NEON WAVE", fans = 1240, weeklyStage = 38, promoScore = 190, latestTitle = "《潮汐》" },
-        { name = "裴娜准", company = "LILAC", fans = 720, weeklyStage = 61, promoScore = 240, latestTitle = "《准星》" },
-        { name = "周澄", company = "ECHO PARK", fans = 1500, weeklyStage = 28, promoScore = 130, latestTitle = "《回声》" },
-        { name = "苏晚晴", company = "MOONLIGHT", fans = 1050, weeklyStage = 50, promoScore = 220, latestTitle = "《晚晴》" },
-        { name = "陆思遥", company = "AURORA", fans = 920, weeklyStage = 58, promoScore = 200, latestTitle = "《极光》" },
-        { name = "乔以安", company = "CANDY BOX", fans = 680, weeklyStage = 66, promoScore = 250, latestTitle = "《糖盒》" },
-        { name = "白沐晴", company = "SUNRISE", fans = 1180, weeklyStage = 45, promoScore = 175, latestTitle = "《晨光》" },
-        { name = "叶星澜", company = "GALAXY", fans = 1320, weeklyStage = 35, promoScore = 185, latestTitle = "《星河》" },
-        { name = "夏知遥", company = "BREEZE", fans = 760, weeklyStage = 62, promoScore = 230, latestTitle = "《微风》" },
-        { name = "程亦宁", company = "NOVA", fans = 890, weeklyStage = 52, promoScore = 195, latestTitle = "《新星》" },
-        { name = "顾清欢", company = "LUMIN", fans = 640, weeklyStage = 68, promoScore = 260, latestTitle = "《清欢》" },
-        { name = "许念之", company = "TIDAL", fans = 1100, weeklyStage = 48, promoScore = 205, latestTitle = "《潮念》" },
-        { name = "林悦然", company = "BLOOM", fans = 970, weeklyStage = 56, promoScore = 215, latestTitle = "《绽放》" },
-    }
-    state.rankings.npc = {}
-    -- NPC 固定竞争梯度（不随玩家缩放）：前 10 名奖牌需要真实发展才能拿到
-    for i, t in ipairs(templates) do
-        table.insert(state.rankings.npc, {
-            name = t.name,
-            company = t.company,
-            fans = MathUtil.Round(1500 + (i - 1) * 2200 + (t.fans or 0)),
-            weeklyStage = t.weeklyStage + math.random(-5, 8),
-            promoScore = t.promoScore + math.random(-20, 40),
-            latestTitle = t.latestTitle,
-        })
-    end
+    state.rankings = state.rankings or { weeklyStage = 0, weekKey = Time.WeekKey(state.now) }
 end
 
---- 团体本周回归热度分：进行中回归（销量/涨粉/一位/舞台热度）+ 本周内结束的回归
+--- 团体本周回归热度分：进行中回归（销量）+ 本周内结束的回归（销量）
 local function GroupPromoHeat(release, weekStart)
     if not release then return 0 end
     if release.state == "published" and release.promo then
         return (release.promo.sales.units or 0) * 0.15
-            + (release.promo.stage.fanGain or 0) * 0.03
-            + (release.promo.stage.numberOnes or 0) * 40
-            + (release.promo.stage.heat or 0) * 0.5
     end
     if release.state == "ended" and release.summary
         and (release.summary.endedAt or 0) >= weekStart then
         return (release.summary.sales or 0) * 0.1
-            + (release.summary.stageFans or 0) * 0.05
-            + (release.summary.numberOnes or 0) * 30
     end
     return 0
 end
@@ -70,27 +35,23 @@ function RankingService.GetRankings(sim)
     if state.rankings.weekKey ~= weekKey then
         state.rankings.weekKey = weekKey
         state.rankings.weeklyStage = 0
-        -- NPC 周舞台也重置为基线抖动
-        for _, npc in ipairs(state.rankings.npc or {}) do
-            npc.weeklyStage = math.random(20, 80)
-        end
     end
 
     local myFans = state.resources.fans or 0
-    local myStage = state.rankings.weeklyStage or 0
-    local fansBoard, stageBoard, promoBoard, companyBoard, groupBoard = {}, {}, {}, {}, {}
-
-    table.insert(stageBoard, {
-        rank = 0, name = state.name, company = state.name, score = myStage, me = true, kind = "company",
-    })
-
-    for _, npc in ipairs(state.rankings.npc or {}) do
-        table.insert(stageBoard, {
-            rank = 0, name = npc.name, company = npc.company, score = npc.weeklyStage or 0, me = false, kind = "npc",
+    local fansBoard, promoBoard, companyBoard, groupBoard = {}, {}, {}, {}
+    -- 服务器注入的真实玩家竞争池（赛季分数），无 NPC
+    local realPool = {}
+    for _, real in ipairs(state.rankings.realPool or {}) do
+        table.insert(realPool, {
+            name = real.name or "经纪人",
+            company = real.company or "娱乐公司",
+            score = tonumber(real.score) or 0,
+            me = real.me == true,
+            userId = tostring(real.userId or ""),
         })
     end
 
-    -- 粉丝总榜：单个角色粉丝数（我方偶像 + NPC 角色）
+    -- 粉丝总榜：单个角色粉丝数（我方偶像，无 NPC 假角色）
     for _, idol in pairs(state.idols) do
         table.insert(fansBoard, {
             rank = 0,
@@ -102,31 +63,27 @@ function RankingService.GetRankings(sim)
             idolId = idol.id,
         })
     end
-    for _, npc in ipairs(state.rankings.npc or {}) do
-        table.insert(fansBoard, {
-            rank = 0, name = npc.name, company = npc.company, score = npc.fans or 0, me = false, kind = "npc_idol",
-        })
-    end
 
-    -- 公司实力榜（周更新）：粉丝*0.5 + 本周回归表现 + 周舞台分（与每周评级同口径）
+    -- 公司实力榜（周更新）：粉丝*0.5 + 本周回归表现 + 全服真实玩家赛季分
     local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
     local parts = CompanyGrowthService.WeeklyScoreParts(sim)
-    local myCompanyScore = parts.fans + parts.promo + parts.stage
+    local myCompanyScore = parts.fans + parts.promo
     table.insert(companyBoard, {
         rank = 0, name = state.name, company = "", score = myCompanyScore, me = true, kind = "company",
         fans = state.resources.fans or 0,
         parts = parts,
     })
-    for _, npc in ipairs(state.rankings.npc or {}) do
-        table.insert(companyBoard, {
-            rank = 0, name = npc.company, company = "",
-            score = MathUtil.Round(CompanyGrowthService.NpcCompanyScore(npc)),
-            fans = npc.fans or 0,
-            me = false, kind = "npc",
-        })
+    for _, real in ipairs(realPool) do
+        if not real.me then
+            table.insert(companyBoard, {
+                rank = 0, name = real.name, company = real.company, score = real.score,
+                fans = 0, me = false, kind = "real",
+                userId = real.userId,
+            })
+        end
     end
 
-    -- 团体热度榜（周更新）：我方组合（组合粉丝 + 本周回归热度） vs NPC 代表团体
+    -- 团体热度榜（周更新）：我方组合（组合粉丝 + 本周回归热度），无 NPC 代表团体
     local weekStart = Time.MondayStart(state.now)
     for _, group in ipairs(Shared.GetGroupList(state)) do
         local promoHeat = 0
@@ -161,17 +118,18 @@ function RankingService.GetRankings(sim)
             kind = "group",
         })
     end
-    for _, npc in ipairs(state.rankings.npc or {}) do
-        table.insert(groupBoard, {
-            rank = 0,
-            name = npc.company,
-            company = "",
-            latestTitle = npc.latestTitle or nil,
-            score = MathUtil.Round((npc.fans or 0) * 0.3 + (npc.promoScore or 0)),
-            me = false,
-            kind = "npc_group",
-        })
+
+    -- 排行榜必须有数据才能上：分数为 0（初始/无经营数据）的条目不上榜
+    local function KeepScored(board)
+        local list = {}
+        for _, entry in ipairs(board) do
+            if tonumber(entry.score or 0) > 0 then table.insert(list, entry) end
+        end
+        return list
     end
+    fansBoard = KeepScored(fansBoard)
+    companyBoard = KeepScored(companyBoard)
+    groupBoard = KeepScored(groupBoard)
 
     local function sortBoard(board)
         table.sort(board, function(a, b)
@@ -182,7 +140,6 @@ function RankingService.GetRankings(sim)
         return board
     end
     sortBoard(fansBoard)
-    sortBoard(stageBoard)
     sortBoard(companyBoard)
     sortBoard(groupBoard)
 
@@ -197,33 +154,30 @@ function RankingService.GetRankings(sim)
         end
     end
 
-    -- 宣发窗：本公司发行物 + NPC 假成绩（兼容保留）
+    -- 宣发窗：本公司发行物（真实作品，无 NPC 假成绩）
     for _, release in pairs(state.releases) do
         if release.state == "published" and release.promo then
             local group = state.groups[release.groupId]
-            local score = MathUtil.Round((release.promo.sales.units or 0) * 0.4 + (release.promo.stage.heat or 0) * 2 + (release.promo.stage.numberOnes or 0) * 50)
+            local score = MathUtil.Round((release.promo.sales.units or 0) * 0.4)
             table.insert(promoBoard, {
                 rank = 0,
                 name = "《" .. release.title .. "》",
                 company = group and group.name or state.name,
                 score = score,
                 sales = release.promo.sales.units,
-                heat = release.promo.stage.heat,
-                numberOnes = release.promo.stage.numberOnes,
                 me = true,
                 kind = "release",
                 releaseId = release.id,
             })
         elseif release.state == "ended" and release.summary then
             local group = state.groups[release.groupId]
-            local score = MathUtil.Round((release.summary.sales or 0) * 0.4 + (release.summary.numberOnes or 0) * 50 + (release.summary.sessions or 0) * 5)
+            local score = MathUtil.Round((release.summary.sales or 0) * 0.4)
             table.insert(promoBoard, {
                 rank = 0,
                 name = "《" .. release.title .. "》",
                 company = group and group.name or state.name,
                 score = score,
                 sales = release.summary.sales,
-                numberOnes = release.summary.numberOnes,
                 me = true,
                 kind = "release",
                 releaseId = release.id,
@@ -231,34 +185,20 @@ function RankingService.GetRankings(sim)
             })
         end
     end
-    for _, npc in ipairs(state.rankings.npc or {}) do
-        table.insert(promoBoard, {
-            rank = 0,
-            name = npc.latestTitle or ("《" .. npc.name .. " 新曲》"),
-            company = npc.company,
-            score = npc.promoScore or math.random(80, 400),
-            me = false,
-            kind = "npc",
-        })
-    end
+    promoBoard = KeepScored(promoBoard)
     sortBoard(promoBoard)
 
     return {
         weekKey = weekKey,
         fans = fansBoard,
-        stage = stageBoard,
         promo = promoBoard,
         company = companyBoard,
         groupHeat = groupBoard,
+        real = realPool,
         my = {
             fans = myFans,
-            weeklyStage = myStage,
             fansRank = (function()
                 for _, e in ipairs(fansBoard) do if e.me then return e.rank end end
-                return nil
-            end)(),
-            stageRank = (function()
-                for _, e in ipairs(stageBoard) do if e.me then return e.rank end end
                 return nil
             end)(),
             companyRank = (function()

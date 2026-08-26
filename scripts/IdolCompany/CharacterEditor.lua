@@ -169,7 +169,7 @@ local CATEGORIES = {
         { id = "taperedPants", name = "男偶像束脚裤", gender = "male" },
     } },
     { id = "outfit", label = "服装套装", options = {
-        { id = "none", name = "基础搭配" },
+        { id = "none", name = "不使用套装" },
         { id = "dress", name = "贴身连衣裙", gender = "female" },
         { id = "school", name = "校园舞台装", gender = "female" },
         { id = "pop", name = "甜酷打歌服", gender = "female" },
@@ -600,11 +600,11 @@ function CharacterEditor.CreateRandomAppearance(name, gender, randomIndex)
     return appearance
 end
 
-function CharacterEditor.DrawCharacter(ctx, appearance, x, baseY, scale, actionId, elapsed, liftAmount, pose)
+function CharacterEditor.DrawCharacter(ctx, appearance, x, baseY, scale, actionId, elapsed, liftAmount, pose, visual)
     local config = appearance or DefaultCharacter("随机练习生")
     pose = BuildPose(actionId or "idle", elapsed or 0, scale, pose)
     local skinColor = FindOption("skin", config.skin).color
-    CharacterDrawing.DrawCharacter(ctx, config, x, baseY, scale, pose, skinColor, elapsed, liftAmount)
+    CharacterDrawing.DrawCharacter(ctx, config, x, baseY, scale, pose, skinColor, elapsed, liftAmount, visual)
     return pose
 end
 
@@ -698,7 +698,9 @@ function CharacterEditor:DeleteSaved(index)
     return WriteData({ version = 4, current = ToSaveData(self.current), avatar = ToSaveData(self.avatar), saved = self.saved })
 end
 
-function CharacterEditor:Draw(ctx, fontId, width, height, elapsed, isOnboarding)
+---@param isOnboarding boolean|nil 捏脸流程模式（粉白底 + 预览区占 41%）
+---@param showName boolean|nil 是否在形象上方显示名字（默认 true；编辑成员外形时传 false，顶部已展示名字）
+function CharacterEditor:Draw(ctx, fontId, width, height, elapsed, isOnboarding, showName)
     local backgroundColor = isOnboarding and { 248, 244, 248, 255 } or { 184, 184, 184, 255 }
     CharacterDrawing.FillRect(ctx, 0, 0, width, height, backgroundColor)
 
@@ -711,13 +713,30 @@ function CharacterEditor:Draw(ctx, fontId, width, height, elapsed, isOnboarding)
     local pose = BuildPose(action.id, elapsed, previewScale * 0.92)
     CharacterDrawing.DrawBlockBody(ctx, self.current, width * 0.5, previewBottom - 22, previewScale * 0.92,
         FindOption("skin", self.current.skin).color, pose)
-    CharacterDrawing.Text(ctx, fontId, width * 0.5, previewTop + 22, 12,
-        NVG_ALIGN_CENTER + NVG_ALIGN_MIDDLE, COLORS.text, self.current.name)
+    if showName ~= false then
+        CharacterDrawing.Text(ctx, fontId, width * 0.5, previewTop + 22, 12,
+            NVG_ALIGN_CENTER + NVG_ALIGN_MIDDLE, COLORS.text, self.current.name)
+    end
     if not isOnboarding then
         CharacterDrawing.Text(ctx, fontId, width * 0.5, previewBottom - 10, 10,
             NVG_ALIGN_CENTER + NVG_ALIGN_MIDDLE, COLORS.muted,
             "当前动作 · " .. action.name .. " · " .. action.caption)
     end
+end
+
+-- 编辑成员外形：更换各部位的收费价格（客户端展示费用与服务端扣费共用同一张表）
+-- 价格以「万」为量级起步
+local APPEARANCE_EDIT_PRICES = {
+    top = 10000,     -- 上衣 1万
+    bottom = 10000,  -- 下装 1万
+    outfit = 30000,  -- 服装套装 3万
+    hat = 10000,     -- 帽子 1万
+    accessory = 10000,-- 饰品 1万
+}
+
+--- 换装价格表（只读，服务端扣费以此为权威，不信任客户端金额）
+function CharacterEditor.GetAppearanceEditPrices()
+    return APPEARANCE_EDIT_PRICES
 end
 
 return CharacterEditor

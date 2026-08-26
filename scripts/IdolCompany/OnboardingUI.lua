@@ -257,83 +257,101 @@ local function ColorSwatch(palette, selected, onClick)
 end
 
 local function BuildWelcome(controller)
-    return Root({
-        Card({
-            UI.Panel {
-                width = "100%",
-                padding = 18,
-                gap = 8,
-                borderRadius = 16,
-                backgroundColor = COLORS.hero,
-                children = {
-                    UI.Label { text = "LUMEN 娱乐", fontSize = 12, fontWeight = "bold", fontColor = COLORS.heroSub },
-                    UI.Label {
-                        text = "开一家属于你的偶像经纪公司",
-                        fontSize = 22,
-                        fontWeight = "bold",
-                        fontColor = COLORS.white,
-                        whiteSpace = "normal",
+    local children = {
+        UI.Panel {
+            width = "100%",
+            padding = 18,
+            gap = 8,
+            borderRadius = 16,
+            backgroundColor = COLORS.hero,
+            children = {
+                UI.Label { text = "LUMEN 娱乐", fontSize = 12, fontWeight = "bold", fontColor = COLORS.heroSub },
+                UI.Label {
+                    text = "开一家属于你的偶像经纪公司",
+                    fontSize = 22,
+                    fontWeight = "bold",
+                    fontColor = COLORS.white,
+                    whiteSpace = "normal",
+                },
+                UI.Label {
+                    text = "先设计经纪人形象，再给公司起一个闪亮的名字。",
+                    fontSize = 12,
+                    fontColor = COLORS.heroSub,
+                    whiteSpace = "normal",
+                    lineHeight = 1.45,
+                },
+            },
+        },
+        UI.Panel {
+            width = "100%",
+            flexDirection = "row",
+            gap = 8,
+            children = {
+                UI.Panel {
+                    flexGrow = 1, flexBasis = 0, padding = { 10, 8 }, gap = 4,
+                    borderRadius = 14, backgroundColor = COLORS.surfacePink,
+                    alignItems = "center",
+                    children = {
+                        UI.Label { text = "01", fontSize = 11, fontWeight = "bold", fontColor = COLORS.primary },
+                        UI.Label { text = "设计形象", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
                     },
-                    UI.Label {
-                        text = "先设计经纪人形象，再给公司起一个闪亮的名字。",
-                        fontSize = 12,
-                        fontColor = COLORS.heroSub,
-                        whiteSpace = "normal",
-                        lineHeight = 1.45,
+                },
+                UI.Panel {
+                    flexGrow = 1, flexBasis = 0, padding = { 10, 8 }, gap = 4,
+                    borderRadius = 14, backgroundColor = COLORS.chip,
+                    alignItems = "center",
+                    children = {
+                        UI.Label { text = "02", fontSize = 11, fontWeight = "bold", fontColor = COLORS.mintText },
+                        UI.Label { text = "填写姓名", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
+                    },
+                },
+                UI.Panel {
+                    flexGrow = 1, flexBasis = 0, padding = { 10, 8 }, gap = 4,
+                    borderRadius = 14, backgroundColor = { 255, 246, 220, 255 },
+                    alignItems = "center",
+                    children = {
+                        UI.Label { text = "03", fontSize = 11, fontWeight = "bold", fontColor = COLORS.lemonText },
+                        UI.Label { text = "公司开业", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
                     },
                 },
             },
-            UI.Panel {
-                width = "100%",
-                flexDirection = "row",
-                gap = 8,
-                children = {
-                    UI.Panel {
-                        flexGrow = 1, flexBasis = 0, padding = { 10, 8 }, gap = 4,
-                        borderRadius = 14, backgroundColor = COLORS.surfacePink,
-                        alignItems = "center",
-                        children = {
-                            UI.Label { text = "01", fontSize = 11, fontWeight = "bold", fontColor = COLORS.primary },
-                            UI.Label { text = "设计形象", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
-                        },
-                    },
-                    UI.Panel {
-                        flexGrow = 1, flexBasis = 0, padding = { 10, 8 }, gap = 4,
-                        borderRadius = 14, backgroundColor = COLORS.chip,
-                        alignItems = "center",
-                        children = {
-                            UI.Label { text = "02", fontSize = 11, fontWeight = "bold", fontColor = COLORS.mintText },
-                            UI.Label { text = "填写姓名", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
-                        },
-                    },
-                    UI.Panel {
-                        flexGrow = 1, flexBasis = 0, padding = { 10, 8 }, gap = 4,
-                        borderRadius = 14, backgroundColor = { 255, 246, 220, 255 },
-                        alignItems = "center",
-                        children = {
-                            UI.Label { text = "03", fontSize = 11, fontWeight = "bold", fontColor = COLORS.lemonText },
-                            UI.Label { text = "公司开业", fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
-                        },
-                    },
+        },
+        UI.Label {
+            text = "准备好后，就开始属于你的偶像经营之旅。",
+            fontSize = 12,
+            fontColor = COLORS.caption,
+            textAlign = "center",
+            whiteSpace = "normal",
+        },
+    }
+    -- 本地档案损坏/读取失败时告知玩家，避免静默重置造成困惑
+    if controller.loadWarning and controller.loadWarning ~= "" then
+        table.insert(children, UI.Panel {
+            width = "100%",
+            padding = 12,
+            gap = 4,
+            borderRadius = 14,
+            backgroundColor = COLORS.surfacePink,
+            children = {
+                UI.Label {
+                    text = controller.loadWarning,
+                    fontSize = 12,
+                    fontColor = COLORS.coral,
+                    whiteSpace = "normal",
+                    lineHeight = 1.4,
                 },
             },
-            UI.Label {
-                text = "准备好后，就开始属于你的偶像经营之旅。",
-                fontSize = 12,
-                fontColor = COLORS.caption,
-                textAlign = "center",
-                whiteSpace = "normal",
-            },
-            UI.Button {
-                text = "开始创建",
-                variant = "primary",
-                width = "100%",
-                height = 52,
-                fontSize = 15,
-                onClick = function() controller:StartNew() end,
-            },
-        }, { gap = 16, padding = 18 }),
+        })
+    end
+    table.insert(children, UI.Button {
+        text = "开始创建",
+        variant = "primary",
+        width = "100%",
+        height = 52,
+        fontSize = 15,
+        onClick = function() controller:StartNew() end,
     })
+    return Root({ Card(children, { gap = 16, padding = 18 }) })
 end
 
 local function BuildAppearance(controller)

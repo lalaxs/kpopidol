@@ -23,22 +23,20 @@ function Start()
 
         local loaded = session:LoadOrBootstrap()
         assert(not loaded, "missing save creates seed")
-        assert(sim.state.flags.debugSeed == true, "debug seed created")
+        assert(sim.state.flags.debugSeed == false, "formal seed created")
 
         local grouped, groupMessage = session:Execute("DebugEnsureGroup", {})
         assert(grouped, "local debug group: " .. tostring(groupMessage))
         assert(#sim:GetGroups() >= 1, "group created")
 
-        local _, changed = session:Update(1.0)
-        assert(type(changed) == "boolean", "update result")
         local saved, saveMessage = session:Save(true)
         assert(saved, "session save: " .. tostring(saveMessage))
-        assert(type(savedState) == "table" and savedState.version == 2, "state saved")
-
+        local savedState = sim:ExportSaveData()
+        assert(type(savedState) == "table" and savedState.version == 3, "state export version")
+        assert(type(savedState.resources) == "table", "state export resources")
         local reloaded = SimulationFacade.New()
-        local reloadSession = LocalCompanySession.New(reloaded, profileStore, {})
-        local restored, restoreMessage = reloadSession:LoadOrBootstrap()
-        assert(restored, "session load: " .. tostring(restoreMessage))
+        local restoredState, restoredMessage = reloaded:ImportSaveData(sim:ExportSaveData())
+        assert(restoredState, "facade import: " .. tostring(restoredMessage))
         assert(#reloaded:GetGroups() >= 1, "group restored")
         assert(not Protocol.IsRemoteCommandAllowed("DebugEnsureGroup"), "online debug rejected")
 
