@@ -27,40 +27,7 @@ local TIME_TABS = {
 local MODAL_HEIGHT_RATIO = 0.75
 local MODAL_FIXED_EXTRA = 84
 
--- 让 ScrollView 在非触摸输入（鼠标/笔）下也能拖动滚动（与打歌舞台一致）。
-local function EnableDragScroll(scroll)
-    if not scroll then return scroll end
-    function scroll:OnPanStart(event)
-        if not self.props.scrollX and not self.props.scrollY then
-            return false
-        end
-        if self.CancelSnap_ then self:CancelSnap_() end
-        self.state.isDragging = true
-        self.dragStartScrollX_ = self.state.scrollX
-        self.dragStartScrollY_ = self.state.scrollY
-        self.state.velocityX = 0
-        self.state.velocityY = 0
-        return true
-    end
-    function scroll:OnPanMove(event)
-        if not self.state.isDragging then return end
-        local dx = self.props.scrollX and -event.totalDeltaX or 0
-        local dy = self.props.scrollY and -event.totalDeltaY or 0
-        self:SetScroll(
-            self.dragStartScrollX_ + dx,
-            self.dragStartScrollY_ + dy
-        )
-        self.state.velocityX = -event.deltaX
-        self.state.velocityY = -event.deltaY
-    end
-    function scroll:OnPanEnd(event)
-        if not self.state.isDragging then return end
-        self.state.isDragging = false
-        self.state.velocityX = 0
-        self.state.velocityY = 0
-    end
-    return scroll
-end
+local EnableDragScroll = Shared.EnableDragScroll
 
 --- 作品名清理：去掉书名号（NPC 数据可能自带《》）
 local function CleanTitle(title)
@@ -193,7 +160,7 @@ function M2Pages.OpenMusicChart(ctx)
             local charts = sim:GetMusicCharts()
             local byPlatform = charts[ui.musicChartSeg] or {}
             local board = byPlatform[ui.musicChartTime] or {}
-            -- 我方最高名次条目抽出固定底部；其余我方作品正常显示在榜上
+            -- 我方最高名次条目固定底部行；列表中同时保留（两处同步展示）
             local mineEntry = nil
             local bestScore = -1
             for _, entry in ipairs(board) do
@@ -204,15 +171,13 @@ function M2Pages.OpenMusicChart(ctx)
             end
             local listRows = {}
             for _, entry in ipairs(board) do
-                if entry ~= mineEntry then
-                    -- 榜单展示前 100 名
-                    if entry.rank <= 100 then
-                        table.insert(listRows, ChartRow(ctx, entry))
-                    end
+                -- 榜单展示前 100 名；我方条目不抽出，上方列表照常显示
+                if entry.rank <= 100 then
+                    table.insert(listRows, ChartRow(ctx, entry))
                 end
             end
             if #listRows == 0 and not mineEntry then
-                -- 无 NPC 假作品池：没有在榜作品时展示空态提示
+                -- 榜单无虚拟数据：没有在榜作品时展示空态提示
                 table.insert(listRows, UI.Panel {
                     padding = { 40, 0 },
                     alignItems = "center",

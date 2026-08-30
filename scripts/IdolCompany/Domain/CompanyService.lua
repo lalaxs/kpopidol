@@ -268,6 +268,19 @@ end
 
 function CompanyService.DayRollover(sim, dayKey)
     local state = sim.state
+    -- 巨星身价：先按个人粉重算偶像日薪（粉丝越多日薪越高），再结算昨日薪酬
+    local notifyDelta = math.max(0, (Catalogs.SALARY_FAN and Catalogs.SALARY_FAN.notifyDelta) or 100)
+    for _, idol in pairs(state.idols) do
+        local oldSalary, newSalary = Schema.ApplyIdolFanSalary(idol)
+        if notifyDelta > 0 and math.abs(newSalary - oldSalary) >= notifyDelta then
+            Shared.PushNotice(state, string.format(
+                "%s 日薪随粉丝%s至 %s（个人粉 %s）",
+                idol.name,
+                newSalary >= oldSalary and "上涨" or "下调",
+                MathUtil.Round(newSalary),
+                MathUtil.Round(idol.personalFans or 0)))
+        end
+    end
     local payroll = 0
     for _, idol in pairs(state.idols) do
         -- 已退圈成员不再支付日薪
@@ -275,13 +288,17 @@ function CompanyService.DayRollover(sim, dayKey)
     end
     for _, staff in pairs(state.staff) do payroll = payroll + (staff.dailySalary or 0) end
     for _, teacher in pairs(state.teachers) do payroll = payroll + (teacher.dailySalary or 0) end
-    -- 归档昨日经营报告（涨粉 / 日薪支出），办公室「公司概况」展示；
+    -- 音源收入日结算：播放量变现（粉丝越多播放越高 → 收入越高），与专辑销量构成双收入引擎
+    local MusicChartService = require("IdolCompany.Domain.MusicChartService")
+    local streamRevenue = MusicChartService.SettleDailyRevenue(sim)
+    -- 归档昨日经营报告（涨粉 / 日薪支出 / 音源收入），办公室「公司概况」展示；
     -- 此时 state.dayKey 仍是上一日，dayStats 累积的是上一日全天的涨粉
     state.dailyReports = state.dailyReports or {}
     local dayStats = state.dayStats or {}
     state.dailyReports[state.dayKey] = {
         dayKey = state.dayKey,
         payrollPaid = payroll,
+        streamRevenue = streamRevenue,
         fanGain = dayStats.fanGain or 0,
         fanGainBySource = dayStats.fanGainBySource or {},
     }
@@ -318,23 +335,29 @@ function CompanyService.DayRollover(sim, dayKey)
         Shared.SyncCompanyFans(sim)
     end
     state.dayKey = dayKey
-    -- 跨自然周时：先结算公司评级（用本周舞台分），再重置周舞台
+    -- 跨自然周时：先结算公司评级，再推进周键
     local weekKey = Time.WeekKey(state.now)
-    state.rankings = state.rankings or { weeklyStage = 0, weekKey = weekKey }
+    state.rankings = state.rankings or { weekKey = weekKey }
     if state.rankings.weekKey ~= weekKey then
         local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
         CompanyGrowthService.SettleWeekly(sim)
         state.rankings.weekKey = weekKey
-        state.rankings.weeklyStage = 0
-        Shared.PushNotice(state, "新的一周：周舞台分已重置")
+        Shared.PushNotice(state, "新的一周：公司评级已结算")
     end
-    Shared.PushNotice(state, string.format("日切：已扣日薪 %s，资金 %s", MathUtil.Round(payroll), MathUtil.Round(state.resources.cash)))
+    Shared.PushNotice(state, streamRevenue > 0
+        and string.format("日切：已扣日薪 %s · 音源收入 +%s，资金 %s",
+            MathUtil.Round(payroll), MathUtil.Round(streamRevenue), MathUtil.Round(state.resources.cash))
+        or string.format("日切：已扣日薪 %s，资金 %s", MathUtil.Round(payroll), MathUtil.Round(state.resources.cash)))
 end
 
 function CompanyService.GetFinancialSummary(sim)
     local payroll = 0
     for _, idol in pairs(sim.state.idols) do
-        if idol.status ~= "retired" then payroll = payroll + (idol.dailySalary or 0) end
+        if idol.status ~= "retired" then
+            -- 巨星身价：按当前个人粉实时重算日薪并写回，保证概况页预估与日切扣款一致
+            Schema.ApplyIdolFanSalary(idol)
+            payroll = payroll + (idol.dailySalary or 0)
+        end
     end
     for _, staff in pairs(sim.state.staff) do payroll = payroll + (staff.dailySalary or 0) end
     for _, teacher in pairs(sim.state.teachers) do payroll = payroll + (teacher.dailySalary or 0) end

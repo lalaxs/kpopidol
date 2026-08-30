@@ -461,17 +461,6 @@ end
 
 -- ========== 发售专辑：选库存专辑（回归周期改到公开时选择） ==========
 
-local function AlbumTrackLine(sim, album)
-    local names = {}
-    local title = album and album.titleSongId and sim.state.songs[album.titleSongId]
-    if title then table.insert(names, "主打 " .. (title.title or "未命名")) end
-    for _, songId in ipairs((album and album.bsideSongIds) or {}) do
-        local song = sim.state.songs[songId]
-        if song then table.insert(names, song.title or "未命名") end
-    end
-    return table.concat(names, " / ")
-end
-
 function M2Pages.BuildReleaseWizardBody(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local kids = {}
@@ -489,11 +478,27 @@ function M2Pages.BuildReleaseWizardBody(ctx)
         local selected = ui.releaseAlbumId == album.id
         local aid = album.id
         local typeDef = Catalogs.ReleaseType(album.type)
+        local titleSong = album.titleSongId and sim.state.songs[album.titleSongId]
+        local trackCount = (album.titleSongId and 1 or 0) + #(album.bsideSongIds or {})
+        -- 标题行：标题 + 选中徽标（单选，不做勾选框，避免误解为可多选）
+        local headKids = {
+            UI.Label {
+                text = "《" .. (album.title or "未命名") .. "》",
+                fontSize = 15, fontWeight = "bold", fontColor = COLORS.text,
+                flexGrow = 1, flexShrink = 1, maxLines = 1,
+            },
+        }
+        if selected then
+            table.insert(headKids, Chip(UI, COLORS, "已选", true))
+        end
         table.insert(kids, UI.Panel {
-            padding = 12, gap = 6,
-            backgroundColor = selected and COLORS.chip or COLORS.surface,
+            padding = 12, gap = 8,
+            borderRadius = 14,
+            -- 弹窗底为纯白：未选中靠投影 + 圆角描边撑起卡片感，选中换浅粉底加深粉描边
+            backgroundColor = selected and COLORS.surfacePink or COLORS.surface,
             borderColor = selected and COLORS.primary or COLORS.line,
             borderWidth = selected and 2 or 1,
+            boxShadow = ctx.PANEL_SHADOW,
             onClick = function()
                 ui.releaseAlbumId = aid
                 ui.releaseType = album.type
@@ -503,30 +508,40 @@ function M2Pages.BuildReleaseWizardBody(ctx)
                 if ctx.RefreshModal then ctx.RefreshModal() end
             end,
             children = {
-                UI.Label { text = (selected and "✓ " or "") .. "《" .. (album.title or "未命名") .. "》", fontSize = 14, fontWeight = "bold", fontColor = COLORS.text },
-                UI.Label {
-                    text = (typeDef and typeDef.label or album.type) .. " · 筹备费 " .. FormatNumber(typeDef and typeDef.prepFee or 0),
-                    fontSize = 11, fontColor = COLORS.caption,
+                -- 条目结构与制作页「专辑」页签同构：标题行 / 类型·曲目数徽标行 / 主打行
+                UI.Panel {
+                    flexDirection = "row",
+                    alignItems = "center",
+                    gap = 8,
+                    children = headKids,
                 },
-                UI.Label { text = AlbumTrackLine(sim, album), fontSize = 11, fontColor = COLORS.text, whiteSpace = "normal" },
+                UI.Panel {
+                    flexDirection = "row",
+                    flexWrap = "wrap",
+                    gap = 6,
+                    children = {
+                        Chip(UI, COLORS, (typeDef and typeDef.label) or album.type or "专辑", false),
+                        Chip(UI, COLORS, tostring(trackCount) .. " 首", false),
+                    },
+                },
+                UI.Label {
+                    text = "主打  " .. (titleSong and titleSong.title or "未选主打"),
+                    fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, maxLines = 1,
+                },
             },
         })
     end
-    table.insert(kids, UI.Label {
-        text = "回归周期无需现在选择：确认筹备后进入筹备阶段，公开时再选定周期。",
-        fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
-    })
-
     return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = kids }
 end
 
 function M2Pages.OpenReleaseWizard(ctx, groupId, albumId)
     M2Pages.ResetReleaseWizard()
     ui.releaseGroupId = groupId
-    local group = GetGroup(ctx.simulation, groupId)
+    local sim = ctx.simulation
+    local group = GetGroup(sim, groupId)
     if group then ui.releaseParts = EqualParts(group.memberIds) end
     if albumId then
-        local album = ctx.simulation.state.albums[albumId]
+        local album = sim.state.albums[albumId]
         if album then
             ui.releaseAlbumId = album.id
             ui.releaseType = album.type
@@ -534,45 +549,84 @@ function M2Pages.OpenReleaseWizard(ctx, groupId, albumId)
             ui.releaseTitleSongId = album.titleSongId
             ui.releaseBsides = album.bsideSongIds or {}
         end
+    else
+        -- 未指定专辑时默认选中列表第一条（曲库按入库时间倒序，最上面 = 最新入库）
+        local albums = sim.GetGroupAlbums and sim:GetGroupAlbums(groupId, "library") or {}
+        local first = albums[1]
+        if first then
+            ui.releaseAlbumId = first.id
+            ui.releaseType = first.type
+            ui.releaseTitle = first.title
+            ui.releaseTitleSongId = first.titleSongId
+            ui.releaseBsides = first.bsideSongIds or {}
+        end
     end
     ctx.OpenModal({
         key = "release_wizard",
         title = "发售专辑",
+        -- 固定高度弹窗：总高约 57% 屏高（portrait fit，同回归档案/奖项殿堂机制），
+        -- 内容不足时底部留白，内容多时卡片列表内部滚动
+        modalFit = "portrait",
+        modalHeightRatio = 0.57,
         body = function() return M2Pages.BuildReleaseWizardBody(ctx) end,
         footer = function(close)
             local submitting = false
-            return UI_Footer(ctx, {
-                {
-                    text = "取消",
-                    variant = "secondary",
-                    onClick = close,
+            local UI, COLORS = ctx.UI, ctx.COLORS
+            -- 消耗排：发行筹备费展示在确认按钮上方（与制作专辑弹窗的"制作花费"同款）
+            local feeTypeDef = Catalogs.ReleaseType(ui.releaseType)
+            local costRow = UI.Panel {
+                flexDirection = "row",
+                alignItems = "center",
+                justifyContent = "space-between",
+                gap = 8,
+                padding = { 8, 12 },
+                backgroundColor = COLORS.disabled,
+                borderRadius = 10,
+                children = {
+                    UI.Label {
+                        text = "发行筹备费",
+                        fontSize = 11, fontWeight = "bold", fontColor = COLORS.caption,
+                    },
+                    UI.Label {
+                        text = ui.releaseAlbumId and FormatNumber(feeTypeDef and feeTypeDef.prepFee or 0) or "先选择专辑",
+                        fontSize = 12, fontWeight = "bold", fontColor = COLORS.hero, maxLines = 1,
+                    },
                 },
-                {
-                    text = "确认发售筹备",
-                    variant = "primary",
-                    onClick = function()
-                        if submitting then return end
-                        if not ui.releaseAlbumId then
-                            ctx.SetNotice("请选择要发售的专辑")
-                            return
-                        end
-                        -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再关闭弹窗
-                        submitting = Shared.SubmitCommand(ctx, "StartAlbumRelease", {
-                            albumId = ui.releaseAlbumId,
-                            groupId = ui.releaseGroupId,
-                            parts = ui.releaseParts,
-                        }, function(success)
-                            submitting = false
-                            if success then
-                                close()
-                                ui.groupsView = "detail"
-                                ui.selectedGroupId = ui.releaseGroupId
-                                if ctx.Rebuild then ctx.Rebuild() end
-                            end
-                        end)
-                    end,
+            }
+            -- 关闭走右上角 X，footer 只保留主操作按钮
+            return UI.Panel {
+                gap = 6,
+                children = {
+                    costRow,
+                    UI_Footer(ctx, {
+                        {
+                            text = "确认发售筹备",
+                            variant = "primary",
+                            onClick = function()
+                                if submitting then return end
+                                if not ui.releaseAlbumId then
+                                    ctx.SetNotice("请选择要发售的专辑")
+                                    return
+                                end
+                                -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再关闭弹窗
+                                submitting = Shared.SubmitCommand(ctx, "StartAlbumRelease", {
+                                    albumId = ui.releaseAlbumId,
+                                    groupId = ui.releaseGroupId,
+                                    parts = ui.releaseParts,
+                                }, function(success)
+                                    submitting = false
+                                    if success then
+                                        close()
+                                        ui.groupsView = "detail"
+                                        ui.selectedGroupId = ui.releaseGroupId
+                                        if ctx.Rebuild then ctx.Rebuild() end
+                                    end
+                                end)
+                            end,
+                        },
+                    }),
                 },
-            })
+            }
         end,
     })
 end

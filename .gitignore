@@ -45,3 +45,7 @@ tools/
 urhox-libs/
 AGENTS.md
 CLAUDE.md
+
+# Local scratch / debug artifacts
+t_w.txt
+t_write.txt

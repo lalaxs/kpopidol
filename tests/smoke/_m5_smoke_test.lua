@@ -90,6 +90,8 @@ function Start()
             end
         end
         assert(openShow, "open show")
+        -- 节目参与门槛（minGroupFans）测试豁免：抬高团粉盘越过组合粉丝校验
+        for _, g in pairs(sim.state.groups) do g.dedicatedFans = (g.dedicatedFans or 0) + 100000 end
         exec("BookShow", { releaseId = release.id, showId = openShow.id })
         assert(openShow.status == "booked" or sim.state.releases[release.id].promo.shows, "booked")
 

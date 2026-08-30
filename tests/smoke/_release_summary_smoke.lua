@@ -195,7 +195,6 @@ function Start()
             idolIds = { memberIds[1] },
             roomId = "practice_1",
             target = "prep_vocal",
-            intensity = "normal",
             startedAt = sim.state.now,
             endsAt = sim.state.now + 2 * Time.HOUR,
             releaseId = secondRelease.id,

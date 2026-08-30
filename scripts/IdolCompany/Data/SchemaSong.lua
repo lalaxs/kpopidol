@@ -113,7 +113,7 @@ function Schema.GradeFromQuality(quality)
     elseif quality >= 70 then return "B"
     elseif quality >= 60 then return "C"
     elseif quality >= 50 then return "D"
-    else return "E" end
+    else return "F" end -- 与 Schema.StatGrade（偶像属性）统一：最低档为 F，UI 配色表均含 F 无 E
 end
 
 function Schema.ClassifySong(dims)

@@ -27,20 +27,28 @@ local function RatingBadge(UI, ratingId, opts)
     }
 end
 
---- 解锁清单一行：名称 + 当前值 + 下一解锁提示
+--- 解锁清单一行：左侧 名称+当前值，右侧 下一解锁提示
 local function UnlockRow(UI, COLORS, opts)
     local unlocked = opts.unlocked
     local valueColor = unlocked and COLORS.mintText or COLORS.caption
-    local nextColor = unlocked and COLORS.mintText or COLORS.caption
     return UI.Panel {
-        flexDirection = "row", alignItems = "center", gap = 8,
+        flexDirection = "row",
+        alignItems = "center",
+        justifyContent = "space-between",
+        gap = 12,
         children = {
-            UI.Label { text = opts.label, fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, flexShrink = 0, maxLines = 1 },
-            UI.Label { text = opts.value, fontSize = 12, fontWeight = "bold", fontColor = valueColor, flexShrink = 0, maxLines = 1 },
+            UI.Panel {
+                flexDirection = "row", alignItems = "center", gap = 8,
+                flexShrink = 0,
+                children = {
+                    UI.Label { text = opts.label, fontSize = 12, fontWeight = "bold", fontColor = COLORS.text, maxLines = 1 },
+                    UI.Label { text = opts.value, fontSize = 12, fontWeight = "bold", fontColor = valueColor, maxLines = 1 },
+                },
+            },
             UI.Label {
-                text = opts.next or (unlocked and "已解锁" or "未解锁"),
-                fontSize = 10, fontColor = nextColor, flexGrow = 1, flexShrink = 1,
-                whiteSpace = "normal", maxLines = 1,
+                text = opts.next or (unlocked and "" or "未解锁"),
+                fontSize = 10, fontColor = COLORS.caption,
+                flexShrink = 1, maxLines = 1,
             },
         },
     }
@@ -57,15 +65,9 @@ function M2Pages.OpenCompanyPanel(ctx)
     ctx.OpenModal({
         key = "company_growth",
         title = "公司经营",
-        subtitle = "等级与每周评级",
-        modalSize = "sm",
+        modalSize = "md",
+        contentGap = 8,
         body = function()
-            local parts = rating.parts or {}
-            local partTotal = math.max(1, (parts.fans or 0) + (parts.promo or 0))
-            local partDefs = {
-                { id = "fans", label = "粉丝", value = parts.fans or 0 },
-                { id = "promo", label = "回归", value = parts.promo or 0 },
-            }
             local history = rating.history or {}
             local historyTail = {}
             for i = math.max(1, #history - 4), #history do
@@ -81,104 +83,62 @@ function M2Pages.OpenCompanyPanel(ctx)
             return UI.Panel {
                 gap = 12,
                 children = {
-                    -- 等级卡片
+                    -- 等级卡片：公司等级 + 评级徽章 + 经验进度条
                     UI.Panel {
-                        padding = 12, gap = 8,
+                        padding = 12, gap = 10,
                         backgroundColor = COLORS.surfacePink,
                         borderColor = COLORS.line, borderWidth = 1, borderRadius = 14,
                         children = {
                             UI.Panel {
-                                flexDirection = "row", alignItems = "center",
-                                justifyContent = "space-between", gap = 8,
+                                flexDirection = "row",
+                                alignItems = "center",
+                                justifyContent = "space-between",
+                                gap = 10,
                                 children = {
                                     UI.Label {
                                         text = string.format("公司等级 Lv.%d", growth.level or 1),
-                                        fontSize = 16, fontWeight = "bold", fontColor = COLORS.text,
+                                        fontSize = 22, fontWeight = "bold", fontColor = COLORS.text,
+                                        maxLines = 1,
                                     },
-                                    UI.Label {
-                                        text = growth.isMax and "已满级" or string.format("经验 %d / %d", growth.exp or 0, growth.expToNext or 0),
-                                        fontSize = 11, fontWeight = "bold",
-                                        fontColor = growth.isMax and COLORS.mintText or COLORS.caption,
-                                        maxLines = 1, flexShrink = 0,
-                                    },
+                                    RatingBadge(UI, rating.rating, { long = true, fontSize = 12, height = 28 }),
                                 },
                             },
                             UI.ProgressBar {
                                 value = growth.pct or 0, max = 1,
-                                height = 10, variant = "primary",
+                                height = 12, variant = "primary",
                                 showLabel = false,
                                 backgroundColor = COLORS.disabled,
                                 borderColor = COLORS.line, borderWidth = 1,
                             },
-                            UI.Label {
-                                text = "通过练习 / 休息 / 制作 / 活动 / 回归获得公司经验，提升等级可解锁更多上限。",
-                                fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
-                            },
                         },
                     },
-                    -- 评级卡片
+                    -- 本周评级：周评分 / 名次 + 近5周
                     UI.Panel {
                         padding = 12, gap = 8,
                         backgroundColor = COLORS.surface,
                         borderColor = COLORS.line, borderWidth = 1, borderRadius = 14,
                         children = {
                             UI.Panel {
-                                flexDirection = "row", alignItems = "center",
-                                justifyContent = "space-between", gap = 8,
+                                flexDirection = "row",
+                                alignItems = "center",
+                                justifyContent = "space-between",
+                                gap = 10,
                                 children = {
-                                    UI.Panel {
-                                        flexDirection = "row", alignItems = "center", gap = 8,
-                                        children = {
-                                            RatingBadge(UI, rating.rating, { long = true, fontSize = 12, height = 26 }),
-                                        },
+                                    UI.Label {
+                                        text = string.format("周评分 %s", FormatNumber(rating.weeklyScore or 0)),
+                                        fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, maxLines = 1,
                                     },
                                     UI.Label {
-                                        text = string.format("周评分 %s · 池内第 %s/%s",
-                                            FormatNumber(rating.weeklyScore or 0),
-                                            lastRankText,
-                                            lastTotalText),
+                                        text = string.format("本周池内第 %s / %s 名", lastRankText, lastTotalText),
                                         fontSize = 10, fontColor = COLORS.caption, maxLines = 1, flexShrink = 1,
                                     },
                                 },
-                            },
-                            -- 三构成条
-                            UI.Panel {
-                                flexDirection = "row", gap = 6, alignItems = "flex-end", height = 46,
-                                children = (function()
-                                    local bars = {}
-                                    for _, def in ipairs(partDefs) do
-                                        local ratio = (def.value or 0) / partTotal
-                                        table.insert(bars, UI.Panel {
-                                            flexGrow = 1, flexBasis = 0, gap = 3, alignItems = "center",
-                                            children = {
-                                                UI.Label { text = FormatNumber(def.value), fontSize = 9, fontWeight = "bold", fontColor = COLORS.text, maxLines = 1 },
-                                                UI.Panel {
-                                                    width = "100%", flexGrow = 1, justifyContent = "flex-end",
-                                                    borderRadius = 6,
-                                                    backgroundColor = COLORS.disabled,
-                                                    children = {
-                                                        UI.Panel {
-                                                            width = "100%",
-                                                            height = math.max(4, math.floor(34 * ratio)),
-                                                            borderRadius = 6,
-                                                            backgroundColor = (def.id == "fans" and COLORS.primary)
-                                                                or (def.id == "promo" and COLORS.mint)
-                                                                or COLORS.lemon,
-                                                        },
-                                                    },
-                                                },
-                                                UI.Label { text = def.label, fontSize = 9, fontColor = COLORS.caption, maxLines = 1 },
-                                            },
-                                        })
-                                    end
-                                    return bars
-                                end)(),
                             },
                             UI.Label {
                                 text = rating.ratingDef and rating.ratingDef.desc or "",
                                 fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
                             },
-                            -- 最近评级历史
+                            -- 近5周评级
                             #historyTail > 0 and UI.Panel {
                                 flexDirection = "row", alignItems = "center", gap = 8, flexWrap = "wrap",
                                 children = (function()
@@ -264,10 +224,6 @@ function M2Pages.OpenCompanyPanel(ctx)
                                         (unlocks.loungeRooms.cap or 1) + 1)
                                     or "已达最大规模",
                             }),
-                            UI.Label {
-                                text = "评级特权将在后续版本逐步开放（金牌/银牌/铜牌专属企划）。",
-                                fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
-                            },
                         },
                     },
                 },

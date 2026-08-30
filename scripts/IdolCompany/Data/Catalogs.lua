@@ -37,11 +37,14 @@ end
 function Catalogs.ProgramScoring(programOrId)
     local program = type(programOrId) == "string" and Catalogs.Program(programOrId) or programOrId
     if type(program) == "table" and type(program.scoring) == "table" and #program.scoring > 0 then return program.scoring end
-    if type(program) == "table" and program.category == "variety" then
+    if type(program) == "table" and (program.category == "variety" or program.category == "radio") then
+        -- 综艺/电台：表现 + 临场互动 + 观众反应为主轴，另抽一部分趋势热度权重；
+        -- interaction/audience 轴取 live.axisTally 累计，sns 取组合趋势热度折算
         return {
-            { id = "performance", label = "综艺表现", weight = 45, hint = "成员完成度、临场反应与节目节奏" },
-            { id = "interaction", label = "临场互动", weight = 30, hint = "接梗、游戏、主持追问与队友配合" },
-            { id = "audience", label = "观众反应", weight = 25, hint = "现场笑声、欢呼与话题扩散" },
+            { id = "performance", label = "综艺表现", weight = 40, hint = "成员完成度、临场反应与节目节奏" },
+            { id = "interaction", label = "临场互动", weight = 25, hint = "接梗、游戏、主持追问与队友配合" },
+            { id = "audience", label = "观众反应", weight = 20, hint = "现场笑声、欢呼与话题扩散" },
+            { id = "sns", label = "趋势热度", weight = 15, hint = "组合近期网络社区趋势热度折算" },
         }
     end
     return {
@@ -51,8 +54,9 @@ function Catalogs.ProgramScoring(programOrId)
     }
 end
 function Catalogs.ProgramNeedsSong(programOrId)
+    -- 打歌 / 综艺 / 电台统一要求从回归专辑中选择上场曲目；program 为空时保守返回 false。
     local program = type(programOrId) == "string" and Catalogs.Program(programOrId) or programOrId
-    return type(program) == "table" and program.category == "music_show"
+    return type(program) == "table"
 end
 
 Catalogs.STYLES = {
@@ -310,12 +314,8 @@ end
 
 Catalogs.WINDOW_DAYS = { 1, 3, 5, 7 }
 
-Catalogs.INTENSITY = {
-    free = { id = "free", label = "自由", gain = 0.85, stamina = 0.55, risk = 0.04 },
-    easy = { id = "easy", label = "轻松", gain = 0.55, stamina = 0.35, risk = 0.02 },
-    normal = { id = "normal", label = "标准", gain = 1.0, stamina = 0.7, risk = 0.06 },
-    hard = { id = "hard", label = "特训", gain = 1.55, stamina = 1.25, risk = 0.14 },
-}
+-- 训练强度档位（轻松/标准/特训）已取消：训练/上课统一按原"标准"档数值结算，
+-- 见 PracticeService.PRACTICE_GAIN / PRACTICE_COST。
 
 -- 训练目标分层：
 -- 1) 基础技能（练习室常驻）：只加个人属性，不推进专辑
@@ -354,8 +354,8 @@ Catalogs.PRODUCTION_TIERS = {
     { tier = 2, name = "基础企划", fee = 10000, hours = 1, desc = "常规制作规格。完成度稳定，适合大多数新曲。" },
     { tier = 3, name = "标准制作", fee = 15000, hours = 1.5, desc = "完整企划制作。编曲与混音更完整，质量上限更高。" },
     { tier = 4, name = "精修混音", fee = 20000, hours = 2, desc = "加长精修周期。细节与记忆点更好，适合冲榜曲。" },
-    { tier = 5, name = "豪华企划", fee = 35000, hours = 3, desc = "宣发向大制作。制作周期中等，质量上限明显抬高。" },
-    { tier = 6, name = "殿堂工程", fee = 55000, hours = 4, desc = "顶级工程档。周期较长，适合代表作与正规主打。" },
+    { tier = 5, name = "豪华企划", fee = 35000, hours = 3, unlockLevel = 6, desc = "宣发向大制作。制作周期中等，质量上限明显抬高。" },
+    { tier = 6, name = "殿堂工程", fee = 55000, hours = 4, unlockLevel = 12, desc = "顶级工程档。周期较长，适合代表作与正规主打。" },
 }
 
 Catalogs.PERFORMANCE_PRESETS = {
@@ -530,25 +530,28 @@ Catalogs.STARLIGHT = {
 -- 看广告福利：房间页左侧「福利」入口打开福利弹窗。
 -- 每日福利：每日看广告满 7 次，档位 1/3/5/7 达标后可领取加速券奖励（按现实日期重置）。
 -- 永久福利：累计看广告数，节点 20/40/60/80/100 领取后永久生效。
+-- 广告券（ad_ticket）：奖励型广告播放前可消耗 1 张直接跳过广告获得奖励，
+--   每日档位少量分布；节点 40 解锁后进入每日礼包（每日刷新），节点 100 一次性发放 99 张，
+--   见 AdRewardService（TICKET_ITEM）。
 Catalogs.WELFARE = {
     dailyMax = 7,                                  -- 每日福利进度条上限（看满 7 个广告）
-    dailyTiers = {                                 -- 每日档位：达标后可领取加速券
+    dailyTiers = {                                 -- 每日档位：达标后可领取加速券/广告券
         { count = 1, items = { speed_5m = 1 }, label = "5分钟加速券 ×1" },
-        { count = 3, items = { speed_10m = 2 }, label = "10分钟加速券 ×2" },
+        { count = 3, items = { speed_10m = 2, ad_ticket = 1 }, label = "10分钟加速券 ×2 + 广告券 ×1" },
         { count = 5, items = { speed_30m = 1 }, label = "30分钟加速券 ×1" },
-        { count = 7, items = { speed_60m = 2 }, label = "60分钟加速券 ×2" },
+        { count = 7, items = { speed_60m = 2, ad_ticket = 1 }, label = "60分钟加速券 ×2 + 广告券 ×1" },
     },
-    permanentNodes = {                             -- 永久节点（达成节点后可领取）
+    permanentNodes = {                             -- 永久节点（达成节点后可领取；items 为领取时的一次性道具）
         { node = 20, label = "每日可领取 3 星光" },
-        { node = 40, label = "每日赠送加速券" },
+        { node = 40, label = "每日赠送加速券 + 广告券" },
         { node = 60, label = "资金获取 +10%" },
         { node = 80, label = "粉丝获取 +10%" },
-        { node = 100, label = "每日默认解锁全部档位" },
+        { node = 100, label = "每日默认解锁全部档位", items = { ad_ticket = 99 } },
     },
     starNode = 20,                                 -- 节点 20：解锁「每日可领取 3 星光」
     starDaily = 3,                                 -- 每日可领取的星光数
-    ticketNode = 40,                               -- 节点 40：解锁「每日赠送加速券」
-    ticketDaily = { speed_10m = 2 },               -- 每日赠送的加速券礼包
+    ticketNode = 40,                               -- 节点 40：解锁「每日赠送加速券 + 广告券」
+    ticketDaily = { speed_10m = 2, ad_ticket = 2 },-- 每日赠送的加速券 + 广告券礼包（按现实日期刷新）
     cashNode = 60,                                 -- 节点 60：资金获取加成
     cashBonusMul = 0.10,                           -- 资金获取 +10%
     fanNode = 80,                                  -- 节点 80：粉丝获取加成
@@ -565,6 +568,15 @@ Catalogs.SPEED_UP_ITEMS = {
     speed_60m = { id = "speed_60m", label = "60分钟加速券", minutes = 60, seconds = 3600, icon = "🎟️" },
 }
 Catalogs.SPEED_UP_ORDER = { "speed_5m", "speed_10m", "speed_30m", "speed_60m" }
+
+-- 广告直通奖励（激励视频）：加速弹窗 / 资源弹窗的「看广告」即时福利。
+-- 与 WelfareService 进度型福利相互独立：这里直接发放奖励或立即结算任务；
+-- 每日判定使用现实时间（os.time()），见 AdRewardService。
+Catalogs.AD_REWARDS = {
+    speedCompleteDailyLimit = 5, -- 加速弹窗「看广告立即完成」每日上限（按现实日期重置）
+    cashGain = 10000,            -- 资源弹窗「看广告获得资金」单次金额
+    starlightGain = 3,           -- 资源弹窗「看广告获得星光」单次数量
+}
 
 function Catalogs.StyleLabel(id)
     return Catalogs.STYLE_LABEL[id] or tostring(id)

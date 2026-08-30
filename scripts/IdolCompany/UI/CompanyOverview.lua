@@ -27,40 +27,7 @@ local CHART_PLATFORM_ORDER = {
 local MODAL_HEIGHT_RATIO = 0.78
 local MODAL_FIXED_EXTRA = 84
 
--- 让 ScrollView 在非触摸输入（鼠标/笔）下也能拖动滚动（与打歌舞台/音源榜一致）
-local function EnableDragScroll(scroll)
-    if not scroll then return scroll end
-    function scroll:OnPanStart(event)
-        if not self.props.scrollX and not self.props.scrollY then
-            return false
-        end
-        if self.CancelSnap_ then self:CancelSnap_() end
-        self.state.isDragging = true
-        self.dragStartScrollX_ = self.state.scrollX
-        self.dragStartScrollY_ = self.state.scrollY
-        self.state.velocityX = 0
-        self.state.velocityY = 0
-        return true
-    end
-    function scroll:OnPanMove(event)
-        if not self.state.isDragging then return end
-        local dx = self.props.scrollX and -event.totalDeltaX or 0
-        local dy = self.props.scrollY and -event.totalDeltaY or 0
-        self:SetScroll(
-            self.dragStartScrollX_ + dx,
-            self.dragStartScrollY_ + dy
-        )
-        self.state.velocityX = -event.deltaX
-        self.state.velocityY = -event.deltaY
-    end
-    function scroll:OnPanEnd(event)
-        if not self.state.isDragging then return end
-        self.state.isDragging = false
-        self.state.velocityX = 0
-        self.state.velocityY = 0
-    end
-    return scroll
-end
+local EnableDragScroll = Shared.EnableDragScroll
 
 --- 公司实力榜奖牌（前 10 名上榜区），未上榜返回 nil
 local function CompanyMedal(rank)
@@ -206,10 +173,24 @@ function M2Pages.OpenCompanyOverview(ctx)
             -- ===== 昨日经营报告 =====
             table.insert(kids, SectionTitle("昨日经营报告"))
             local reportKids = {
-                -- 日薪支出 | 涨粉 双大数字对比
+                -- 音源收入 | 日薪支出 | 涨粉 三大数字对比
                 UI.Panel {
                     flexDirection = "row", gap = 10,
                     children = {
+                        UI.Panel {
+                            flexGrow = 1, flexBasis = 0,
+                            alignItems = "center", gap = 2,
+                            padding = { 12, 10 },
+                            borderRadius = 14,
+                            backgroundColor = COLORS.surfacePink,
+                            children = {
+                                UI.Label { text = "音源收入", fontSize = 10, fontColor = COLORS.caption, maxLines = 1 },
+                                UI.Label {
+                                    text = "+" .. FormatNumber(yesterday.streamRevenue or 0),
+                                    fontSize = 20, fontWeight = "bold", fontColor = COLORS.mintText, maxLines = 1,
+                                },
+                            },
+                        },
                         UI.Panel {
                             flexGrow = 1, flexBasis = 0,
                             alignItems = "center", gap = 2,

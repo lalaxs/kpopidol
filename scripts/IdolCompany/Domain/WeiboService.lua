@@ -36,7 +36,7 @@ local HOT_AGE_STAGES = {
     { maxHours = 8,  rate = 0.18 },  -- 冷却期：加速下降
     { maxHours = nil, rate = 0.30 }, -- 尾声：快速过气
 }
-local MAX_COMMENTS = 20      -- 单条微博评论区上限
+local MAX_COMMENTS = 10      -- 单条微博评论固定 10 条（发布时一次性生成；超出按最旧裁掉）
 local MAX_POSTS = 500        -- 微博流保护性上限（实际不限制：正常游玩不会触到，仅防御极端数据膨胀）
 -- 评论区持久化窗口见 Schema.TrimWeiboCommentsForSave（仅最近 30 帖保留评论，更旧的可确定性重建）
 
@@ -111,15 +111,13 @@ local function EnsureState(sim)
     wb.hot = wb.hot or {}
     wb.posts = wb.posts or {}
     wb._seq = tonumber(wb._seq) or 0
+    -- 热搜运营共享冷却：玩家对任意热搜做加热/压热搜后，所有热搜在冷却期内均不可再运营
+    wb.trendOpAt = tonumber(wb.trendOpAt) or 0
     wb._trendAcc = tonumber(wb._trendAcc) or 0
     wb._postAcc = tonumber(wb._postAcc) or 0
     wb.trendSettlementAt = tonumber(wb.trendSettlementAt) or tonumber(sim.state.now) or 0
     PurgeDefaultHotTopics(wb)
     return wb
-end
-
-function WeiboService.NormalizeState(sim)
-    return Schema.NormalizeWeibo(sim.state)
 end
 
 local function Pick(list)
@@ -153,6 +151,13 @@ local function HotEntryKey(entry)
         tostring(entry.targetId or ""),
         tostring(entry.text or ""),
     }, "|")
+end
+
+--- 热搜排序比较器：热度降序，同热度按 id 稳定排序（GetHotSearch / SortAndTrim 共用一份）
+local function HotSortComparator(a, b)
+    local ha, hb = tonumber(a.heat) or 0, tonumber(b.heat) or 0
+    if ha == hb then return tostring(a.id or "") < tostring(b.id or "") end
+    return ha > hb
 end
 
 local function NextHotId(board)
@@ -193,36 +198,44 @@ local function InsertPost(sim, kind, text, group, opts)
         likes = likes,
         reposts = MathUtil.Round(likes * (0.2 + math.random() * 0.3)),
         comments = {},
-        _ambientAcc = 0,
     }
     local wb = EnsureState(sim)
     table.insert(wb.posts, 1, post)
     while #wb.posts > MAX_POSTS do
         table.remove(wb.posts)
     end
+    -- 评论固定 10 条：发布时一次性刷出（不随时间追加，也不等打开弹窗懒加载）；
+    -- 后续事件追加的定向评论（如出道成员点评）会按最旧裁掉补位，总数保持 10
+    WeiboService.EnsurePostComments(sim, post, MAX_COMMENTS)
     -- 存档瘦身：仅最近 POST_COMMENTS_PERSIST 条微博保留评论区，更旧的清空
     -- （玩家打开旧帖时 EnsurePostComments 会按需重新补齐，数据可确定性重建）
     Schema.TrimWeiboCommentsForSave(wb)
     return post
 end
 
---- 成员关注度：被讨论的潜力（话题性）。
--- 现实逻辑：人气（粉丝量）是讨论度的主导——实力差但人气高的明星照样被大量讨论；
--- 实力只是微量辅助（实力强有一点加成），Part 曝光带来镜头关注。
--- 范围约 5~74 分，门槛见各调用处 attentionMin。
-local function MemberFeedbackScore(sim, idol, release)
+--- 成员基础关注度：人气（主导）+ Part 曝光 + 属性辅助，不含特质加成。
+-- MemberFeedbackScore（含特质，出道/回归点评选人）与个人趋势热度输入
+-- （WeiboEvents 的 AmbientAttention，经 deps 注入）共用同一份权重，避免两处调参漂移。
+local function MemberAttentionBase(idol, release)
     local stats = idol.stats or {}
     local avg = ((stats.vocal or 50) + (stats.dance or 50) + (stats.stage or 50)
         + (stats.rap or 50) + (stats.looks or 50)) / 5
     -- 粉丝人气：讨论基数的主导（0~38 分，600 粉封顶）
     local fansScore = math.min(1, (idol.personalFans or 0) / 600) * 38
     -- Part 曝光：镜头越多越容易被讨论（0~18 分）
-    local partScore = math.max(0, math.min(100, (release.parts and release.parts[idol.id]) or 0)) * 0.18
+    local partScore = math.max(0, math.min(100, (release and release.parts and release.parts[idol.id]) or 0)) * 0.18
     -- 实力辅助：表现好有一点加成，但不是主导（约 5~12 分）
     local skillScore = avg * 0.12
+    return fansScore + partScore + skillScore
+end
+
+--- 成员关注度：被讨论的潜力（话题性）= 基础关注度 + 天赋趋势加成。
+-- 现实逻辑：人气（粉丝量）是讨论度的主导——实力差但人气高的明星照样被大量讨论；
+-- 实力只是微量辅助（实力强有一点加成），Part 曝光带来镜头关注。
+-- 范围约 5~74 分，门槛见各调用处 attentionMin。
+local function MemberFeedbackScore(sim, idol, release)
     -- 天赋：个人趋势热度加减（舞台怪物/死忠磁铁 +，弱不禁风/冒失鬼 +，冷面等见各自 effects）
-    local traitBonus = Shared.TraitSum(idol.traits, "trendScore")
-    return fansScore + partScore + skillScore + traitBonus
+    return MemberAttentionBase(idol, release) + Shared.TraitSum(idol.traits, "trendScore")
 end
 
 --- 按「评论基调 × 热搜舆论方向」计算赞/踩，模拟真实舆论反差：
@@ -313,13 +326,6 @@ local function AppendComments(post, comments, now)
     end
 end
 
-function WeiboService.GetActiveTrendEntries(sim)
-    if sim._hotBoardProvider then
-        return sim._hotBoardProvider() or {}
-    end
-    return EnsureState(sim).hot or {}
-end
-
 --- 按热度降序返回热搜榜，附带 rank 序号。
 -- 返回条目为浅拷贝（rank 只写在副本上），避免展示层字段污染持久化 state。
 function WeiboService.GetHotSearch(sim)
@@ -330,11 +336,7 @@ function WeiboService.GetHotSearch(sim)
         for key, value in pairs(item) do copy[key] = value end
         table.insert(list, copy)
     end
-    table.sort(list, function(a, b)
-        local ha, hb = tonumber(a.heat) or 0, tonumber(b.heat) or 0
-        if ha == hb then return tostring(a.id) < tostring(b.id) end
-        return ha > hb
-    end)
+    table.sort(list, HotSortComparator)
     for index, item in ipairs(list) do
         item.rank = index
     end
@@ -842,14 +844,158 @@ end
 --- 排序 + 容量截断（原地操作）
 function WeiboService.SortAndTrim(entries)
     if type(entries) ~= "table" then return end
-    table.sort(entries, function(a, b)
-        local ha, hb = tonumber(a.heat) or 0, tonumber(b.heat) or 0
-        if ha == hb then return tostring(a.id or "") < tostring(b.id or "") end
-        return ha > hb
-    end)
+    table.sort(entries, HotSortComparator)
     while #entries > MAX_HOT do
         table.remove(entries, #entries)
     end
+end
+
+--- ===== 热搜运营（花钱干预热度：加热 / 压热搜）=====
+
+--- 运营花费/效果计划（UI 展示与 OperateHotTopic 共用一份口径，避免两处调参漂移）。
+-- heat：当前热度（万）；action："boost"（加热）| "suppress"（压热搜）
+-- 返回 effect（热度变化量，正数）与 cost（资金）；无效 action 返回 0, 0。
+function WeiboService.TrendOpPlan(heat, action)
+    local opConfig = (Catalogs.WEIBO_TREND_OP or {})[action]
+    if type(opConfig) ~= "table" then return 0, 0 end
+    local effect = MathUtil.Round(math.max(0, tonumber(heat) or 0) * (tonumber(opConfig.ratio) or 0.25))
+    effect = math.max(tonumber(opConfig.minEffect) or 15, effect)
+    effect = math.min(tonumber(opConfig.maxEffect) or 80, effect)
+    local cost = MathUtil.Round(effect * (tonumber(opConfig.costPer) or 200))
+    return effect, cost
+end
+
+--- 运营事件构造：复制目标词条的身份字段，op 区分加热/压制。
+-- eventId 加后缀保持唯一，避免与原事件在 PublishEvent 去重表/事件日志里冲突；
+-- eventKey 与各维度字段沿用目标词条，事件重放时按 HotEntryKey 合并回同一条目。
+-- value：boost = 加热后的新绝对热度（max 合并）；suppress = 压后热度锚点（min 合并，幂等）。
+function WeiboService.MakeTrendOpEvent(target, action, value, at)
+    return {
+        op = action,
+        eventId = tostring(target.eventId or target.eventKey or target.text or "hot")
+            .. ((action == "suppress") and "+s" or "+b") .. tostring(math.floor(tonumber(at) or 0)),
+        eventKey = target.eventKey,
+        ownerId = target.ownerId,
+        source = target.source,
+        kind = target.kind,
+        text = target.text,
+        heat = value,
+        at = at,
+        groupId = target.groupId,
+        releaseId = target.releaseId,
+        songId = target.songId,
+        groupName = target.groupName,
+        groupStyle = target.groupStyle,
+        songTitle = target.songTitle,
+        albumTitle = target.albumTitle,
+        memberName = target.memberName,
+        detail = target.detail,
+        tone = target.tone,
+        targetType = target.targetType,
+        targetId = target.targetId,
+        feedback = target.feedback,
+    }
+end
+
+--- 压热搜事件应用：把目标词条热度压到 event.heat（压后热度锚点，绝对值）。
+-- 用 min(当前热度, 锚点) 而非减法：事件日志可能对同一事件重放多次（eventLog 内存与
+-- 云端桶收集并存），减法不幂等会重复扣减；min 语义天然幂等，且不会把词条"反向加热"。
+-- 热度压到出榜线（HOT_LIVE_HEAT）以下时词条直接移出榜单；目标不在榜时为 no-op。
+function WeiboService.ApplySuppressEntry(board, event)
+    board = board or {}
+    local entries = board.hot or board.entries
+    if type(entries) ~= "table" or not event then return nil end
+    local targetHeat = math.max(0, tonumber(event.heat) or 0)
+    for index, item in ipairs(entries) do
+        if HotEntryKey(item) == HotEntryKey(event) then
+            item.heat = math.min(tonumber(item.heat) or 0, targetHeat)
+            item.at = tonumber(event.at) or item.at
+            if item.heat < HOT_LIVE_HEAT then
+                table.remove(entries, index)
+                return nil
+            end
+            WeiboService.SortAndTrim(entries)
+            return item
+        end
+    end
+    return nil
+end
+
+--- 热搜运营主入口：花钱对某条热搜「加热」（提升热度）或「压热搜」（压低热度）。
+-- 生效范围：榜单内所有热搜（自己的与其他玩家的趋势均可运营）。
+-- 多人：目标取全局权威榜（_hotBoardProvider），应用走 _hotBoardOperator（运营事件进入
+--       全局事件日志，重建可重放——直接改词条热度会在 TrySync 重建时被覆盖）；
+-- 单机：目标与应用都落在本地榜（state.weibo.hot），随存档持久化。
+-- 返回 Shared.Ok/Fail，result 携带 { action, entryId, heat, effect, cost }。
+function WeiboService.OperateHotTopic(sim, entryId, action)
+    local wb = EnsureState(sim)
+    if action ~= "boost" and action ~= "suppress" then
+        return Shared.Fail("未知的热搜运营操作")
+    end
+    local actionName = (action == "suppress") and "压热搜" or "加热"
+    -- 目标词条：多人取全局权威榜，单机取本地榜
+    local source = wb.hot or {}
+    if sim._hotBoardProvider then
+        source = sim:_hotBoardProvider() or {}
+    end
+    local target
+    for _, item in ipairs(source) do
+        if tostring(item.id or "") == tostring(entryId or "") then
+            target = item
+            break
+        end
+    end
+    if not target then
+        return Shared.Fail("这条热搜已不在榜上，无法继续运营")
+    end
+    local now = tonumber(sim.state.now) or 0
+    -- 冷却：玩家级共享冷却——运营任一条热搜后，所有热搜在冷却期内均不可再运营
+    local cooldown = math.max(0, tonumber((Catalogs.WEIBO_TREND_OP or {}).cooldown) or 0)
+    local lastOp = tonumber(wb.trendOpAt) or 0
+    if cooldown > 0 and now - lastOp < cooldown then
+        local remainMinutes = math.ceil((cooldown - (now - lastOp)) / 60)
+        return Shared.Fail(string.format("热搜运营冷却中，%d 分钟后才能再次运营", remainMinutes))
+    end
+    local heat = math.max(0, tonumber(target.heat) or 0)
+    local effect, cost = WeiboService.TrendOpPlan(heat, action)
+    if effect <= 0 or cost <= 0 then
+        return Shared.Fail("当前热度无需此操作")
+    end
+    local resources = sim.state.resources
+    local cash = tonumber(resources and resources.cash) or 0
+    if cash < cost then
+        return Shared.Fail(string.format("资金不足：%s需 %d 资金（当前 %d）", actionName, cost, cash))
+    end
+    resources.cash = cash - cost
+    -- 记录运营时间：启动所有热搜的共享冷却
+    wb.trendOpAt = now
+
+    -- 构造运营事件并应用：boost 携带新绝对热度（ApplyHotEntry max 合并），
+    -- suppress 携带压后热度锚点（ApplySuppressEntry min 合并，可把词条压出榜）。
+    local opValue = (action == "suppress") and (heat - effect) or (heat + effect)
+    local event = WeiboService.MakeTrendOpEvent(target, action, opValue, now)
+    local applied
+    if sim._hotBoardOperator then
+        -- 冒号调用：隐式传 sim，注入函数签名 (sim, target, action, value, at)，与 SetHotSubmitter 同约定
+        applied = sim:_hotBoardOperator(target, action, opValue, now)
+    elseif action == "suppress" then
+        applied = WeiboService.ApplySuppressEntry(wb, event)
+    else
+        applied = WeiboService.ApplyHotEntry(wb, event)
+    end
+    local fallbackHeat = (action == "suppress") and math.max(0, heat - effect) or (heat + effect)
+    local finalHeat = math.max(0, tonumber(applied and applied.heat) or fallbackHeat)
+    Shared.PushNotice(sim.state, string.format("%s成功：%s 热度%s%d万（-%d 资金）",
+        actionName, tostring(target.text or ""), (action == "suppress") and "压低" or "提升", effect, cost))
+    if sim._SyncLegacyViews then sim:_SyncLegacyViews() end
+    return Shared.Ok(string.format("%s成功，热度%s%d万", actionName,
+        (action == "suppress") and "压低" or "提升", effect), {
+        action = action,
+        entryId = tostring(entryId or ""),
+        heat = finalHeat,
+        effect = effect,
+        cost = cost,
+    })
 end
 
 --- 趋势热度衰减：模拟真实热搜「爆发→维持→冷却」生命周期。
@@ -907,9 +1053,9 @@ require("IdolCompany.Domain.WeiboEvents").Install(WeiboService, {
     InsertPost = InsertPost,
     MakeComment = MakeComment,
     MemberFeedbackScore = MemberFeedbackScore,
-    NetizenName = NetizenName,
+    MemberAttentionBase = MemberAttentionBase,
     Pick = Pick,
-    RollCommentLikes = RollCommentLikes,
+    TREND_MOOD_PER_TICK = TREND_MOOD_PER_TICK,
 })
 
 return WeiboService

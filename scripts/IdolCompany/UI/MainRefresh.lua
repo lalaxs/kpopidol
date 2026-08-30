@@ -137,12 +137,10 @@ RefreshRoomScheduleLiveTexts = function()
         return
     end
 
-    local Catalogs = require("IdolCompany.Data.Catalogs")
-    local intensity = Catalogs.INTENSITY[schedule.intensity]
-    local prefix = intensity and intensity.label or "标准"
     local release = schedule.releaseId and GetSim().state.releases[schedule.releaseId] or nil
-    if schedule.prep and release then prefix = release.title or "专辑筹备" end
-    SetLabelText("room_train_remain", prefix .. " · " .. remainText)
+    local label = remainText
+    if schedule.prep and release then label = (release.title or "专辑筹备") .. " · " .. remainText end
+    SetLabelText("room_train_remain", label)
     SetBarValue("room_train_bar", progress)
 end
 
@@ -212,7 +210,9 @@ RefreshModalLiveTexts = function()
         for _, show in ipairs((release and release.promo and release.promo.shows) or {}) do
             if show.status == "live" then
                 liveCount = liveCount + 1
-                eventCount = eventCount + #(show.events or {})
+                -- 事件流统一在 show.live.events（live 状态下 live 表必然存在），变化即重建弹窗
+                local streamEvents = (type(show.live) == "table" and show.live.events) or {}
+                eventCount = eventCount + #streamEvents
                 local remain = math.max(0, (show.liveEndsAt or now) - now)
                 SetLabelText("show_live_remain_" .. tostring(show.id), Time.FormatDuration(remain))
             elseif show.status == "booked" then
@@ -223,6 +223,31 @@ RefreshModalLiveTexts = function()
         if seen ~= (Shared.ui.showScheduleSeen or "") then
             Shared.ui.showScheduleSeen = seen
             if ctx.RefreshModal then ctx.RefreshModal() end
+        end
+        return
+    end
+    -- 「活动进程」弹窗：演出结束后就地重建为结算视图（设计 §9.6，数据变化才重建）
+    if ctx.GetActiveModalKey() == "show_live" then
+        local show = Shared.ui and Shared.ui.showLiveContext or nil
+        if show then
+            local seen = Shared.ui.showLiveSeenDone
+            if show.status ~= "live" and seen ~= show.id then
+                -- 已结算才有数据；未结算的 done 兜底场次也直接切换（body 内按 result 判定）
+                Shared.ui.showLiveSeenDone = show.id
+                if ctx.RefreshModal then ctx.RefreshModal() end
+            end
+        end
+        return
+    end
+    -- 主排行榜弹窗：竞争池/自身分数变化才重建（签名驱动，数据没变不重建、不闪烁）。
+    -- 服务器仅在 realPool 指纹变化时主动推快照，故这里跟随快照刷新。
+    if ctx.GetActiveModalKey() == "ranking_board" then
+        local sim = GetSim()
+        if sim.GetRankings then
+            local signature = Shared.RankingBoardSignature(sim:GetRankings(), Shared.ui.rankBoardSeg)
+            if signature ~= (Shared.ui.rankingBoardSeen or "") then
+                if ctx.RefreshModal then ctx.RefreshModal() end
+            end
         end
         return
     end
@@ -400,6 +425,16 @@ GetRoomsPageSignature = function()
         tostring(#ctx.GetLoungeRooms()),
         tostring(Shared.ui.studioSubTab or "record"),
     }
+    -- 福利 / 奖励信箱角标数变化（可领取→已领取）需要重建入口按钮显隐与数字
+    local sim = GetSim()
+    if sim.GetWelfareInfo then
+        local ok, wInfo = pcall(function() return sim:GetWelfareInfo() end)
+        parts[#parts + 1] = "wf:" .. tostring(ok and wInfo and wInfo.claimable or 0)
+    end
+    if sim.GetRewardMailPending then
+        local ok, pending = pcall(function() return sim:GetRewardMailPending() end)
+        parts[#parts + 1] = "rm:" .. tostring(ok and pending and pending.count or 0)
+    end
     -- 房间升级状态（升级开始/完成/加速后目标变化）触发整页重建
     for _, room in pairs((GetSim().state.rooms or {})) do
         if type(room) == "table" and room.upgrade then
@@ -428,10 +463,49 @@ GetRoomsPageSignature = function()
 end
 
 GetRankPageSignature = function()
+    local sim = GetSim()
     local parts = {
         tostring(Shared.ui.rankSeg or "daily"),
-        tostring(Time.Weekday(GetSim().state.now)),
+        tostring(Time.Weekday(sim.state.now)),
     }
+    -- 综艺/电台每节目每日名额状态变化触发活动页重建（标签在「可参加/后可参加」间切换）；
+    -- 按节目枚举今日已参加的综艺/电台，签名排序保证稳定（数据没变不重建）
+    local pageNow = sim.state.now
+    local todayKey = Time.DayKey(pageNow)
+    local varietyUsed = {}
+    local function markVarietyShow(show)
+        if not show or show.status == "open" then return end
+        if not show.category or show.category == "music_show" then return end
+        if Time.DayKey(show.startAt or pageNow) ~= todayKey then return end
+        varietyUsed[tostring(show.programId or show.defId or "")] = true
+    end
+    for _, show in ipairs(sim.state.activityShows or {}) do markVarietyShow(show) end
+    for _, release in pairs(sim.state.releases or {}) do
+        for _, show in ipairs((release.promo and release.promo.shows) or {}) do
+            markVarietyShow(show)
+        end
+    end
+    local usedIds = {}
+    for pid in pairs(varietyUsed) do table.insert(usedIds, pid) end
+    table.sort(usedIds)
+    for _, pid in ipairs(usedIds) do
+        table.insert(parts, "vused:" .. pid .. ":" .. todayKey)
+    end
+    if #usedIds > 0 then
+        -- 重置倒计时按 5 分钟粒度进签名，让「X小时X分后可参加」文案保持新鲜
+        local remainToReset = math.max(0, Time.DayStart(pageNow) + Time.DAY - pageNow)
+        table.insert(parts, "reset_in_" .. tostring(math.floor(remainToReset / 300)))
+    end
+    -- 活动页节目表逐场状态：booked→live→done 推进、事件滚动、结算完成都触发重建，
+    -- 否则页签角标/状态文案滞留（不依赖报名回调等调用顺序兜底）
+    for _, show in ipairs(sim.state.activityShows or {}) do
+        table.insert(parts, table.concat({
+            "as:" .. tostring(show.id or ""),
+            tostring(show.status or ""),
+            tostring(#((type(show.live) == "table" and show.live.events) or {})),
+            tostring((show.result and show.result.score) or ""),
+        }, ":"))
+    end
     for _, release in pairs(GetSim().state.releases or {}) do
         if release.state == "published" then
             table.insert(parts, tostring(release.id) .. ":" .. tostring(release.state))
@@ -471,6 +545,10 @@ GetProducePageSignature = function()
         table.insert(parts, table.concat({
             tostring(staff.id or ""),
             tostring(staff.state or ""),
+            -- 发现词条后快照只变 dailyTagUsed/Limit：入签名才能触发制作页重建，
+            -- 否则员工卡片「词条产出N/M」在弹窗关闭后一直显示旧值。
+            tostring(staff.dailyTagUsed or 0),
+            tostring(staff.dailyTagLimit or 0),
         }, ":"))
     end
     return table.concat(parts, "|")

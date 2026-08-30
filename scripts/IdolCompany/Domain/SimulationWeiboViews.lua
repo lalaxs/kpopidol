@@ -45,6 +45,30 @@ function SimulationFacade:GetIdolTrends(idolId)
     return WeiboService.GetIdolTrends(self, idolId)
 end
 
+--- 挂载热搜运营执行器：多人服务端用它把加热/压热搜以运营事件写入全局榜；
+--- 未挂载时（单机）运营直接落在本地榜。
+function SimulationFacade:SetHotBoardOperator(operator)
+    self._hotBoardOperator = operator
+end
+
+--- 热搜运营花费/效果计划（只读）：UI 展示加热/压热搜的效果与资金消耗
+function SimulationFacade:GetTrendOpPlan(heat, action)
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    return WeiboService.TrendOpPlan(heat, action)
+end
+
+--- 热搜运营：花钱加热某条热搜（榜单内所有热搜均可，含其他玩家的趋势）
+function SimulationFacade:BoostHotTopic(payload)
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    return WeiboService.OperateHotTopic(self, payload and payload.entryId, "boost")
+end
+
+--- 热搜运营：花钱压热搜（压低某条热搜的热度）
+function SimulationFacade:SuppressHotTopic(payload)
+    local WeiboService = require("IdolCompany.Domain.WeiboService")
+    return WeiboService.OperateHotTopic(self, payload and payload.entryId, "suppress")
+end
+
 --- 挂载事件热搜提交器：多人服务端用它把事件热搜提交到全局共享榜；
 --- 未挂载时（单机）事件热搜落到本地榜。
 function SimulationFacade:SetHotSubmitter(submitFn)

@@ -34,8 +34,12 @@ function Start()
         assert(#idols >= 1, "has idols")
         idols[1].personality = "airhead"
 
+        -- 正式开局无赠曲（CreateOfficialStartState 设计如此）：注入一首已录音空闲曲作为组盘素材
+        local Schema = require("IdolCompany.Data.Schema")
+        local probeSong = Schema.CreateSong({ title = "Trend Probe Song" })
+        sim.state.songs[probeSong.id] = probeSong
         local idle = sim:GetIdleSongs()
-        assert(#idle >= 1, "idle songs")
+        assert(#idle >= 1, "idle songs after injection")
         local okPlan, pmsg = sim:CreateReleasePlan({
             groupId = group.id, type = "single", title = "Trend Check",
             windowDays = 7, titleSongId = idle[1].id, bsideSongIds = {},
@@ -128,6 +132,9 @@ function Start()
         print("[trend_check] 6. ambient promo trends OK (" .. ambientSeen .. ")")
 
         -- 7. 低状态坏趋势（体力 <25 强制坏热搜）
+        -- 低状态提交同样受 trend_<id> 24h 个人冷却约束（第 6 步的趋势已消耗冷却）：
+        -- 推进世界时间 24h 使冷却过期，再验证强制坏趋势
+        sim.state.now = sim.state.now + 24 * 3600
         for _, idol in ipairs(idols) do
             idol.condition = idol.condition or {}
             idol.condition.stamina = 10

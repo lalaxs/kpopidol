@@ -87,6 +87,8 @@ function ReleaseService.PublishRelease(sim, payload)
         comments = {},
         _commentAcc = 0,
         salesMul = heatBonus.salesMul or 1,
+        -- 回归期涨粉累计（销量带粉 + 舞台涨粉），供组合详情「回归中」看板显示
+        fanGain = 0,
         -- 舞台轨：打歌/综艺/电台节目结算累计（节目表见 ShowService.BuildShowSchedule）
         stage = { sessions = 0, heat = 0, fanGain = 0, numberOnes = 0 },
     }

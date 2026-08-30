@@ -302,15 +302,22 @@ end
 
 Catalogs.DIM_KEYS = { "melody", "lyric", "arrange", "hook" }
 
--- 做曲四层，无固定底数。中档班底 + 成方曲大约：
--- 班底 40% / 词条形状 15% / 涌现 30% / 制作档位 15%。
+-- 做曲四层，无固定底数。
+-- 四维 = 班底(staffMul) + 词条形状(tagMul×风格一致度) + 涌现(按词条权重铺开+主维加成，乘风格一致度) + 制作档位(tierPerLevel) ± 2 随机。
+-- 风格一致度：曲风/主题/情绪/质感四个 styleBias 投票，
+--   多数票 4 个 → 词条与涌现层 ×1.10；3 个 → 不变；2 个 → ×0.90；各不相同 → ×0.80。
+-- 设计曲线：差班底+乱配+风格打架 ≈ F 下限；新手默认班底+基础档+配方 ≈ D；C/B 靠班底养成+高档；
+-- A 为高档上限；S 仅极限配置（满班底+最强配方+高档+风格一致）可达。
+-- 档位另受公司等级门槛约束（PRODUCTION_TIERS.unlockLevel）：T5/T6 高档前期买不到，钱无法直接跨评级。
 Catalogs.SONG_SCORE = {
     tagMul = 1.5,
-    recipeMul = 4.0,
-    recipeLead = 0.90,
+    recipeMul = 2.75,
+    recipeLead = 0.60,
     recipeSecond = 0.25,
     staffMul = 0.40,
-    tierPerLevel = 4.5,
+    tierPerLevel = 2.0,
+    -- key = styleBias 多数票票数；缺失档位回退 1.0
+    coherenceMul = { [4] = 1.10, [3] = 1.00, [2] = 0.90, [1] = 0.80 },
 }
 
 local function EmptyDims()
@@ -369,6 +376,31 @@ function Catalogs.AxesDimBias(genreId, themeId, moodId, textureId)
     AddDims(out, Catalogs.TagDimBias(Catalogs.FindTagDef("mood", moodId)))
     AddDims(out, Catalogs.TagDimBias(Catalogs.FindTagDef("texture", textureId)))
     return out
+end
+
+--- 四轴风格一致度：统计曲风/主题/情绪/质感的 styleBias 投票，
+--- 取多数票票数在 SONG_SCORE.coherenceMul 中查倍率（词条层与涌现层共用）。
+--- 四轴同风格 → ×1.10；最分散 → ×0.80。
+function Catalogs.AxesStyleCoherence(genreId, themeId, moodId, textureId)
+    local axes = {
+        { kind = "genre", id = genreId },
+        { kind = "theme", id = themeId },
+        { kind = "mood", id = moodId },
+        { kind = "texture", id = textureId },
+    }
+    local votes = {}
+    for _, axis in ipairs(axes) do
+        local def = Catalogs.FindTagDef(axis.kind, axis.id)
+        if def and def.styleBias then
+            votes[def.styleBias] = (votes[def.styleBias] or 0) + 1
+        end
+    end
+    local majority = 0
+    for _, v in pairs(votes) do
+        if v > majority then majority = v end
+    end
+    local mulTable = Catalogs.SONG_SCORE.coherenceMul or {}
+    return tonumber(mulTable[majority]) or 1.0, majority
 end
 
 --- 配方按当前四轴维向放大，而不是给每条词条排高低。
@@ -476,6 +508,8 @@ function Catalogs.ScoreSongDims(opts)
     local recipeDims = (emergence and emergence.dims) or EmptyDims()
     local staff = opts.staff or {}
     local tierPoints = (tonumber(opts.tier) or 2) * (cfg.tierPerLevel or 2.5)
+    -- 风格一致度作用于词条与涌现两层（概念层）；班底与档位不受影响。
+    local coherence, coherenceVotes = Catalogs.AxesStyleCoherence(opts.genreId, opts.themeId, opts.moodId, opts.textureId)
     local randomFn = opts.random
     local dims = EmptyDims()
     local parts = {
@@ -492,8 +526,8 @@ function Catalogs.ScoreSongDims(opts)
             roll = math.random(-2, 2)
         end
         local staffPart = (tonumber(staff[key]) or 0) * (cfg.staffMul or 0.40)
-        local tagPart = (tagBias[key] or 0) * (cfg.tagMul or 1.5)
-        local recipePart = recipeDims[key] or 0
+        local tagPart = (tagBias[key] or 0) * (cfg.tagMul or 1.5) * coherence
+        local recipePart = (recipeDims[key] or 0) * coherence
         parts.staff[key] = staffPart
         parts.tags[key] = tagPart
         parts.recipe[key] = recipePart
@@ -506,6 +540,8 @@ function Catalogs.ScoreSongDims(opts)
         recipeDims = recipeDims,
         emergence = emergence,
         parts = parts,
+        coherence = coherence,
+        coherenceVotes = coherenceVotes,
     }
 end
 
@@ -539,6 +575,113 @@ function Catalogs.PickComments(internalClass, opts)
         end
     end
     return result
+end
+
+-- 制作向导·班底席位对当前词条组合的点评文案池。
+-- 文风：日式模拟游戏的 NPC 随口一评——短句、语气词收尾（呢/吧/嘛）、情绪平和收敛，
+-- 不点歌名、不写行话、少用感叹号。
+-- situation 由四轴推导，语气就是搭配信号：
+--   recipeHit 命中涌现 → 认可（挺搭/不错）；coherent/partial 未命中但可用 → 平淡（一般般）；
+--   clashy 各自为战 → 轻微为难（……）。
+-- 三席分工发言：producer 给整体结论；composer 只谈旋律；lyricist 只谈词/主题。
+-- 词汇预算：描述词跨池唯一（如 平淡/别扭/卡/拧 各只归一人），
+-- 档位信号词（挺搭/一般般/不太行）只放在制作人嘴里，避免同屏撞词。
+Catalogs.CREW_COMMENTS = {
+    producer = {
+        recipeHit = {
+            "嗯，这个组合挺搭的呢。",
+            "感觉不错，可以试试。",
+            "挺顺的，就这个吧。",
+        },
+        coherent = {
+            "中规中矩吧，还算协调。",
+            "还算顺眼，就是不出彩呢。",
+            "嘛，就这样吧。",
+        },
+        partial = {
+            "总觉得有点别扭呢……",
+            "一般般吧，差了点意思。",
+        },
+        clashy = {
+            "搭不上啊……",
+            "这组合不太行啊……",
+        },
+    },
+    composer = {
+        recipeHit = {
+            "旋律的感觉出来了呢。",
+            "应该能出好旋律。",
+            "写起来很舒服呢。",
+        },
+        coherent = {
+            "旋律嘛，勉勉强强吧。",
+            "写倒是可以，但少了点亮点呢。",
+        },
+        partial = {
+            "写起来卡卡的呢……",
+            "有两处怪怪的……",
+        },
+        clashy = {
+            "这么配，旋律不太好写啊……",
+            "就是拧不上劲啊……",
+        },
+    },
+    lyricist = {
+        recipeHit = {
+            "很有画面感，词好写。",
+            "主题很清楚，词有得写。",
+            "有想法了，落笔应该很快。",
+        },
+        coherent = {
+            "词能写，就是没什么惊喜呢。",
+            "嗯……普普通通吧。",
+        },
+        partial = {
+            "主题对不太上……",
+            "下笔有点难呢。",
+        },
+        clashy = {
+            "这几个概念打起来了……",
+            "不知道词往哪写呢……",
+        },
+    },
+    -- 员工风格与曲风对口时补的一句（偶像席无 style，不加）
+    styleMatch = {
+        "正合我的风格呢。",
+        "这个方向我很熟。",
+        "这类我还算拿手。",
+    },
+}
+
+--- 班底席位点评。同一（席位×词条组合）稳定取同一句，词条或班底变化才换。
+--- job: producer/composer/lyricist；staffStyle: 该员工 styleBias（偶像席传 nil）；
+--- personId: 用于区分同人不同时期的取样（传 nil 亦可）。
+function Catalogs.CrewSeatComment(job, staffStyle, genreId, themeId, moodId, textureId, personId)
+    if not genreId or not themeId or not moodId or not textureId then return nil end
+    local genreDef = Catalogs.FindTagDef("genre", genreId)
+    local emergence = Catalogs.MatchEmergence(genreId, themeId, moodId, textureId)
+    local _, majority = Catalogs.AxesStyleCoherence(genreId, themeId, moodId, textureId)
+    local situation = emergence and "recipeHit"
+        or ((majority or 0) >= 3 and "coherent" or ((majority or 0) == 2 and "partial" or "clashy"))
+    local pool = (Catalogs.CREW_COMMENTS[job] or {})[situation]
+    if not pool or #pool == 0 then return nil end
+    -- 确定性取样：key 的稳定哈希选句，避免无关刷新导致换词
+    local key = table.concat({ tostring(job), tostring(personId), genreId, themeId, moodId, textureId }, "|")
+    local hash = 0
+    for i = 1, #key do
+        hash = (hash * 31 + key:byte(i)) % 2147483647
+    end
+    ---@type string
+    local line = pool[hash % #pool + 1]
+    if type(line) ~= "string" then return nil end
+    if staffStyle and genreDef and staffStyle == genreDef.styleBias then
+        local suffixPool = Catalogs.CREW_COMMENTS.styleMatch or {}
+        local suffix = suffixPool[hash % #suffixPool + 1]
+        if type(suffix) == "string" then
+            line = line .. " " .. suffix
+        end
+    end
+    return line
 end
 
 return Catalogs

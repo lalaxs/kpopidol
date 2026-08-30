@@ -30,7 +30,7 @@ function Start()
         exec("PlaceMembersInRoom", { roomId = "practice_1", idolIds = idolIds })
 
         -- 1) 预估：区间有效，心情效率存在且等于 0.7 + 80/200 = 1.1
-        local est = sim:EstimatePracticeSession({ roomId = "practice_1", target = "vocal", intensity = "normal", hours = 1 })
+        local est = sim:EstimatePracticeSession({ roomId = "practice_1", target = "vocal", hours = 1 })
         assert(est and est.gainMin and est.gainMax, "estimate exists")
         assert(est.gainMax >= est.gainMin, "gain interval valid")
         assert(math.abs(est.moodEfficiency - 1.1) < 0.001, "mood efficiency = 1.1 @ mood 80, got " .. tostring(est.moodEfficiency))
@@ -42,18 +42,18 @@ function Start()
         -- 2) 心情影响效率：心情 (100,40,80) 平均效率 < 全 80
         sim.state.idols[idolIds[1]].condition.mood = 100
         sim.state.idols[idolIds[2]].condition.mood = 40
-        local est2 = sim:EstimatePracticeSession({ roomId = "practice_1", target = "vocal", intensity = "normal", hours = 1 })
+        local est2 = sim:EstimatePracticeSession({ roomId = "practice_1", target = "vocal", hours = 1 })
         assert(est2.moodEfficiency < est.moodEfficiency, "lower avg mood -> lower efficiency")
         print("[EST] 心情影响效率验证: OK")
 
         -- 3) 实际训练 1 小时：成员增益应落在预估区间（±10% 波动）内
         --    恢复心情为 80，保证预估与结算基准一致
         for _, iid in ipairs(idolIds) do sim.state.idols[iid].condition.mood = 80 end
-        exec("StartPractice", { roomId = "practice_1", target = "vocal", intensity = "normal", hours = 1 })
+        exec("StartPractice", { roomId = "practice_1", target = "vocal", hours = 1 })
         local before = {}
         for _, iid in ipairs(idolIds) do before[iid] = sim.state.idols[iid].stats.vocal end
         PracticeService.AdvanceSchedules(sim, 3600)
-        local est3 = sim:EstimatePracticeSession({ roomId = "practice_1", target = "vocal", intensity = "normal", hours = 1 })
+        local est3 = sim:EstimatePracticeSession({ roomId = "practice_1", target = "vocal", hours = 1 })
         local lo, hi = est3.gainMin * 0.99, est3.gainMax * 1.01
         for _, iid in ipairs(idolIds) do
             local gained = sim.state.idols[iid].stats.vocal - before[iid]

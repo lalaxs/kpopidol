@@ -71,6 +71,9 @@ function Start()
         assert(targetShow, "有可报名舞台")
         local programId = PromotionService.ProgramIdOf(targetShow)
         assert(programId, "programId")
+        -- 节目参与门槛（minGroupFans）测试豁免：抬高团粉盘越过组合粉丝校验
+        local e2eGroup = sim.state.groups[release.groupId]
+        if e2eGroup then e2eGroup.dedicatedFans = (e2eGroup.dedicatedFans or 0) + 100000 end
         local bookOk, bookMsg = sim:BookShow({ releaseId = release.id, programId = programId })
         assert(bookOk, "book show: " .. tostring(bookMsg))
         local settleOk, settleMsg, settleResult = sim:DebugSettleShow({ programId = programId })

@@ -5,10 +5,11 @@
   样式：不使用大色块卡片底图；任务条目黑色放大字体，任务信息在上、奖励在下；
        进度条加粗并用明显主题色。
   页签：每日 / 永久。
-    每日页签：今日看广告进度（上限 7），档位 1/3/5/7 达标后可领取加速券奖励，按现实日期重置。
+    每日页签：今日看广告进度（上限 7），档位 1/3/5/7 达标后可领取加速券/广告券奖励，按现实日期重置。
     永久页签：累计看广告数，节点 20/40/60/80/100 领取后永久生效：
-      20 → 每日可领取 3 星光；40 → 每日赠送加速券；60 → 资金获取 +10%；
-      80 → 粉丝获取 +10%；100 → 每日福利全部档位默认解锁。
+      20 → 每日可领取 3 星光；40 → 每日赠送加速券 + 广告券（每日刷新）；60 → 资金获取 +10%；
+      80 → 粉丝获取 +10%；100 → 每日福利全部档位默认解锁 + 一次性发放广告券×99。
+  广告券（ad_ticket）：奖励型广告播放前可消耗 1 张直接跳过广告获得奖励（见 AdRewardService）。
   广告：sdk:ShowRewardVideoAd（激励视频），完整观看后 RecordWelfareAd 命令计数。
 ]]
 
@@ -31,6 +32,8 @@ return function(M2Pages)
 
     -- 广告流程锁：防连点 / 重复回调重复发奖（跨弹窗刷新保留）
     ui.welfareAdBusy = false
+    -- 领取流程锁：防连点重复提交（跨弹窗刷新保留；回调由会话层保证触发）
+    ui.welfareClaimBusy = false
 
     --- 可领取角标数（房间页入口按钮用）
     function M2Pages.GetWelfareClaimable(ctx)
@@ -81,12 +84,21 @@ return function(M2Pages)
         end
     end
 
-    --- 领取奖励（成功后刷新弹窗）
+    --- 领取奖励（防连点；成功后刷新弹窗并飘字）：
+    --- 本地模式会话层 Execute 已自动飘字（领域成功 message 含奖励明细），
+    --- 在线模式真实 message 随 COMMAND_RESPONSE 异步返回，此处补成功飘字。
     local function ClaimWelfare(ctx, scope, key)
-        Shared.SubmitCommand(ctx, "ClaimWelfareReward", { scope = scope, key = key }, function(success)
-            if success and ctx.RefreshModal then
-                ctx.RefreshModal()
+        if ui.welfareClaimBusy then return end
+        ui.welfareClaimBusy = true
+        Shared.SubmitCommand(ctx, "ClaimWelfareReward", { scope = scope, key = key }, function(success, message)
+            ui.welfareClaimBusy = false
+            if success then
+                if (ctx.companySessionOnline and ctx.companySessionOnline()) and ctx.SetNotice then
+                    ctx.SetNotice((message and message ~= "") and message or "领取成功", "success")
+                end
             end
+            -- 失败提示由会话层统一弹出（本地 SetNotice / 在线 command_rejected）；刷新对齐权威状态
+            if ctx.RefreshModal then ctx.RefreshModal() end
         end)
     end
 
@@ -101,7 +113,7 @@ return function(M2Pages)
                 borderRadius = 999, flexShrink = 0,
                 backgroundColor = COLORS.mint,
                 children = {
-                    UI.Label { text = "✓ 已领取", fontSize = 12, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
+                    UI.Label { text = "已领取", fontSize = 12, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
                 },
             }
         end
@@ -231,7 +243,8 @@ return function(M2Pages)
         local tierRows = {}
         for _, tier in ipairs(daily.tiers) do
             local state = tier.claimed and "claimed" or (tier.reached and "ready" or "locked")
-            local progressText = string.format("%d/%d", daily.count, daily.max)
+            -- 档位进度以该档位为目标（如「观看 1 个广告」→ 0/1），封顶避免满解锁时超出
+            local progressText = string.format("%d/%d", math.min(daily.count, tier.count), tier.count)
             table.insert(tierRows, RewardRow(
                 ctx,
                 string.format("观看 %d 个广告（%s）", tier.count, progressText),
@@ -276,14 +289,29 @@ return function(M2Pages)
     --- 永久页签：累计进度 + 节点列表 + 已生效加成（无大色块底图）
     local function BuildPermanentTab(ctx, info)
         local UI, COLORS = ctx.UI, ctx.COLORS
+        local AdRewardService = require("IdolCompany.Domain.AdRewardService")
         local permanent = info.permanent
         local nodeRows = {}
         for _, node in ipairs(permanent.nodes) do
             local state = node.claimed and "claimed" or (node.reached and "ready" or "locked")
+            -- 节点附带一次性道具（如节点 40/100 的广告券）拼到奖励文案
+            local rewardText = tostring(node.label)
+            if node.items and next(node.items) ~= nil then
+                local extra = {}
+                for itemId, count in pairs(node.items) do
+                    if itemId == AdRewardService.TICKET_ITEM then
+                        table.insert(extra, string.format("广告券×%d", count))
+                    else
+                        local itemDef = Catalogs.SPEED_UP_ITEMS[itemId]
+                        table.insert(extra, string.format("%s×%d", (itemDef and itemDef.label) or tostring(itemId), count))
+                    end
+                end
+                rewardText = rewardText .. "（" .. table.concat(extra, "、") .. "）"
+            end
             table.insert(nodeRows, RewardRow(
                 ctx,
                 string.format("累计 %d 次广告", node.node),
-                "奖励 · " .. tostring(node.label),
+                "奖励 · " .. rewardText,
                 COLORS.mintText,
                 state,
                 function() ClaimWelfare(ctx, "permanent", node.node) end
@@ -333,7 +361,7 @@ return function(M2Pages)
                                 borderRadius = 999,
                                 backgroundColor = COLORS.mint,
                                 children = {
-                                    UI.Label { text = "✓ " .. text, fontSize = 12, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
+                                    UI.Label { text = text, fontSize = 12, fontWeight = "bold", fontColor = COLORS.white, maxLines = 1 },
                                 },
                             })
                         end
@@ -344,7 +372,7 @@ return function(M2Pages)
         }
     end
 
-    --- 每日页签：永久节点带来的每日领取区（20 星光 / 40 加速券，无大色块底图）
+    --- 每日页签：永久节点带来的每日领取区（20 星光 / 40 加速券 + 广告券，无大色块底图）
     local function BuildDailyBonusCard(ctx, info)
         local UI, COLORS = ctx.UI, ctx.COLORS
         local bonus = info.dailyBonus
@@ -359,10 +387,11 @@ return function(M2Pages)
 
         if bonus.star.unlocked then
             local state = bonus.star.claimedToday and "claimed" or "ready"
+            local starDaily = math.max(1, math.floor(tonumber(Catalogs.WELFARE.starDaily) or 3))
             table.insert(children, RewardRow(
                 ctx,
                 "每日星光",
-                "奖励 · 3 星光",
+                string.format("奖励 · 星光 ×%d", starDaily),
                 COLORS.mintText,
                 state,
                 function() ClaimWelfare(ctx, "daily_bonus", "star") end
@@ -370,14 +399,19 @@ return function(M2Pages)
         end
         if bonus.ticket.unlocked then
             local state = bonus.ticket.claimedToday and "claimed" or "ready"
+            local AdRewardService = require("IdolCompany.Domain.AdRewardService")
             local ticketDefs = {}
             for itemId, count in pairs(Catalogs.WELFARE.ticketDaily or {}) do
-                local itemDef = Catalogs.SPEED_UP_ITEMS[itemId]
-                table.insert(ticketDefs, string.format("%s×%d", itemDef and itemDef.label or itemId, count))
+                if itemId == AdRewardService.TICKET_ITEM then
+                    table.insert(ticketDefs, string.format("广告券×%d", count))
+                else
+                    local itemDef = Catalogs.SPEED_UP_ITEMS[itemId]
+                    table.insert(ticketDefs, string.format("%s×%d", (itemDef and itemDef.label) or tostring(itemId), count))
+                end
             end
             table.insert(children, RewardRow(
                 ctx,
-                "每日加速券",
+                "每日加速券 + 广告券",
                 "奖励 · " .. table.concat(ticketDefs, "、"),
                 COLORS.mintText,
                 state,

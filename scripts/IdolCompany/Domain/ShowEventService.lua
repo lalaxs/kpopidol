@@ -1,9 +1,13 @@
 --[[
-  ShowEventService — 打歌舞台进行中事件：按真实服务器时间生成成员表现，
-  并把事件影响沉淀到本场完成度、舞台稳定度与应援热度。
+  ShowEventService — 舞台/综艺进行中事件：按真实服务器时间生成成员表现，
+  并把事件影响沉淀到本场完成度、舞台稳定度与应援热度，同时累计评分轴数据
+  （axisTally.performance / interaction / audience，供结算按节目评分轴折算）。
+  随机性走 Core/Rng 确定性随机（种子落 live.rngState，随 live 表一起存档）：
+  同一场次的事件流可回放、离线补演与在线推进一致、探针脚本跑分可回归。
 ]]
 
 local MathUtil = require("IdolCompany.Core.MathUtil")
+local Rng = require("IdolCompany.Core.Rng")
 local Shared = require("IdolCompany.Domain.Shared")
 
 local ShowEventService = {}
@@ -11,7 +15,11 @@ local ShowEventService = {}
 ShowEventService.DURATION_SECONDS = 10 * 60
 ShowEventService.INTERVAL_SECONDS = 60
 
-local EVENT_DEFS = {
+-- ===== 舞台（music_show）事件池 =====
+-- 事件定义共用字段：completion 成员表现度变化 / teamCompletion 队友均摊 /
+-- audienceHeat 现场反应 / stability 稳定度；interaction 仅综艺向事件使用
+-- （计入 axisTally.interaction 临场互动轴）。
+local STAGE_EVENTS = {
     {
         id = "vocal_highlight",
         category = "positive",
@@ -117,14 +125,155 @@ local EVENT_DEFS = {
     },
 }
 
+-- ===== 综艺/电台（variety · radio）事件池 =====
+-- 综艺事件的 completion 同样落成员表现度，interaction 落临场互动轴，
+-- audienceHeat 兼作「观众反应」轴数据（冷场为负、黑红传播也可为正）。
+local VARIETY_EVENTS = {
+    {
+        id = "gag_hit",
+        category = "positive",
+        baseWeight = 17,
+        ability = "stage",
+        completion = 4,
+        interaction = 6,
+        audienceHeat = 10,
+        stability = 2,
+        texts = {
+            default = "{idol}的一句接梗让主持人和全场嘉宾都笑出了声。",
+            energetic = "{idol}反应飞快，随口一句接梗就把气氛推向高潮。",
+            airhead = "{idol}用标志性的天然发言意外造出一个爆笑名场面。",
+        },
+    },
+    {
+        id = "game_win",
+        category = "positive",
+        baseWeight = 15,
+        ability = "dance",
+        completion = 3,
+        interaction = 4,
+        audienceHeat = 8,
+        stability = 3,
+        texts = {
+            default = "{idol}在游戏环节表现出色，帮队伍干净利落地拿下胜利。",
+            confident = "{idol}主动请战并在游戏里碾压对手，全场欢呼不断。",
+            diligent = "{idol}把练习时的默契带到了游戏环节，配合滴水不漏。",
+        },
+    },
+    {
+        id = "talent_show",
+        category = "positive",
+        baseWeight = 13,
+        ability = "vocal",
+        completion = 5,
+        audienceHeat = 12,
+        stability = 1,
+        texts = {
+            default = "{idol}即兴展示了一段才艺，现场掌声和欢呼声连成一片。",
+            reserved = "{idol}安静地亮出一段隐藏才艺，反差感直接引爆弹幕。",
+            confident = "{idol}大大方方献上才艺秀，台风稳得不像临场发挥。",
+        },
+    },
+    {
+        id = "hosting_save",
+        category = "positive",
+        baseWeight = 11,
+        ability = "eq",
+        completion = 2,
+        interaction = 5,
+        audienceHeat = 4,
+        stability = 10,
+        requiresUnsteady = true,
+        texts = {
+            default = "节目流程卡壳时，{idol}妙语圆场，录制重新顺畅起来。",
+            gentle = "{idol}笑着替队友化解了一个尴尬提问，现场其乐融融。",
+            steady = "{idol}不动声色地接住话头，把突然的冷场拉了回来。",
+        },
+    },
+    {
+        id = "crowd_warm",
+        category = "positive",
+        baseWeight = 12,
+        ability = "looks",
+        completion = 2,
+        audienceHeat = 14,
+        stability = 1,
+        texts = {
+            default = "{idol}起身和观众席互动，现场的应援声一浪高过一浪。",
+            energetic = "{idol}跑下台和粉丝击掌，观众区瞬间沸腾。",
+            confident = "{idol}对镜头抛了个眼神，现场尖叫声几乎没有停过。",
+        },
+    },
+    {
+        id = "react_slow",
+        category = "negative",
+        baseWeight = 10,
+        ability = "mood",
+        completion = -6,
+        interaction = -5,
+        audienceHeat = -4,
+        stability = -6,
+        texts = {
+            default = "{idol}在快问快答里慢了半拍，错过了一个绝佳的梗点。",
+            reserved = "{idol}一时没跟上游戏规则，镜头里的表情有些僵住。",
+            airhead = "{idol}把问题听岔了，回答的内容让全场愣了三秒。",
+        },
+    },
+    {
+        id = "joke_flop",
+        category = "negative",
+        baseWeight = 9,
+        ability = "stage",
+        completion = -7,
+        interaction = -3,
+        audienceHeat = -6,
+        stability = -8,
+        texts = {
+            default = "{idol}抛出的玩笑没人接住，现场短暂地冷了下来。",
+            energetic = "{idol}的即兴模仿用力过猛，笑声变成了礼貌性的干笑。",
+            airhead = "{idol}自曝的糗事没有产生预期效果，场面一度尴尬。",
+        },
+    },
+    {
+        id = "tired_gag",
+        category = "negative",
+        baseWeight = 8,
+        ability = "stage",
+        completion = -5,
+        audienceHeat = -2,
+        stability = -4,
+        lateOnly = true,
+        texts = {
+            default = "录制进入后段，{idol}的综艺感明显被疲惫拖慢了。",
+            diligent = "{idol}硬撑着保持笑容，但眼神里的疲惫藏不住。",
+            steady = "{idol}放缓了节奏保存体力，效果不如前半段出彩。",
+        },
+    },
+}
+
+-- 按节目类别选择事件池：舞台走舞台池，综艺/电台走综艺池（缺省回退综艺池）
+local EVENT_POOLS = {
+    music_show = STAGE_EVENTS,
+}
+function ShowEventService.EventPoolFor(category)
+    return EVENT_POOLS[category] or VARIETY_EVENTS
+end
+
+--- 各性格对事件的概率修正（正数放大、小于 1 抑制），覆盖两套事件池
 local PERSONALITY_WEIGHT = {
-    confident = { vocal_highlight = 1.35, audience_interaction = 1.4, recover = 1.5, minor_mistake = 0.75 },
-    diligent = { dance_sync = 1.45, support_teammate = 1.25, fatigue = 0.85 },
-    gentle = { support_teammate = 1.6, audience_interaction = 0.9 },
-    steady = { support_teammate = 1.5, recover = 1.55, minor_mistake = 0.65, fatigue = 0.75 },
-    energetic = { audience_interaction = 1.6, dance_sync = 1.2, fatigue = 1.15 },
-    reserved = { vocal_highlight = 1.2, audience_interaction = 0.75, minor_mistake = 1.15 },
-    airhead = { audience_interaction = 1.1, minor_mistake = 1.45, recover = 0.85 },
+    confident = { vocal_highlight = 1.35, audience_interaction = 1.4, recover = 1.5, minor_mistake = 0.75,
+        gag_hit = 1.4, crowd_warm = 1.3, joke_flop = 0.8 },
+    diligent = { dance_sync = 1.45, support_teammate = 1.25, fatigue = 0.85,
+        game_win = 1.25, hosting_save = 1.2 },
+    gentle = { support_teammate = 1.6, audience_interaction = 0.9,
+        hosting_save = 1.6, crowd_warm = 1.15 },
+    steady = { support_teammate = 1.5, recover = 1.55, minor_mistake = 0.65, fatigue = 0.75,
+        hosting_save = 1.45, joke_flop = 0.7, react_slow = 0.8 },
+    energetic = { audience_interaction = 1.6, dance_sync = 1.2, fatigue = 1.15,
+        talent_show = 1.35, game_win = 1.25, react_slow = 0.85 },
+    reserved = { vocal_highlight = 1.2, audience_interaction = 0.75, minor_mistake = 1.15,
+        talent_show = 1.15, gag_hit = 0.75, react_slow = 1.3 },
+    airhead = { audience_interaction = 1.1, minor_mistake = 1.45, recover = 0.85,
+        joke_flop = 1.5, talent_show = 1.2, gag_hit = 1.15 },
 }
 
 local function ClampCompletion(value)
@@ -135,13 +284,16 @@ local function ReplaceIdol(text, idolName)
     return (tostring(text or ""):gsub("{idol}", idolName or "成员"))
 end
 
-local function WeightedPick(candidates)
+--- 加权随机（事件与出演者选择共用）：从 live.rngState 取确定性随机数并推进状态。
+--- live 表随存档序列化，rngState 是数字——读档后继续推演得到同一事件流。
+local function WeightedPick(candidates, live)
     local total = 0
     for _, candidate in ipairs(candidates) do
         total = total + math.max(0, candidate.weight or 0)
     end
     if total <= 0 then return nil end
-    local roll = math.random() * total
+    live.rngState = Rng.Step(live.rngState or 1)
+    local roll = Rng.Value(live.rngState) * total
     local cursor = 0
     for _, candidate in ipairs(candidates) do
         cursor = cursor + math.max(0, candidate.weight or 0)
@@ -186,27 +338,32 @@ function ShowEventService.Start(sim, show, participantCompletions)
     end
     if next(members) == nil then return nil end
 
-    local startedAt = tonumber(show.startAt) or sim.state.now
+    -- live 起点不早于当前时刻：打歌按排期准点开演；综艺/电台「报名即开演」
+    -- （startAt=当天零点）与离线补演都从当前时刻起跑满时长，事件不会一次性爆出。
+    local startedAt = math.max(tonumber(show.startAt) or sim.state.now, sim.state.now)
     show.status = "live"
     show.live = {
         startedAt = startedAt,
         endsAt = startedAt + ShowEventService.DURATION_SECONDS,
         intervalSeconds = ShowEventService.INTERVAL_SECONDS,
         generatedCount = 0,
+        -- 确定性随机状态：种子 = 节目 id + 开演时刻，同场次事件流可回放
+        rngState = Rng.Seed(tostring(show.id or "") .. "@" .. tostring(startedAt)),
         events = {},
         members = members,
         audienceHeat = 0,
         stability = 75,
-        momentum = 0,
+        -- 评分轴累计（结算按节目评分轴折算）：
+        -- interaction 临场互动轴增量、audience 现场反应轴增量
+        -- （live/performance 轴不走累计，结算由 LiveFluctuation 从成员
+        --   完成度变化独立折算，见 ShowService.ComposeShowScore）
+        axisTally = { interaction = 0, audience = 0 },
         lastActorId = nil,
         lastEventId = nil,
         negativeStreak = 0,
     }
-    print(string.format("[SHOW_EVENT] started show=%s members=%d endsAt=%d",
-        tostring(show.id), #participantCompletions, show.live.endsAt))
     return show.live
 end
-
 local function ActorWeight(live, member)
     local weight = 100
     if member.eventCount == 0 then weight = weight * 2 end
@@ -221,14 +378,15 @@ local function SelectActor(live)
     for _, member in pairs(live.members or {}) do
         table.insert(candidates, { member = member, weight = ActorWeight(live, member) })
     end
-    local selected = WeightedPick(candidates)
+    local selected = WeightedPick(candidates, live)
     return selected and selected.member or nil
 end
 
 local function EventWeight(def, idol, member, live)
     local stat = tonumber(idol.stats and idol.stats[def.ability]) or 50
-    local stamina = tonumber(idol.condition and idol.condition.stamina) or 100
-    local mood = tonumber(idol.condition and idol.condition.mood) or 100
+    -- 体力/心情缺省 80：与 condition 初始值、Shared.CheckScore 的 mood 缺省口径一致
+    local stamina = tonumber(idol.condition and idol.condition.stamina) or 80
+    local mood = tonumber(idol.condition and idol.condition.mood) or 80
     local isNegative = def.category == "negative"
     local abilityFactor
     if isNegative then
@@ -254,19 +412,19 @@ local function EventWeight(def, idol, member, live)
     return weight
 end
 
-local function SelectEvent(state, live, member)
+local function SelectEvent(state, live, member, pool)
     local idol = MemberById(state, member.idolId)
     if not idol then return nil end
     local candidates = {}
-    for _, def in ipairs(EVENT_DEFS) do
+    for _, def in ipairs(pool) do
         local weight = EventWeight(def, idol, member, live)
         if weight > 0 then table.insert(candidates, { def = def, weight = weight }) end
     end
-    local selected = WeightedPick(candidates)
+    local selected = WeightedPick(candidates, live)
     if selected then return selected.def end
 
-    for _, def in ipairs(EVENT_DEFS) do
-        if def.id == "vocal_highlight" then return def end
+    for _, def in ipairs(pool) do
+        if def.category == "positive" then return def end
     end
     return nil
 end
@@ -274,6 +432,7 @@ end
 local function ApplyEvent(live, eventDef, actor)
     local actorBefore = actor.completion
     actor.completion = ClampCompletion(actor.completion + (eventDef.completion or 0))
+    local appliedDelta = actor.completion - actorBefore
     if eventDef.category == "negative" then
         actor.negativeCount = (actor.negativeCount or 0) + 1
         live.negativeStreak = (live.negativeStreak or 0) + 1
@@ -289,16 +448,27 @@ local function ApplyEvent(live, eventDef, actor)
     end
     live.audienceHeat = MathUtil.Clamp((live.audienceHeat or 0) + (eventDef.audienceHeat or 0), -40, 100)
     live.stability = MathUtil.Clamp((live.stability or 75) + (eventDef.stability or 0), 0, 100)
-    live.momentum = MathUtil.Clamp((live.momentum or 0) + (eventDef.completion or 0), -30, 40)
-    return actor.completion - actorBefore
+    -- 评分轴累计：interaction/audience 按事件定义累计（live 轴结算时由
+    -- ShowService.LiveFluctuation 从成员完成度变化独立折算，不在此重复维护）
+    local tally = live.axisTally
+    if tally then
+        if eventDef.interaction then
+            tally.interaction = MathUtil.Clamp((tally.interaction or 0) + eventDef.interaction, -50, 70)
+        end
+        tally.audience = MathUtil.Clamp((tally.audience or 0) + (eventDef.audienceHeat or 0), -80, 140)
+    end
+    return appliedDelta
 end
 
 function ShowEventService.GenerateNext(sim, show)
     local live = show and show.live
     if not live then return nil end
+    -- 旧档兜底：读档的 live 表没有 rngState 时按同规则补种子（续演事件流保持确定）
+    live.rngState = live.rngState
+        or Rng.Seed(tostring(show.id or "") .. "@" .. tostring(live.startedAt or 0))
     local actor = SelectActor(live)
     if not actor then return nil end
-    local eventDef = SelectEvent(sim.state, live, actor)
+    local eventDef = SelectEvent(sim.state, live, actor, ShowEventService.EventPoolFor(show.category))
     if not eventDef then return nil end
     local idol = MemberById(sim.state, actor.idolId)
     local completionDelta = ApplyEvent(live, eventDef, actor)
@@ -320,8 +490,6 @@ function ShowEventService.GenerateNext(sim, show)
         at = (live.startedAt or sim.state.now) + live.generatedCount * (live.intervalSeconds or ShowEventService.INTERVAL_SECONDS),
     }
     table.insert(live.events, event)
-    print(string.format("[SHOW_EVENT] show=%s minute=%d event=%s actor=%s completion=%d",
-        tostring(show.id), event.minute, event.id, tostring(actor.name), actor.completion))
     return event
 end
 
@@ -359,7 +527,10 @@ function ShowEventService.ResultSummary(show)
         events = live.events or {},
         audienceHeat = live.audienceHeat or 0,
         stability = live.stability or 75,
-        momentum = live.momentum or 0,
+        axisTally = {
+            interaction = (live.axisTally and live.axisTally.interaction) or 0,
+            audience = (live.axisTally and live.axisTally.audience) or 0,
+        },
     }
 end
 

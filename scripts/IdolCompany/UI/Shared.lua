@@ -18,6 +18,7 @@ Shared.ui = {
     musicChartSeg = "stark", -- 办公室音源榜平台页签：stark Mellow | wave Genius | echo Buzz
     musicChartTime = "realtime", -- 音源榜时间页签：realtime 实时 | daily 日榜 | weekly 周榜
     weiboSeg = "trend", -- trend | posts（网络社区页签）
+    profileTab = "attrs", -- attrs | reviews（偶像档案页签：属性 | 评价）
     debugOpen = false,
     roomTab = "office",
     selectedPracticeRoomId = "practice_1",
@@ -33,7 +34,6 @@ Shared.ui = {
     assignIdolIds = {},
     assignGroupId = nil,
     assignTarget = "vocal",
-    assignIntensity = "normal",
     assignHours = 1,
     assignMemberCards = {},
     assignReleaseId = nil,
@@ -99,6 +99,43 @@ function Shared.GetUI()
     return ui
 end
 
+--- 让 ScrollView 在非触摸输入（鼠标/笔）下也能拖动滚动。
+--- 引擎默认 ScrollView:OnPanStart 只对 touch 指针生效，预览环境里拖不动导致底部内容看不到。
+--- 多个榜单/页面弹窗共用（RankingBoard / MusicChartBoard / RankPage），统一定义于此。
+function Shared.EnableDragScroll(scroll)
+    if not scroll then return scroll end
+    function scroll:OnPanStart(event)
+        if not self.props.scrollX and not self.props.scrollY then
+            return false
+        end
+        if self.CancelSnap_ then self:CancelSnap_() end
+        self.state.isDragging = true
+        self.dragStartScrollX_ = self.state.scrollX
+        self.dragStartScrollY_ = self.state.scrollY
+        self.state.velocityX = 0
+        self.state.velocityY = 0
+        return true
+    end
+    function scroll:OnPanMove(event)
+        if not self.state.isDragging then return end
+        local dx = self.props.scrollX and -event.totalDeltaX or 0
+        local dy = self.props.scrollY and -event.totalDeltaY or 0
+        self:SetScroll(
+            self.dragStartScrollX_ + dx,
+            self.dragStartScrollY_ + dy
+        )
+        self.state.velocityX = -event.deltaX
+        self.state.velocityY = -event.deltaY
+    end
+    function scroll:OnPanEnd(event)
+        if not self.state.isDragging then return end
+        self.state.isDragging = false
+        self.state.velocityX = 0
+        self.state.velocityY = 0
+    end
+    return scroll
+end
+
 function Shared.ResetCreateWizard()
     ui.createStep = 1
     ui.createMemberIds = {}
@@ -132,7 +169,6 @@ function Shared.ResetAssignWizard(opts)
     ui.assignIdolIds = {}
     ui.assignGroupId = opts.groupId
     ui.assignTarget = opts.defaultTarget or "vocal"
-    ui.assignIntensity = "normal"
     ui.assignHours = 1
     ui.assignMemberCards = {}
     ui.assignReleaseId = opts.releaseId
@@ -149,6 +185,16 @@ function Shared.ResetReleaseWizard()
     ui.releaseParts = {}
     ui.releaseTitle = ""
     ui.releaseWindowDays = 3
+end
+
+--- 页面显示时钟统一入口：显示时钟（快照基准 + 真实流逝外推）与服务端报名
+--- 判定同相位，页面所有倒计时/开放日/报名窗判定都应经此取时刻。
+--- ctx 缺 GetDisplayNow 时（异常装配路径）回退模拟器服务器时钟，
+--- 页面不因缺字段而崩（同 ctx.Rebuild 等字段的防御口径）。
+---@return number 当前游戏时刻（秒）
+function Shared.DisplayNow(ctx, sim)
+    if ctx and ctx.GetDisplayNow then return ctx.GetDisplayNow() end
+    return (sim and sim.state and sim.state.now) or 0
 end
 
 function Shared.ResetBookShowWizard()
@@ -225,6 +271,20 @@ end
 function Shared.ReleaseChecklist(state, release)
     local DomainShared = require("IdolCompany.Domain.Shared")
     return DomainShared.ReleaseChecklist(state, release)
+end
+
+--- 主排行榜弹窗签名：周键 + 当前页签榜单的逐条 (名次:分数:名称)。
+--- 挂机时稳定不变；服务器注入的 realPool 分数变化或自身经营分变化时改变，
+--- 弹窗据此「数据变了才重建」，避免每秒定时整弹窗重建造成闪烁/丢滚动位置。
+function Shared.RankingBoardSignature(rankings, seg)
+    if type(rankings) ~= "table" then return "" end
+    local board = seg == "groupHeat" and rankings.groupHeat
+        or seg == "fans" and rankings.fans or rankings.company
+    local parts = { tostring(rankings.weekKey or "") }
+    for _, entry in ipairs(board or {}) do
+        parts[#parts + 1] = tostring(entry.rank) .. ":" .. tostring(entry.score) .. ":" .. tostring(entry.name)
+    end
+    return table.concat(parts, "|")
 end
 
 function Shared.TraitText(traits)
@@ -749,15 +809,20 @@ function Shared.UI_Footer(ctx, buttons)
     local UI = ctx.UI
     local kids = {}
     for _, btn in ipairs(buttons or {}) do
-        table.insert(kids, UI.Button {
-            text = btn.text,
-            variant = btn.variant or "secondary",
-            flexGrow = 1,
-            height = 44,
-            fontSize = 12,
-            disabled = btn.disabled == true,
-            onClick = btn.onClick,
-        })
+        -- btn.node：调用方自建的完整按钮（如图标组合按钮），按同规格加入行内
+        if btn.node ~= nil then
+            table.insert(kids, btn.node)
+        else
+            table.insert(kids, UI.Button {
+                text = btn.text,
+                variant = btn.variant or "secondary",
+                flexGrow = 1,
+                height = 44,
+                fontSize = 12,
+                disabled = btn.disabled == true,
+                onClick = btn.onClick,
+            })
+        end
     end
     return UI.Panel {
         flexDirection = "row",

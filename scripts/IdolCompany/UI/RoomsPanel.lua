@@ -136,7 +136,6 @@ function M2Pages.GetRoomTrainingInfo(ctx, roomKey)
     -- 进度 = 已消耗(含累计加速量) / 原始计划总时长（加速不改变总时长）
     local progress = Shared.TaskProgress(startedAt, totalSeconds, schedule.acceleratedSeconds, now)
     local target = Catalogs.PRACTICE_TARGETS[schedule.target]
-    local intensity = Catalogs.INTENSITY[schedule.intensity]
     local names = {}
     for _, idolId in ipairs(schedule.idolIds or {}) do
         local idol = sim.state.idols[idolId]
@@ -157,7 +156,7 @@ function M2Pages.GetRoomTrainingInfo(ctx, roomKey)
     if schedule.prep and releaseTitle then
         detail = string.format("%s · %s", releaseTitle, remainText)
     else
-        detail = string.format("%s · %s", intensity and intensity.label or "标准", remainText)
+        detail = remainText
     end
     return {
         schedule = schedule,
@@ -985,18 +984,14 @@ function M2Pages.OpenStudioRecording(ctx)
     ctx.OpenModal({
         key = "studio_record",
         title = "录音",
+        -- fullscreen：宽 90% / 高上限 90% 屏高；
+        -- modalMinHeightRatio：内容不足时弹窗至少撑到 65% 屏高（内容超出则自然滚动）
+        modalSize = "fullscreen",
+        modalMinHeightRatio = 0.65,
+        -- 关闭走 footer 的「取消」按钮，右上角不再显示关闭图标
+        showCloseButton = false,
         body = function()
             local kids = {
-                UI.Panel {
-                    padding = 10,
-                    gap = 2,
-                    borderRadius = 12,
-                    backgroundColor = COLORS.chip or COLORS.surfacePink,
-                    children = {
-                        UI.Label { text = RecFeeText(), fontSize = 12, fontWeight = "bold", fontColor = COLORS.primary, textAlign = "center" },
-                        UI.Label { text = "录音完成后曲目进入专辑，可用于组盘发行", fontSize = 10, fontColor = COLORS.caption, textAlign = "center" },
-                    },
-                },
                 UI.Label { text = "组合", fontSize = 13, fontWeight = "bold", fontColor = COLORS.text },
             }
             local groups = sim:GetGroups()
@@ -1070,10 +1065,32 @@ function M2Pages.OpenStudioRecording(ctx)
             local submitting = false
             -- 未选曲时不显示费用（选中后按钮文案带出录音费）
             local recordFee = CurrentRecFee()
-            return UI_Footer(ctx, {
+            -- 底部信息排：选曲后显示录音费与预计时长，未选曲时显示说明文案
+            local infoBar = UI.Panel {
+                width = "100%",
+                padding = { 4, 0 },
+                alignItems = "center",
+                justifyContent = "center",
+                children = {
+                    UI.Label {
+                        text = recordFee and RecFeeText() or "录音完成后曲目进入专辑，可用于组盘发行",
+                        fontSize = 12,
+                        fontWeight = recordFee and "bold" or "normal",
+                        fontColor = recordFee and COLORS.primary or COLORS.caption,
+                        textAlign = "center",
+                    },
+                },
+            }
+            return UI.Panel {
+                width = "100%",
+                flexDirection = "column",
+                gap = 2,
+                children = {
+                    infoBar,
+                    UI_Footer(ctx, {
                 { text = "取消", variant = "secondary", onClick = close },
                 {
-                    text = recordFee and ("开始录音 · ¥" .. FormatNumber(recordFee)) or "开始录音",
+                    text = "开始录音",
                     variant = "primary",
                     onClick = function()
                         if submitting then return end
@@ -1127,7 +1144,9 @@ function M2Pages.OpenStudioRecording(ctx)
                         doRecord()
                     end,
                 },
-            })
+                    })
+                },
+            }
         end,
     })
 end

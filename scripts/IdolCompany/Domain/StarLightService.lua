@@ -2,12 +2,13 @@
   StarLightService — 星光货币
   用途：试镜开场费（招募专用）
   获取：每日登录奖励 / 榜单奖励（公司周评级 + 打歌舞台上榜）/ 资金兑换（每日限量）
-  所有"每日"判定均使用现实时间（os.time()），与游戏内时间线解耦。
+  所有"每日"判定均使用现实时间（Time.RealNow()，优先引擎权威时间源），与游戏内时间线解耦。
 ]]
 
 local Time = require("IdolCompany.Core.Time")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Shared = require("IdolCompany.Domain.Shared")
+local RewardMailService = require("IdolCompany.Domain.RewardMailService")
 
 local StarLightService = {}
 
@@ -55,17 +56,16 @@ function StarLightService.Spend(state, amount)
 end
 
 --- 每日登录奖励：按现实日期判定，同一天只发一次；新档/新一天首次进入自动发放。
+--- 不再直接到账，改为投递到奖励信箱（RewardMailService），玩家在房间页手动领取。
 function StarLightService.MaybeDailyLogin(sim)
     local state = StarLightService.NormalizeState(sim.state)
-    local today = Time.DayKey(os.time())
+    local today = Time.DayKey(Time.Now())
     if state.starlight.lastLoginDay == today then
         return { granted = false, balance = state.resources.starlight }
     end
     state.starlight.lastLoginDay = today
     local amount = tonumber(Config().loginDaily) or 10
-    local balance = StarLightService.Grant(sim, amount, "（每日登录奖励）")
-    Shared.PushNotice(state, string.format("每日登录奖励：星光 +%d（当前 %d）", amount, balance))
-    return { granted = true, amount = amount, balance = balance }
+    return RewardMailService.OnDailyLogin(sim, amount, today)
 end
 
 --- 资金兑换星光：每日限量（按现实日期重置）。count 支持一次兑换多份。
@@ -76,7 +76,7 @@ function StarLightService.Exchange(sim, count)
     local cashCost = math.max(1, tonumber(ex.cashCost) or 10000)
     local dailyLimit = math.max(1, tonumber(ex.dailyLimit) or 5)
     count = math.max(1, math.floor(tonumber(count) or 1))
-    local today = Time.DayKey(os.time())
+    local today = Time.DayKey(Time.Now())
     if state.starlight.exchangeDay ~= today then
         state.starlight.exchangeDay = today
         state.starlight.exchangeCount = 0
@@ -106,9 +106,10 @@ function StarLightService.Exchange(sim, count)
 end
 
 --- 打歌舞台上榜奖励：music_show 结算按名次发放（前 10 名有奖，一位最多）。
-function StarLightService.RewardShowRank(sim, rank, showName)
+--- 按 showRank 名次区间算出星光后投递到奖励信箱，玩家手动领取。
+function StarLightService.RewardShowRank(sim, rank, showName, showKey)
     rank = tonumber(rank) or 0
-    local amount = tonumber(0)
+    local amount = 0
     for _, band in ipairs(Config().showRank or {}) do
         if rank >= (band.from or 0) and rank <= (band.to or 0) then
             amount = tonumber(band.amount) or 0
@@ -116,20 +117,17 @@ function StarLightService.RewardShowRank(sim, rank, showName)
         end
     end
     if amount <= 0 then return 0 end
-    StarLightService.Grant(sim, amount, string.format("（%s 上榜奖励）", showName or "打歌舞台"))
-    return amount
+    return RewardMailService.OnShowRank(sim, showKey, showName, rank, amount)
 end
 
---- 周评级结算奖励：金/银/铜 → 星光。
+--- 周评级结算奖励：金/银/铜 → 星光（投递到奖励信箱）。
 function StarLightService.RewardWeeklyRating(sim, rating)
     rating = tostring(rating or "")
     local amount = tonumber((Config().weeklyRating or {})[rating]) or 0
     if amount <= 0 then return 0 end
     local def = Catalogs.RatingDef and Catalogs.RatingDef(rating) or nil
     local label = (def and def.label) or rating
-    local balance = StarLightService.Grant(sim, amount, string.format("（本周评级 %s）", label))
-    Shared.PushNotice(sim.state, string.format("本周评级【%s】：星光 +%d（当前 %d）", label, amount, balance))
-    return amount
+    return RewardMailService.OnWeeklyRating(sim, rating, label, amount)
 end
 
 --- 只读信息（资源弹窗/页面）：余额 + 每日兑换状态 + 获取配置。
@@ -137,7 +135,7 @@ function StarLightService.GetInfo(sim)
     local state = StarLightService.NormalizeState(sim.state)
     local ex = Config().exchange or {}
     local dailyLimit = math.max(1, tonumber(ex.dailyLimit) or 5)
-    local today = Time.DayKey(os.time())
+    local today = Time.DayKey(Time.Now())
     if state.starlight.exchangeDay ~= today then
         state.starlight.exchangeDay = today
         state.starlight.exchangeCount = 0

@@ -147,6 +147,10 @@ function Schema.NormalizeGroups(state)
         group.debuted = group.debuted == true
         group.chemistry = tonumber(group.chemistry) or 0
         group.trophyCounts = type(group.trophyCounts) == "table" and group.trophyCounts or {}
+        -- 奖项殿堂：按节目聚合的生涯荣誉（旧档缺省时置空，全部从零累计）
+        if type(group.trophyCounts.programs) ~= "table" then
+            group.trophyCounts.programs = {}
+        end
         for _, idolId in ipairs(group.memberIds) do
             local idol = state.idols and state.idols[idolId]
             if type(idol) == "table" then
@@ -154,7 +158,8 @@ function Schema.NormalizeGroups(state)
             end
         end
     end
-    -- 调试种子默认团名相同，读档时清掉无人空壳，避免选团页画出两张一样的卡。
+    -- 读档兜底：旧档可能遗留默认重名的无人空壳团（调试种子时期产物），按成员数/团粉保留最强一团，
+    -- 其余无成员且无进行中发行的空壳清掉，避免选团页画出两张一样的卡。
     local byName = {}
     for id, group in pairs(groups) do
         local key = tostring(group.name or "")
@@ -217,6 +222,26 @@ function Schema.NormalizeAlbums(state)
                 album.assembleTotalSeconds = totalSeconds
                 album.assembleStartedAt = tonumber(album.assembleStartedAt) or (endsAt - totalSeconds)
                 album.assembleAcceleratedSeconds = math.max(0, math.floor(tonumber(album.assembleAcceleratedSeconds) or 0))
+            end
+        end
+    end
+    return state
+end
+
+--- 活动页节目表归一化：确保容器存在 + 补齐旧档缺失字段（programId / category / weekdays）。
+--- 场次滚动重建（未来 N 天铺场、过期收尾）属于写行为，归 ShowService.BuildActivitySchedule，
+--- 只在读档归一化 / 推进 / 报名时执行；这里只做无副作用的字段归一，
+--- 保证读接口 ShowService.GetActivitySchedule 可以纯读。
+function Schema.NormalizeActivityShows(state)
+    if type(state) ~= "table" then return state end
+    state.activityShows = type(state.activityShows) == "table" and state.activityShows or {}
+    for _, show in ipairs(state.activityShows) do
+        if type(show) == "table" then
+            if not show.programId and show.defId then show.programId = show.defId end
+            local def = show.programId and Catalogs.Program(show.programId) or nil
+            if not show.category and def then show.category = def.category end
+            if type(show.weekdays) ~= "table" then
+                show.weekdays = def and (def.weekdays or (def.weekday and { def.weekday } or {})) or {}
             end
         end
     end

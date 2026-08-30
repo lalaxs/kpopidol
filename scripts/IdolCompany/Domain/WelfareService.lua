@@ -8,7 +8,7 @@
     60 → 资金获取 +10%
     80 → 粉丝获取 +10%
     100 → 每日福利默认解锁全部档位
-  所有「每日」判定使用现实时间（os.time()），与游戏内时间线解耦（同 StarLightService）。
+  所有「每日」判定使用现实时间（Time.RealNow()，优先引擎权威时间源），与游戏内时间线解耦（同 StarLightService）。
 ]]
 
 local Time = require("IdolCompany.Core.Time")
@@ -22,7 +22,7 @@ local function Config()
 end
 
 local function Today()
-    return Time.DayKey(os.time())
+    return Time.DayKey(Time.Now())
 end
 
 --- 归一化：旧档/快照缺 welfare 字段时补齐，保证任何入口读到的结构一致。
@@ -128,6 +128,25 @@ function WelfareService.RecordAd(sim)
     return Shared.Ok("广告观看已记录", WelfareService.GetInfo(sim))
 end
 
+--- 发放条目奖励表（items: { [itemId] = count }），返回文案列表。
+--- 支持：加速券（SPEED_UP_ITEMS）/ 广告券（AdRewardService.TICKET_ITEM = "ad_ticket"）。
+local function GrantWelfareItems(sim, items)
+    local AdRewardService = require("IdolCompany.Domain.AdRewardService")
+    local SpeedUpService = require("IdolCompany.Domain.SpeedUpService")
+    local texts = {}
+    for itemId, count in pairs(items or {}) do
+        if itemId == AdRewardService.TICKET_ITEM then
+            AdRewardService.GrantAdTickets(sim, count, "")
+            table.insert(texts, string.format("广告券×%d", count))
+        else
+            SpeedUpService.Grant(sim, itemId, count, "")
+            local itemDef = Catalogs.SPEED_UP_ITEMS[itemId]
+            table.insert(texts, string.format("%s×%d", (itemDef and itemDef.label) or tostring(itemId), count))
+        end
+    end
+    return texts
+end
+
 --- 领取福利奖励。
 --- payload: { scope = "daily" | "permanent" | "daily_bonus", key = 档位|节点|"star"|"ticket" }
 function WelfareService.Claim(sim, payload)
@@ -152,16 +171,11 @@ function WelfareService.Claim(sim, payload)
                 w.dailyCount, dailyMax, math.max(0, tier - w.dailyCount)))
         end
         w.dailyClaimed[tier] = true
-        local SpeedUpService = require("IdolCompany.Domain.SpeedUpService")
-        local texts = {}
-        for itemId, count in pairs(def.items or {}) do
-            SpeedUpService.Grant(sim, itemId, count, "")
-            local itemDef = Catalogs.SPEED_UP_ITEMS[itemId]
-            table.insert(texts, string.format("%s×%d", itemDef and itemDef.label or tostring(itemId), count))
-        end
+        local texts = GrantWelfareItems(sim, def.items or {})
         Shared.PushNotice(state, "每日福利已领取：" .. table.concat(texts, "、"))
         if sim._SyncLegacyViews then sim:_SyncLegacyViews() end
-        return Shared.Ok("领取成功", WelfareService.GetInfo(sim))
+        -- 成功 message 携带奖励明细（会话层/客户端飘字直接展示）
+        return Shared.Ok("已领取：" .. table.concat(texts, "、"), WelfareService.GetInfo(sim))
     end
 
     -- 永久福利：达成节点领取，领取后永久生效
@@ -178,9 +192,21 @@ function WelfareService.Claim(sim, payload)
                 w.totalCount, node, node - w.totalCount))
         end
         w.totalClaimed[node] = true
+        -- 节点附带的一次性道具奖励（如节点 100 的广告券×99）
+        local itemTexts = GrantWelfareItems(sim, def.items or {})
+        if #itemTexts > 0 then
+            Shared.PushNotice(state, "节点奖励：" .. table.concat(itemTexts, "、"))
+        end
         Shared.PushNotice(state, "永久福利已解锁：" .. tostring(def.label))
         if sim._SyncLegacyViews then sim:_SyncLegacyViews() end
-        return Shared.Ok("领取成功", WelfareService.GetInfo(sim))
+        -- 成功 message 携带奖励明细（会话层/客户端飘字直接展示）
+        local message
+        if #itemTexts > 0 then
+            message = "已领取节点奖励：" .. tostring(def.label) .. "（" .. table.concat(itemTexts, "、") .. "）"
+        else
+            message = "永久福利已解锁：" .. tostring(def.label)
+        end
+        return Shared.Ok(message, WelfareService.GetInfo(sim))
     end
 
     -- 永久节点带来的每日领取（20 星光 / 40 加速券）
@@ -197,22 +223,22 @@ function WelfareService.Claim(sim, payload)
             local amount = math.max(1, math.floor(tonumber(cfg.starDaily) or 3))
             local balance = StarLightService.Grant(sim, amount, "（福利·每日星光）")
             Shared.PushNotice(state, string.format("福利·每日星光：星光 +%d（当前 %d）", amount, balance))
+            if sim._SyncLegacyViews then sim:_SyncLegacyViews() end
+            return Shared.Ok(string.format("已领取每日星光 ×%d", amount), WelfareService.GetInfo(sim))
         elseif kind == "ticket" then
             if not WelfareService.IsUnlocked(state, cfg.ticketNode or 40) then
-                return Shared.Fail("需先领取永久节点「每日赠送加速券」")
+                return Shared.Fail("需先领取永久节点「每日赠送加速券 + 广告券」")
             end
-            if w.ticketDay == today then return Shared.Fail("今日加速券已领取") end
+            if w.ticketDay == today then return Shared.Fail("今日加速券 + 广告券礼包已领取") end
             w.ticketDay = today
-            local SpeedUpService = require("IdolCompany.Domain.SpeedUpService")
-            for itemId, count in pairs(cfg.ticketDaily or {}) do
-                SpeedUpService.Grant(sim, itemId, count, "（福利·每日加速券）")
-            end
-            Shared.PushNotice(state, "福利·每日加速券已发放")
+            -- 每日礼包：加速券 + 广告券（ticketDaily，按现实日期刷新）
+            local texts = GrantWelfareItems(sim, cfg.ticketDaily or {})
+            Shared.PushNotice(state, "福利·每日礼包已发放：" .. table.concat(texts, "、"))
+            if sim._SyncLegacyViews then sim:_SyncLegacyViews() end
+            return Shared.Ok("已领取每日礼包：" .. table.concat(texts, "、"), WelfareService.GetInfo(sim))
         else
             return Shared.Fail("未知每日奖励")
         end
-        if sim._SyncLegacyViews then sim:_SyncLegacyViews() end
-        return Shared.Ok("领取成功", WelfareService.GetInfo(sim))
     end
 
     return Shared.Fail("未知福利类型")
@@ -243,6 +269,7 @@ function WelfareService.GetInfo(sim)
         table.insert(nodes, {
             node = n.node,
             label = n.label,
+            items = n.items,
             claimed = w.totalClaimed[n.node] == true,
             reached = w.totalCount >= n.node,
         })

@@ -309,10 +309,22 @@ local function MarkDirty(session)
     end
 end
 
+--- 竞争池分配规则：userId 决定。池数量调整后，旧档由 LoadSession 按此规则自动迁移。
+local function ComputeCompetitionPool(userId)
+    local poolNumber = math.abs(tonumber(userId) or 0) % CompanyProtocol.COMPETITION_POOL_COUNT + 1
+    return string.format("pool_%02d", poolNumber)
+end
+
+-- 前向声明：LoadSession 完成后立即拉取竞争池（不等定时 tick），定义见竞争池区块
+local FetchRealPool
+
 local function SeasonScore(sim)
-    local resources = sim.GetResources and sim:GetResources() or nil
-    local fans = (resources and resources.fans) or (sim.state and sim.state.resources and sim.state.resources.fans) or 0
-    return math.max(0, math.floor((tonumber(fans) or 0) * 10))
+    -- 赛季分与「公司实力」评分公式同量纲（粉丝×0.5 + 回归表现），
+    -- 保证竞争池内所有玩家的分数口径一致、名次可直接比较。
+    -- （旧口径为粉丝×10，配合赛季换代 preseason_2 作废）
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    local parts = CompanyGrowthService.WeeklyScoreParts(sim)
+    return math.max(0, math.floor((tonumber(parts.fans) or 0) + (tonumber(parts.promo) or 0)))
 end
 
 local function SendSnapshot(session)
@@ -612,9 +624,12 @@ local function CreateSession(connection, userId, profile)
     end)
     -- 事件热搜提交到全局共享榜（所有玩家竞争同一热搜词位）
     sim:SetHotSubmitter(SubmitGlobalHot)
-    -- 新会话默认正式开局（情绪按等级解锁）；调试种子由客户端显式切换
+    -- 热搜运营（加热/压热搜）以运营事件写入全局榜，重建时可重放
+    sim:SetHotBoardOperator(function(operatedSim, target, action, value, at)
+        return hotBoard_ and hotBoard_:Operate(operatedSim, target, action, value, at) or nil
+    end)
+    -- 新会话统一正式开局：2 练习生 + 1 制作人、无赠曲，情绪按公司等级解锁
     sim:BootstrapNewGame({})
-    local poolNumber = math.abs(tonumber(userId) or 0) % CompanyProtocol.COMPETITION_POOL_COUNT + 1
     nextSessionId_ = nextSessionId_ + 1
     return {
         serverGeneration = serverGeneration_,
@@ -629,7 +644,7 @@ local function CreateSession(connection, userId, profile)
         profile = profile,
         simulation = sim,
         revision = 0,
-        competitionPoolId = string.format("pool_%02d", poolNumber),
+        competitionPoolId = ComputeCompetitionPool(userId),
         lastServerTime = os.time(),
         ready = false,
         loading = true,
@@ -647,10 +662,6 @@ local function CreateSession(connection, userId, profile)
         responseOrder = {},
         commandResults = {},
         commandResultOrder = {},
-        leaderboardPending = false,
-        leaderboardPendingAt = -100,
-        leaderboardRequestSequence = 0,
-        lastLeaderboardRequestAt = -100,
         commandWindowAt = os.clock(),
         commandCount = 0,
         lastActivityAt = os.clock(),
@@ -681,6 +692,10 @@ local function ResetSession(session, profile)
     end)
     -- 重置后保持事件热搜提交到全局共享榜
     session.simulation:SetHotSubmitter(SubmitGlobalHot)
+    -- 重置后保持热搜运营（加热/压热搜）写入全局榜
+    session.simulation:SetHotBoardOperator(function(operatedSim, target, action, value, at)
+        return hotBoard_ and hotBoard_:Operate(operatedSim, target, action, value, at) or nil
+    end)
     session.simulation:BootstrapNewGame({})
     session.simulation:MaybeDailyLogin()
     session.revision = 0
@@ -714,6 +729,10 @@ local function LoadSession(session, clientProfile)
     local loadGeneration = session.generation
     local loadServerGeneration = serverGeneration_
     local loadSessionEpoch = session.sessionEpoch
+    -- 加载云档后是否以客户端档案回写（旧形象同步标志）
+    local profileSyncedFromClient = false
+    -- 是否发生竞争池迁移（需要回写新池号）
+    local poolMigrated = false
     repository_:Load(session.userId, {
         ok = function(state, revision)
             if not started_ or loadServerGeneration ~= serverGeneration_
@@ -745,9 +764,35 @@ local function LoadSession(session, clientProfile)
                 local simulationState = type(state.simulation) == "table" and state.simulation or state
                 if type(state.profile) == "table" then
                     session.profile = CompanyProtocol.SanitizeProfile(state.profile)
+                    -- 经纪人名/公司名/形象只在客户端编辑：同一存档回连时以客户端携带的
+                    -- 最新档案为准并回写云端。否则旧存档形象会经快照回传，
+                    -- 把房间里的经纪人刷成另一个外形（进入游戏后外形跳变的根因）。
+                    -- 云端档缺 profileId（旧版本存档）同样视为可合并：玩家账号一致，
+                    -- 客户端编辑态必然是最新的名/公司名/形象。
+                    local clientProfileId = type(clientProfile) == "table"
+                        and (clientProfile.profileId or "") or ""
+                    local serverProfileId = session.profile.profileId or ""
+                    if clientProfileId ~= ""
+                        and (serverProfileId == "" or serverProfileId == clientProfileId)
+                        and CompanyProtocol.ProfilesDiffer(session.profile, clientProfile) then
+                        print("[COMPANY SERVER] 云端为旧形象，以客户端档案更新 userId=" .. tostring(session.userId)
+                            .. (serverProfileId == "" and "（旧档缺 profileId）" or ""))
+                        session.profile = CompanyProtocol.SanitizeProfile(clientProfile)
+                        profileSyncedFromClient = true
+                    end
                     session.simulation:SetPlayerProfile(session.profile)
                 end
                 if type(state.competitionPoolId) == "string" then session.competitionPoolId = state.competitionPoolId end
+                -- 竞争池规则变更（池数量调整）后旧档自动迁移：赛季分 key 随之切换，
+                -- 旧池分数不再参与新榜（ preseason 数据可弃）
+                local assignedPool = ComputeCompetitionPool(session.userId)
+                if (session.competitionPoolId or "") ~= assignedPool then
+                    print("[COMPANY SERVER] 竞争池迁移 " .. tostring(session.competitionPoolId)
+                        .. " -> " .. assignedPool .. " userId=" .. tostring(session.userId))
+                    session.competitionPoolId = assignedPool
+                    poolMigrated = true
+                    MarkDirty(session)
+                end
                 if type(state.persistence) == "table" then
                     local persistedRevision = tonumber(state.persistence.revision)
                     if persistedRevision and persistedRevision ~= tonumber(revision) then
@@ -769,6 +814,16 @@ local function LoadSession(session, clientProfile)
                         session.simulation.state.weibo._suppressTrendEffects = true
                         session.simulation:Tick(offlineSeconds)
                         session.simulation.state.weibo._suppressTrendEffects = false
+                        MarkDirty(session)
+                    end
+                    -- 世界时间与离线收益解耦：离线收益最多按 8 小时补算（offlineSeconds 已封顶），
+                    -- 但世界时间必须对齐现实时间。否则离线超过 8 小时后，每次载入世界时间只推进
+                    -- 封顶的 8 小时，落后量永久累积（离 48h 只推 8h），客户端顶栏时钟会先显示
+                    -- 本地真实时间、快照到达后跳到「过去」且再也追不回来。
+                    local realNow = os.time()
+                    if math.floor(tonumber(session.simulation.state.now) or 0) ~= realNow then
+                        session.simulation.state.now = realNow
+                        session.simulation.state.lastTickAt = realNow
                         MarkDirty(session)
                     end
                     -- 每日登录星光奖励：按现实日期判定，服务器权威发放
@@ -801,10 +856,13 @@ local function LoadSession(session, clientProfile)
             SendSnapshot(session)
             print("[COMPANY SERVER] session ready userId=" .. tostring(session.userId) .. " revision=" .. session.revision)
             Audit("persistence.load_succeeded", { userId = session.userId, loadRequestId = loadRequestId, revision = session.revision })
-            if needsBootstrapSave then
+            if needsBootstrapSave or profileSyncedFromClient or poolMigrated then
                 MarkDirty(session)
-                PersistSession(session, "bootstrap company state")
+                PersistSession(session, profileSyncedFromClient and "sync client profile" or "bootstrap company state")
             end
+            -- 会话就绪后立即同步竞争池（不等 60s 定时 tick）：
+            -- 拉取完成会主动推送快照，玩家进游戏后几秒内榜单即可出现真实对手。
+            FetchRealPool(session.competitionPoolId)
         end,
         error = function(code, reason)
             if not started_ or loadServerGeneration ~= serverGeneration_
@@ -993,6 +1051,8 @@ local function HandleClientReady(_, eventData)
     profile = CompanyProtocol.SanitizeProfile(decoded and profile or {})
     local key = ConnectionKey(connection)
     local active = sessionsByUserId_[userId]
+    -- 客户端重连凭据：CLIENT_READY 携带的本地会话纪元（首次登录为空串）
+    local clientEpoch = eventData:GetString("SessionEpoch")
     if not active and CountSessions() >= MAX_SESSIONS then
         Audit("session.ready_rejected_capacity", { sessionCount = CountSessions(), maxSessions = MAX_SESSIONS })
         SendJson(connection, CompanyProtocol.EVENTS.COMMAND_RESPONSE, "Response", {
@@ -1002,6 +1062,14 @@ local function HandleClientReady(_, eventData)
         return
     end
     if active and active.connection and active.connection ~= connection then
+        -- 会话纪元过期：旧设备的会话已被当前连接接管（引擎层顶号直接断开旧连接，
+        -- 应用层 replacement 流程可能未及建立）。此时旧设备重连应拒绝并下发 Notice
+        -- 让其进入黑屏锁定，绝不能让它反过来顶掉当前权威设备。
+        if clientEpoch ~= "" and active.sessionEpoch and clientEpoch ~= active.sessionEpoch then
+            Audit("session.ready_rejected_stale_epoch", { userId = userId })
+            BeginRejectedReconnect(connection, key)
+            return
+        end
         if IsReconnectConnection(connection) then
             BeginRejectedReconnect(connection, key)
             return
@@ -1025,6 +1093,18 @@ local function HandleClientReady(_, eventData)
         if newProfileId ~= "" and oldProfileId ~= "" and newProfileId ~= oldProfileId then
             ResetSession(active, profile)
             return
+        end
+        -- 重连/顶号：客户端档案可能比会话内的更新（上一段会话中的形象编辑），
+        -- 以客户端为准刷新会话形象并回写云端，避免快照把房间里的经纪人刷回旧外形。
+        -- 云端档缺 profileId（旧版本存档）同样视为可合并。
+        if newProfileId ~= ""
+            and (oldProfileId == "" or newProfileId == oldProfileId)
+            and CompanyProtocol.ProfilesDiffer(active.profile, profile) then
+            print("[COMPANY SERVER] 重连同步玩家档案 userId=" .. tostring(active.userId)
+                .. (oldProfileId == "" and "（旧档缺 profileId）" or ""))
+            active.profile = CompanyProtocol.SanitizeProfile(profile)
+            active.simulation:SetPlayerProfile(active.profile)
+            MarkDirty(active)
         end
         if active.ready and not active.saving and not active.commandBusy then
             active.reconnectSnapshotPending = false
@@ -1279,7 +1359,17 @@ end
 local realPoolCache_ = {}
 local realPoolPending_ = {}
 
+--- 竞争池指纹：条目数 + 每条 (userId, score)。人数不变但分数/名次变化也能检出。
+local function RealPoolFingerprint(entries)
+    local parts = { tostring(#entries) }
+    for i, entry in ipairs(entries) do
+        parts[#parts + 1] = tostring(entry.userId) .. ":" .. tostring(entry.score)
+    end
+    return table.concat(parts, "|")
+end
+
 local function ApplyRealPoolToSessions(poolId, entries)
+    local fingerprint = RealPoolFingerprint(entries)
     for _, session in pairs(sessionsByUserId_) do
         if (session.competitionPoolId or "default") == poolId and session.ready then
             session.realPool = entries
@@ -1287,12 +1377,22 @@ local function ApplyRealPoolToSessions(poolId, entries)
                 session.simulation.state.rankings = session.simulation.state.rankings or {}
                 session.simulation.state.rankings.realPool = entries
             end
+            -- 竞争池数据变化（新入池、出池、分数变动）都要尽快到达客户端：标记脏 + 择机主动推快照。
+            -- 否则要等最长一个 autosave 周期（数分钟），玩家榜上的对手分数长期是旧值。
+            if #entries > 0 and fingerprint ~= (session.realPoolFingerprint or "") then
+                session.realPoolFingerprint = fingerprint
+                MarkDirty(session)
+                if not session.commandBusy and not session.saving and not session.replacement then
+                    SendSnapshot(session)
+                end
+            end
         end
     end
 end
 
 --- 从 serverCloud 拉取某竞争池的全服赛季排行（真实玩家），写缓存并应用到同池全部活跃会话
-local function FetchRealPool(poolId)
+--- （赋值给文件顶部的前向声明：LoadSession 完成后会立即调用本函数）
+FetchRealPool = function(poolId)
     if realPoolPending_[poolId] then return end
     local leaderboardKey = repository_:GetLeaderboardKey(CompanyProtocol.SEASON_ID, poolId)
     realPoolPending_[poolId] = true
@@ -1381,91 +1481,14 @@ local function SyncRealRankingPools()
     end
 end
 
-local function HandleLeaderboardRequest(_, eventData)
+-- 心跳保活：客户端每 30 秒 PING 一次，立即回 PONG 保持连接双向活跃；
+-- 挂机（无操作/无状态推进）时连接上因此仍有流量，WebSocket 空闲连接不会被网关超时切断。
+local function HandleHeartbeatPing(_, eventData)
     local connection = eventData:GetPtr("Connection", "Connection")
-    local session = connection and sessions_[ConnectionKey(connection)] or nil
-    if not session or not session.ready or session.replacement then return end
-    local now = os.time()
-    if session.leaderboardPending and now - session.leaderboardPendingAt < 10 then return end
-    if now - session.lastLeaderboardRequestAt < 2 then return end
-    session.leaderboardPending = true
-    session.leaderboardPendingAt = now
-    session.lastLeaderboardRequestAt = now
-    session.leaderboardRequestSequence = session.leaderboardRequestSequence + 1
-    local requestSequence = session.leaderboardRequestSequence
-    local requestedSeason = eventData:GetString("SeasonId")
-    local seasonId = requestedSeason == CompanyProtocol.SEASON_ID and requestedSeason or CompanyProtocol.SEASON_ID
-    local leaderboardKey = repository_:GetLeaderboardKey(seasonId, session.competitionPoolId)
-    serverCloud:GetRankList(leaderboardKey, 1, 50, {
-        ok = function(rankList)
-            local entries, userIds = {}, {}
-            local index = 0
-            for _, item in ipairs(rankList or {}) do
-                local score = item.iscore and item.iscore[leaderboardKey] or 0
-                -- 分数为 0（初始玩家/无经营数据）不上榜：排行榜必须有数据才能上
-                if tonumber(score) > 0 then
-                    local uid = item.userId or item.player
-                    index = index + 1
-                    table.insert(userIds, uid)
-                    table.insert(entries, {
-                        rank = index,
-                        userId = tostring(uid),
-                        name = "经纪人",
-                        company = "娱乐公司",
-                        score = score,
-                        me = tostring(uid) == tostring(session.userId),
-                    })
-                end
-            end
-            local function SendLeaderboard()
-                if requestSequence ~= session.leaderboardRequestSequence then return end
-                session.leaderboardPending = false
-                if not IsCurrentSession(session) or session.connection ~= connection then return end
-                SendJson(connection, CompanyProtocol.EVENTS.LEADERBOARD_RESPONSE, "Leaderboard", {
-                    seasonId = seasonId,
-                    competitionPoolId = session.competitionPoolId,
-                    entries = entries,
-                })
-            end
-            if #userIds > 0 then
-                local request = serverCloud:BatchGet()
-                for _, uid in ipairs(userIds) do request:Player(uid) end
-                request:Key(ServerCompanyRepository.PUBLIC_PROFILE_KEY):Fetch({
-                    ok = function(results)
-                        local profiles = {}
-                        for _, result in ipairs(results or {}) do
-                            profiles[tostring(result.userId)] = result.score and result.score[ServerCompanyRepository.PUBLIC_PROFILE_KEY] or nil
-                        end
-                        for _, entry in ipairs(entries) do
-                            local publicProfile = profiles[entry.userId]
-                            if type(publicProfile) == "table" then
-                                entry.name = publicProfile.managerName or entry.name
-                                entry.company = publicProfile.companyName or entry.company
-                                entry.appearance = publicProfile.appearance
-                            end
-                        end
-                        SendLeaderboard()
-                    end,
-                    error = function()
-                        SendLeaderboard()
-                    end,
-                })
-            else
-                SendLeaderboard()
-            end
-        end,
-        error = function(code, reason)
-            if requestSequence ~= session.leaderboardRequestSequence then return end
-            session.leaderboardPending = false
-            if not IsCurrentSession(session) or session.connection ~= connection then return end
-            SendJson(connection, CompanyProtocol.EVENTS.LEADERBOARD_RESPONSE, "Leaderboard", {
-                seasonId = seasonId,
-                entries = {},
-                error = tostring(reason),
-                code = code,
-            })
-        end,
-    })
+    if not connection then return end
+    local data = VariantMap()
+    data["ServerTime"] = Variant(os.time())
+    connection:SendRemoteEvent(CompanyProtocol.EVENTS.HEARTBEAT_PONG, true, data)
 end
 
 local function HandleClientDisconnected(_, eventData)
@@ -1652,9 +1675,9 @@ function CompanyServer.Start()
     eventHost_:SubscribeToEvent(CompanyProtocol.EVENTS.CLIENT_READY, function(_, _, eventData) HandleClientReady("ClientReady", eventData) end)
     eventHost_:SubscribeToEvent(CompanyProtocol.EVENTS.COMMAND_REQUEST, function(_, _, eventData) HandleCommandRequest("CommandRequest", eventData) end)
     eventHost_:SubscribeToEvent(CompanyProtocol.EVENTS.COMMAND_RESULT_QUERY, function(_, _, eventData) HandleCommandResultQuery("CommandResultQuery", eventData) end)
-    eventHost_:SubscribeToEvent(CompanyProtocol.EVENTS.LEADERBOARD_REQUEST, function(_, _, eventData) HandleLeaderboardRequest("LeaderboardRequest", eventData) end)
     eventHost_:SubscribeToEvent(CompanyProtocol.EVENTS.SESSION_REPLACED_ACK, function(_, _, eventData) HandleSessionReplacedAck("SessionReplacedAck", eventData) end)
     eventHost_:SubscribeToEvent(CompanyProtocol.EVENTS.SAVE_REQUEST, function(_, _, eventData) HandleSaveRequest("SaveRequest", eventData) end)
+    eventHost_:SubscribeToEvent(CompanyProtocol.EVENTS.HEARTBEAT_PING, function(_, _, eventData) HandleHeartbeatPing("HeartbeatPing", eventData) end)
     eventHost_:SubscribeToEvent("ClientDisconnected", function(_, _, eventData) HandleClientDisconnected("ClientDisconnected", eventData) end)
     eventHost_:SubscribeToEvent("Update", function(_, _, eventData) HandleUpdate("Update", eventData) end)
     started_ = true

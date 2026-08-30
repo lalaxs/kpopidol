@@ -20,6 +20,8 @@ function Start()
         assertTrue(ok, "group: " .. tostring(msg))
         local groups = sim:GetGroups()
         assertTrue(#groups == 1, "one group")
+        -- 节目参与门槛（minGroupFans）测试豁免：本用例测报名/结算闭环，不测门槛
+        groups[1].dedicatedFans = 100000
 
         local song = sim:GetIdleSongs()[1]
         ok, msg = sim:CreateReleasePlan({

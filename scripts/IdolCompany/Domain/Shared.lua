@@ -7,6 +7,29 @@ local Catalogs = require("IdolCompany.Data.Catalogs")
 
 local Shared = {}
 
+--- ===== 确定性随机工具（全 Domain 层统一入口）=====
+--- 服务器权威模拟下，同输入必须同输出：存档回放、_proc 探针脚本、
+--- 断线重算都依赖种子随机，禁止在结算/事件管线里使用裸 math.random。
+
+--- 字符串 → 稳定整数种子（djb2）
+function Shared.StableSeed(text)
+    local seed = 5381
+    for i = 1, #text do
+        seed = (seed * 33 + string.byte(text, i)) % 2147483647
+    end
+    return seed
+end
+
+--- 线性同余伪随机（Park–Miller），返回 next() : [0,1)
+function Shared.SeededRandom(seed)
+    local state = seed % 2147483647
+    if state <= 0 then state = state + 2147483646 end
+    return function()
+        state = state * 16807 % 2147483647
+        return state / 2147483647
+    end
+end
+
 function Shared.Ok(message, result)
     return true, message or "ok", result
 end
@@ -156,17 +179,13 @@ function Shared.SyncCompanyFans(sim)
     return total
 end
 
---- 公司粉丝门槛统一判定。领域服务调用时先同步派生缓存，UI 只读取当前快照。
-function Shared.CompanyFanRequirement(sim, def, sync)
-    local required = math.max(0, math.floor(tonumber(def and def.minCompanyFans) or 0))
-    local current = 0
-    if sim and sim.state then
-        if sync then
-            current = Shared.SyncCompanyFans(sim)
-        else
-            current = math.max(0, math.floor(tonumber(sim.state.resources and sim.state.resources.fans) or 0))
-        end
-    end
+--- 组合粉丝门槛统一判定（groupFans = 成员个人粉之和 + 团粉盘，派生缓存）。
+--- required 读 def.minGroupFans——节目池（CatalogShows）与日常活动（CatalogActivities）
+--- 同一量尺；门槛只做报名资格判定（默认全开放可见，不做解锁隐藏），
+--- 校验时机 = 报名瞬间，已报名的场次/活动不追溯。
+function Shared.GroupFanRequirement(group, def)
+    local required = math.max(0, math.floor(tonumber(def and def.minGroupFans) or 0))
+    local current = math.max(0, math.floor(tonumber(group and group.groupFans) or 0))
     return {
         current = current,
         required = required,
@@ -174,13 +193,40 @@ function Shared.CompanyFanRequirement(sim, def, sync)
     }
 end
 
-function Shared.CheckCompanyFanRequirement(sim, def)
-    local requirement = Shared.CompanyFanRequirement(sim, def, true)
+--- 领域层报名校验入口：先同步组合粉派生缓存再判定，失败返回统一文案。
+--- sim 仅用于同步缓存（可为 nil，此时按当前快照判定）。
+---@return boolean met, table requirement, string|nil err
+function Shared.CheckGroupFanRequirement(sim, group, def)
+    if sim then Shared.SyncGroupFans(sim) end
+    local requirement = Shared.GroupFanRequirement(group, def)
     if requirement.met then
         return true, requirement
     end
-    return false, requirement, string.format("公司粉丝不足：当前 %d / 目标 %d",
+    return false, requirement, string.format("组合粉丝不足：当前 %d / 需要 %d",
         requirement.current, requirement.required)
+end
+
+--- 成员属性检定均值（舞台/综艺/电台/日常活动结算共用的属性→系数口径）：
+--- 属性 50 → 1.0 基准，100 → 1.25，0 → 0.75；checks 传单个属性名或属性名数组。
+--- checks 中出现 "mood" 时读 condition.mood（心情是状态值存 condition，
+--- 缺省 80），其余键读 stats（缺省 50）。各服务不再各自维护副本，避免口径分化。
+---@return number 检定系数
+function Shared.CheckScore(idol, checks)
+    if not idol then return 1 end
+    local stats = idol.stats or {}
+    local cond = idol.condition or {}
+    local list = checks
+    if type(checks) == "string" then list = { checks } end
+    if not list or #list == 0 then return 1 end
+    local sum = 0
+    for _, key in ipairs(list) do
+        if key == "mood" then
+            sum = sum + 0.75 + (tonumber(cond.mood) or 80) / 200
+        else
+            sum = sum + 0.75 + (tonumber(stats[key]) or 50) / 200
+        end
+    end
+    return sum / #list
 end
 
 --- 粉丝规模刻度：比例加粉绝对值 = 系数 × FanScale(基数粉丝)。

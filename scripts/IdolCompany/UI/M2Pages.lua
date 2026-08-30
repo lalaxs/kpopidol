@@ -34,5 +34,6 @@ require("IdolCompany.UI.WeiboPage")(M2Pages)
 require("IdolCompany.UI.SpeedUpModal")(M2Pages)
 require("IdolCompany.UI.ShowScheduleModal")(M2Pages)
 require("IdolCompany.UI.WelfareModal")(M2Pages)
+require("IdolCompany.UI.RewardMailModal")(M2Pages)
 
 return M2Pages

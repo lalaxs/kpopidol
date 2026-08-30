@@ -7,8 +7,35 @@ local Time = require("IdolCompany.Core.Time")
 local MathUtil = require("IdolCompany.Core.MathUtil")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Shared = require("IdolCompany.Domain.Shared")
+-- 场次竞争榜由 ShowService 提供（ShowService 不反向依赖本模块，无循环引用）
+local ShowService = require("IdolCompany.Domain.ShowService")
 
 local PromotionService = {}
+
+--- 未结算场次的竞争榜预估（已报名未开演 / 旧档已结算但缺榜兜底）。
+--- 开演结算后 ShowService.SettleShow 会把真实榜单写入 show.result.ranking。
+---@param sim table 经营模拟上下文
+---@param show table 场次数据
+---@param opts? table { score?, numberOne?, groupName?, companyName? }
+---@return table { board = {rank, name, company, score, me} 列表 }
+function PromotionService.BuildShowRanking(sim, show, opts)
+    opts = opts or {}
+    if type(show) ~= "table" then return { board = {} } end
+    local groupName = opts.groupName
+    if not groupName or groupName == "" then groupName = "我方组合" end
+    local companyName = opts.companyName
+    if not companyName or companyName == "" then
+        companyName = (sim and sim.state and sim.state.name) or ""
+    end
+    -- 已报名未开演：opts.score 缺省 → BuildStageBoard 按基准中位给出预估位次；
+    -- 旧档已结算但缺榜：opts.score 为保存的当场分 → 还原真实位次。
+    local board = ShowService.BuildStageBoard(sim, show, {
+        myScore = tonumber(opts.score),
+        groupName = groupName,
+        companyName = companyName,
+    })
+    return { board = board }
+end
 
 function PromotionService.CollectEligibleAlbums(sim, groupId)
     local albums = {}
@@ -44,6 +71,7 @@ function PromotionService.GetProgramBookings(sim, programId)
     for _, show in ipairs((sim.state.activityShows or {})) do
         if show.programId == programId and (show.status == "booked" or show.status == "live") then
             local group = show.groupId and sim.state.groups[show.groupId] or nil
+            -- 综艺/电台支持单人参加：报名名单只有 1 人时附带成员名供展示
             local memberIds = show.memberIds or {}
             local memberName
             if #memberIds == 1 then
@@ -72,6 +100,21 @@ local function ProgramWeekdays(program)
     return {}
 end
 
+--- 是否开放指定星期：电台/综艺未配置星期即每天开放（与活动页场次调度规则一致）
+local function OpensOn(program, wd, weekdays)
+    if #weekdays == 0 then
+        return program ~= nil and program.category ~= nil and program.category ~= "music_show"
+    end
+    for _, weekday in ipairs(weekdays) do
+        if weekday == wd then return true end
+    end
+    return false
+end
+
+local function ProgramSlots(program)
+    return Catalogs.ProgramSlots(program) or Catalogs.SHOW_SLOTS
+end
+
 function PromotionService.NextOccurrence(program, now)
     if not program then return nil end
     now = Time.AsUnix(now)
@@ -80,13 +123,9 @@ function PromotionService.NextOccurrence(program, now)
     for offset = 0, 13 do
         local cursor = dayStart + offset * Time.DAY
         local wd = Time.Weekday(cursor)
-        local openToday = false
-        for _, weekday in ipairs(weekdays) do
-            if weekday == wd then openToday = true break end
-        end
-        if openToday then
-            for _, slot in ipairs(Catalogs.SHOW_SLOTS or {}) do
-                local startAt = Time.AtHour(cursor, slot.hour or 19)
+        if OpensOn(program, wd, weekdays) then
+            for _, slot in ipairs(ProgramSlots(program)) do
+                local startAt = Time.AtHour(cursor, slot.hour or 19) + (tonumber(slot.minute) or 0) * 60
                 if startAt > now then
                     return { startAt = startAt, slotId = slot.id, slotLabel = slot.label, weekday = wd }
                 end
@@ -102,14 +141,10 @@ function PromotionService.TodayOccurrence(program, now)
     local dayStart = Time.DayStart(now)
     local wd = Time.Weekday(now)
     local weekdays = ProgramWeekdays(program)
-    local openToday = false
-    for _, weekday in ipairs(weekdays) do
-        if weekday == wd then openToday = true break end
-    end
-    if not openToday then return nil end
+    if not OpensOn(program, wd, weekdays) then return nil end
     local current, nextSlot, lastSlot
-    for _, slot in ipairs(Catalogs.SHOW_SLOTS or {}) do
-        local startAt = Time.AtHour(dayStart, slot.hour or 19)
+    for _, slot in ipairs(ProgramSlots(program)) do
+        local startAt = Time.AtHour(dayStart, slot.hour or 19) + (tonumber(slot.minute) or 0) * 60
         lastSlot = { startAt = startAt, slotId = slot.id, slotLabel = slot.label, weekday = wd }
         if now < startAt then
             if not nextSlot then nextSlot = lastSlot end
@@ -170,6 +205,8 @@ function PromotionService.AdvancePromotion(sim, release, dt)
     local fanGain = salesDelta * (eco.salesFanCoef or 0.18)
     -- 福利·永久节点80：粉丝获取 +10%
     fanGain = WelfareService.ApplyFanGain(sim, fanGain)
+    -- 回归期涨粉累计：销量带粉（组合详情「回归中」看板显示，旧档无此字段按 0 起算）
+    release.promo.fanGain = (release.promo.fanGain or 0) + fanGain
     -- 黑粉压制组合粉丝增长率
     local haterFactor = Shared.HaterGrowthFactor(Shared.GroupHaters(state, group))
     -- 当日涨粉累计：专辑销量（办公室「公司概况」昨日经营报告）
@@ -217,9 +254,7 @@ function PromotionService.AdvancePromotion(sim, release, dt)
         end
     end
 
-    -- 模拟微博社区：回归期氛围评论（环境热搜在 SimulationFacade._Advance 统一维护）
-    local WeiboService = require("IdolCompany.Domain.WeiboService")
-    WeiboService.AdvancePromotion(sim, release, hours)
+    -- 微博点赞等互动数据发布时即固定，回归期不再推进（微博增长通道已移除）
 end
 
 --- 回归期结束结算：汇总销量/收入/成本，生成报告，释放专辑库存
@@ -254,9 +289,17 @@ function PromotionService.EndRelease(sim, release, reason)
         })
         for _, line in ipairs(extra) do table.insert(comments, line) end
     end
+    -- 回归期人力成本：只计本团成员薪酬（员工/其他组合/练习生的日薪是公司日常开销，
+    -- 日切时已实时扣除，不应摊到单笔回归结算上；否则多团同回归时每笔都重复分摊全公司薪酬，净利失真）
     local payroll = 0
-    for _, idol in pairs(state.idols) do payroll = payroll + (idol.dailySalary or 0) end
-    for _, staff in pairs(state.staff) do payroll = payroll + (staff.dailySalary or 0) end
+    if group then
+        for _, idolId in ipairs(group.memberIds or {}) do
+            local idol = state.idols[idolId]
+            if idol and idol.status ~= "retired" then
+                payroll = payroll + (idol.dailySalary or 0)
+            end
+        end
+    end
     local revenue = release.promo and MathUtil.Round(release.promo.sales.revenue) or 0
     local sales = release.promo and MathUtil.Round(release.promo.sales.units) or 0
     -- 成本构成：筹备费 + 回归期薪酬占比（回归期薪酬只计入一部分，避免回本压力过大）
@@ -285,6 +328,8 @@ function PromotionService.EndRelease(sim, release, reason)
         stageNumberOnes = release.promo and release.promo.stage and release.promo.stage.numberOnes or 0,
         stageFanGain = release.promo and release.promo.stage and release.promo.stage.fanGain or 0,
         stageHeat = release.promo and release.promo.stage and release.promo.stage.heat or 0,
+        -- 回归期总涨粉：回归档案列表第二排展示用
+        fanGain = (release.promo and release.promo.fanGain) or 0,
         breakdown = {
             income = { sales = revenue },
             cost = {

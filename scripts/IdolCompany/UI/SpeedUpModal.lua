@@ -8,6 +8,7 @@ local Shared = require("IdolCompany.UI.Shared")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Time = require("IdolCompany.Core.Time")
 local MathUtil = require("IdolCompany.Core.MathUtil")
+local AdRewards = require("IdolCompany.UI.AdRewards")
 
 local ui = Shared.ui
 
@@ -275,12 +276,105 @@ return function(M2Pages)
                     whiteSpace = "normal",
                 })
 
+                -- 看广告直通提示：不消耗加速券、立即结算；展示今日剩余次数
+                local adInfo = sim.GetAdRewardInfo and sim:GetAdRewardInfo() or nil
+                local adHintText
+                if adInfo then
+                    if (adInfo.speedRemaining or 0) <= 0 then
+                        adHintText = string.format("今日「看广告立即完成」已用完（%d/%d），明日再来",
+                            adInfo.speedUsedToday, adInfo.speedDailyLimit)
+                    else
+                        adHintText = string.format("看广告可立即完成该任务，不消耗加速券（今日剩余 %d/%d 次）",
+                            adInfo.speedRemaining, adInfo.speedDailyLimit)
+                    end
+                end
+                if adHintText then
+                    table.insert(kids, UI.Label {
+                        text = adHintText, fontSize = 11, fontColor = COLORS.caption,
+                        whiteSpace = "normal",
+                    })
+                end
+
                 return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 10, children = kids }
             end,
             footer = function(close)
                 local submitting = false
-                -- 关闭走右上角 X，footer 只保留主操作按钮
+                -- 「看广告立即完成」命令提交期锁（广告播放期由 ui.adWatchBusy 共享锁管理）
+                local watchingAd = false
+                -- 任务是否有效（无效时禁用直通；加速券按钮保持原行为由领域层兜底校验）
+                local progressOk = M2Pages.GetSpeedUpProgress(ctx) ~= nil
+
+                --- 提交「看广告立即完成」，按结果决定整页刷新或重开弹窗
+                local function SubmitWatchAdComplete(target, taskTitle)
+                    Shared.SubmitCommand(ctx, "WatchAdCompleteTask", {
+                        targetType = target.type,
+                        targetId = target.id,
+                    }, function(success)
+                        watchingAd = false
+                        if success then
+                            -- 成功飘字：明确告知玩家该任务已被广告立即结算
+                            if ctx.SetNotice then
+                                ctx.SetNotice("看广告加速完成：" .. tostring(taskTitle or "当前任务"), "success")
+                            end
+                            -- 任务已结算：弹窗保持关闭（播放广告前已关），整页重建刷新场景与资源栏
+                            if ctx.Rebuild then ctx.Rebuild() end
+                        else
+                            -- 失败原因（如次数竞态）已由会话层统一提示，这里恢复入口
+                            M2Pages.OpenSpeedUp(ctx, target.type, target.id)
+                        end
+                    end)
+                end
+
+                -- 关闭走右上角 X，footer 保留看广告直通 + 加速券两个操作
                 return UI_Footer(ctx, {
+                    { node = AdRewards.CtaButton(ctx, {
+                        text = AdRewards.IsBusy() and "广告播放中…" or "看广告立即完成",
+                        variant = "secondary",
+                        flexGrow = 1,
+                        height = 44,
+                        fontSize = 12,
+                        disabled = watchingAd or not progressOk,
+                        onClick = function()
+                            if watchingAd then return end
+                            local target = ui.speedUpTarget
+                            if not target then return end
+                            -- 播放前先做剩余次数预检（领域层权威校验，双保险）
+                            local rewardInfo = sim.GetAdRewardInfo and sim:GetAdRewardInfo()
+                            if rewardInfo and (rewardInfo.speedRemaining or 0) <= 0 then
+                                ctx.SetNotice("今日「看广告立即完成」次数已用完，明天再来吧")
+                                return
+                            end
+                            watchingAd = true
+                            -- 播放前捕获任务名：完成后任务已结算、进度查询会返回 nil
+                            local progressInfo = M2Pages.GetSpeedUpProgress(ctx)
+                            local watchedTaskTitle = progressInfo and progressInfo.title or nil
+                            AdRewards.PlayWithTicketCheck({
+                                ctx = ctx,
+                                ticketKind = "speed",
+                                ticketTargetType = target.type,
+                                ticketTargetId = target.id,
+                                rewardText = watchedTaskTitle
+                                    and ("立即完成" .. tostring(watchedTaskTitle))
+                                    or "立即完成当前挂机任务",
+                                onTicketUsed = function()
+                                    watchingAd = false
+                                    if ctx.SetNotice then
+                                        ctx.SetNotice("已用广告券立即完成：" .. tostring(watchedTaskTitle or "当前任务"), "success")
+                                    end
+                                    -- 券已结算任务：确认弹窗已关，整页重建刷新场景与资源栏
+                                    if ctx.Rebuild then ctx.Rebuild() end
+                                end,
+                                onSuccess = function()
+                                    SubmitWatchAdComplete(target, watchedTaskTitle)
+                                end,
+                                onFailure = function()
+                                    watchingAd = false
+                                    -- 广告未完整观看 / 放弃广告券确认：重开加速弹窗恢复选择状态入口
+                                    M2Pages.OpenSpeedUp(ctx, target.type, target.id)
+                                end,
+                            })
+                        end,
+                    }) },
                     {
                         text = "使用加速券",
                         variant = "primary",

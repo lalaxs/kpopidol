@@ -47,6 +47,8 @@ local function EventSnapshot(entry)
         heat = entry.peakHeat or entry.heat,
         at = entry.at,
         activeSince = entry.activeSince or entry.at,
+        -- 热搜运营事件（加热/压热搜）专用：op 区分操作类型
+        op = entry.op,
         groupId = entry.groupId,
         releaseId = entry.releaseId,
         songId = entry.songId,
@@ -200,6 +202,36 @@ function GlobalHotBoard:Submit(sim, candidate)
     return item
 end
 
+--- 热搜运营：对榜内词条花钱干预（action："boost" 加热 / "suppress" 压热搜）。
+-- value：boost = 干预后的新绝对热度（max 合并）；suppress = 压后热度锚点（min 合并，幂等）。
+-- 运营以独立事件进入事件日志（TrySync 重建时可重放），eventId 带后缀避免与原事件
+-- 在 pendingEvents/eventLog 去重表中冲突；应用与 Submit 同款：先落事件再改 live 榜。
+function GlobalHotBoard:Operate(sim, target, action, value, at)
+    local board = self:EnsureBoard()
+    if not target or (action ~= "boost" and action ~= "suppress") then return nil end
+    local event = WeiboService.MakeTrendOpEvent(target, action, value, at)
+    self:PublishEvent(event)
+    local before = {}
+    for _, entry in ipairs(board.hot or {}) do before[LifecycleKey(entry)] = entry end
+    local item
+    if action == "suppress" then
+        item = WeiboService.ApplySuppressEntry(board, event)
+    else
+        item = WeiboService.ApplyHotEntry(board, event)
+    end
+    local after = {}
+    for _, entry in ipairs(board.hot or {}) do after[LifecycleKey(entry)] = entry end
+    local now = tonumber(at) or tonumber(sim and sim.state and sim.state.now) or 0
+    for key, entry in pairs(before) do
+        if not after[key] then
+            self:RecordHistory(entry, entry.activeSince or entry.at, now,
+                action == "suppress" and "suppressed" or "displaced")
+        end
+    end
+    self:TrySync(sim)
+    return item
+end
+
 function GlobalHotBoard:LoadEventBuckets(now, callback)
     if not self.cloud then
         if callback then callback({}) end
@@ -278,14 +310,21 @@ function GlobalHotBoard:RebuildFromEvents(events, now)
             before[LifecycleKey(entry)] = entry
         end
         if not event.eventId then event.eventId = event.eventKey end
-        WeiboService.ApplyHotEntry(board, event)
+        if event.op == "suppress" then
+            -- 压热搜运营事件：扣减目标词条热度（可能压出榜），历史原因记为 suppressed
+            WeiboService.ApplySuppressEntry(board, event)
+        else
+            -- 普通事件与加热运营事件（op=="boost"，携带新绝对热度）统一走 max 合并
+            WeiboService.ApplyHotEntry(board, event)
+        end
         local after = {}
         for _, entry in ipairs(board.hot or {}) do
             after[LifecycleKey(entry)] = entry
         end
         for key, entry in pairs(before) do
             if not after[key] then
-                self:RecordHistory(entry, entry.activeSince or entry.at, eventAt, "displaced")
+                self:RecordHistory(entry, entry.activeSince or entry.at, eventAt,
+                    event.op == "suppress" and "suppressed" or "displaced")
             end
         end
     end

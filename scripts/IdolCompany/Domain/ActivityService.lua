@@ -66,12 +66,6 @@ function ActivityService.ConsumeHeat(group)
     return bonus
 end
 
-function ActivityService.ResolveStartAt(now, payload)
-    payload = payload or {}
-    -- 杂志/综艺/见面会：点了就从现在开始做，不再预约到某个空格。
-    return Time.AsUnix(now)
-end
-
 function ActivityService.CollectOccupancy(state, idolId)
     local items = {}
     local idol = state.idols[idolId]
@@ -213,9 +207,12 @@ function ActivityService.BookActivity(sim, payload)
     local state = sim.state
     local group = state.groups[payload.groupId]
     if not group then return Shared.Fail("组合不存在") end
-    local def = Catalogs.Activity(payload.activityId)
-    if not def then return Shared.Fail("未知活动") end
-    local fanOk, _, fanErr = Shared.CheckCompanyFanRequirement(sim, def)
+    local baseDef = Catalogs.Activity(payload.activityId)
+    if not baseDef then return Shared.Fail("未知活动") end
+    -- 制作档位：预告片/杂志/见面会分三档规格，社交更新无档位（tier 为 nil）
+    local def, tier = Catalogs.ActivityTierView(baseDef, payload.tierId)
+    -- 参与门槛按组合粉丝判定（与节目池同一量尺）；组合已在上方解析
+    local fanOk, _, fanErr = Shared.CheckGroupFanRequirement(sim, group, def)
     if not fanOk then return Shared.Fail(fanErr) end
     local phase = ActivityService.PhaseOf(state, group)
     if not Catalogs.ActivityAllowedInPhase(def, phase) then
@@ -230,8 +227,8 @@ function ActivityService.BookActivity(sim, payload)
             return Shared.Fail("社交更新冷却中，还需 " .. Time.FormatDuration(readyAt - state.now))
         end
     end
-    local startAt, startErr = ActivityService.ResolveStartAt(state.now, payload)
-    if not startAt then return Shared.Fail(startErr) end
+    -- 活动点击即开始，不支持预约到未来，startAt 恒为当前时刻。
+    local startAt = Time.AsUnix(state.now)
     local endsAt = startAt + (def.durationHours or 4) * Time.HOUR
     local idolIds, scopeOrErr = ResolveMembers(state, group, def, payload)
     if not idolIds then return Shared.Fail(scopeOrErr) end
@@ -246,97 +243,48 @@ function ActivityService.BookActivity(sim, payload)
         id = Id.Next("schedule"),
         kind = "activity",
         activityId = def.id,
+        tierId = tier and tier.id or nil,
         scope = scope,
         groupId = group.id,
         idolIds = idolIds,
         startedAt = startAt,
         endsAt = endsAt,
-        feePaid = fee,
         settled = false,
     }
     table.insert(state.schedules, schedule)
-    if startAt <= state.now then
-        for _, idolId in ipairs(idolIds) do
-            local idol = state.idols[idolId]
-            if idol then
-                idol.status = "promoting"
-                idol.roomId = "office"
-                idol.studioZone = nil
-            end
+    for _, idolId in ipairs(idolIds) do
+        local idol = state.idols[idolId]
+        if idol then
+            idol.status = "promoting"
+            idol.roomId = "office"
+            idol.studioZone = nil
         end
     end
+    local bookLabel = def.tierLabel and (def.label .. "·" .. def.tierLabel) or def.label
     Shared.PushNotice(state, string.format("开始%s：%s · 预计 %s 结束",
-        def.label, scope == "group" and "整团" or (tostring(#idolIds) .. " 人"), Time.FormatHm(endsAt)))
+        bookLabel, scope == "group" and "整团" or (tostring(#idolIds) .. " 人"), Time.FormatHm(endsAt)))
     sim:_SyncLegacyViews()
     return Shared.Ok("活动已安排", schedule)
 end
 
-function ActivityService.CancelActivity(sim, payload)
-    payload = payload or {}
-    local state = sim.state
-    local remain, target = {}, nil
-    for _, schedule in ipairs(state.schedules or {}) do
-        if schedule.id == payload.scheduleId then
-            target = schedule
-        else
-            table.insert(remain, schedule)
-        end
-    end
-    if not target or target.kind ~= "activity" then
-        return Shared.Fail("活动档期不存在")
-    end
-    if state.now >= (target.endsAt or 0) then
-        return Shared.Fail("活动已结束")
-    end
-    local started = state.now >= (target.startedAt or 0)
-    if started and (target.endsAt - state.now) < Time.HOUR then
-        return Shared.Fail("临近结束不可取消")
-    end
-    local refund = 0
-    if (target.feePaid or 0) > 0 then
-        refund = MathUtil.Round((target.feePaid or 0) * (started and 0.5 or 1))
-        state.resources.cash = state.resources.cash + refund
-    end
-    for _, idolId in ipairs(target.idolIds or {}) do
-        local idol = state.idols[idolId]
-        if idol and idol.status == "promoting" then
-            idol.status = "idle"
-        end
-    end
-    state.schedules = remain
-    Shared.PushNotice(state, refund > 0 and ("已取消活动，退回 " .. refund) or "已取消活动")
-    sim:_SyncLegacyViews()
-    return Shared.Ok("已取消活动", { refund = refund })
-end
-
---- 活动属性检定：单个属性或属性列表（取平均）。属性 50 → 1.0，100 → 1.25，0 → 0.75
-local function CheckScore(idol, checks)
-    if not idol then return 1 end
-    local stats = idol.stats or {}
-    local list = checks
-    if type(checks) == "string" then list = { checks } end
-    if not list or #list == 0 then return 1 end
-    local sum = 0
-    for _, key in ipairs(list) do
-        sum = sum + 0.75 + ((tonumber(stats[key]) or 50)) / 200
-    end
-    return sum / #list
-end
-
+--- 活动属性检定统一走 Shared.CheckScore（stage/looks 等属性读 stats，
+--- 与舞台节目结算同一口径；如未来 checks 出现 "mood" 也会正确读 condition.mood）
 function ActivityService.SettleActivity(sim, schedule)
     local state = sim.state
     if not schedule or schedule.settled then return end
     schedule.settled = true
     -- 旧档里的「通告综艺」已下线，结算时按未知活动处理，不报错。
-    local def = Catalogs.Activity(schedule.activityId)
+    local baseDef = Catalogs.Activity(schedule.activityId)
     local group = schedule.groupId and state.groups[schedule.groupId] or nil
-    if not def or not group then
+    if not baseDef or not group then
         for _, idolId in ipairs(schedule.idolIds or {}) do
             local idol = state.idols[idolId]
             if idol and idol.status == "promoting" then idol.status = "idle" end
         end
         return
     end
+    -- 按报名时的制作档位结算（旧档无 tierId 默认普通档）
+    local def = Catalogs.ActivityTierView(baseDef, schedule.tierId)
     local phase = ActivityService.PhaseOf(state, group)
     local promoMul = phase == "promo" and 1.4 or 1.0
     local memberCount = math.max(1, #(schedule.idolIds or {}))
@@ -346,13 +294,13 @@ function ActivityService.SettleActivity(sim, schedule)
     for _, idolId in ipairs(schedule.idolIds or {}) do
         local idol = state.idols[idolId]
         if idol then
-            checkAvg = checkAvg + CheckScore(idol, def.checks)
+            checkAvg = checkAvg + Shared.CheckScore(idol, def.checks)
             idol.condition = idol.condition or {}
             idol.condition.stamina = MathUtil.Clamp((idol.condition.stamina or 80) - (def.stamina or 0), 0, 100)
             if def.personalFans then
                 -- 对数缩放：个人粉越多单次吸粉越多，但增长率递减
                 local personalBase = (def.personalFans or 0) + MathUtil.Round((def.personalFansPct or 0) * Shared.FanScale(idol.personalFans or 0))
-                local gain = MathUtil.Round(personalBase * promoMul * CheckScore(idol, def.checks) * Shared.TraitFanMul(idol.traits))
+                local gain = MathUtil.Round(personalBase * promoMul * Shared.CheckScore(idol, def.checks) * Shared.TraitFanMul(idol.traits))
                 Shared.AddIdolFans(idol, gain, "activity")
                 -- 当日涨粉累计：日常活动（办公室「公司概况」昨日经营报告）
                 Shared.TrackDayFanGain(state, gain, "activity")
@@ -388,16 +336,27 @@ function ActivityService.SettleActivity(sim, schedule)
         -- 专属团粉盘：组合粉 = 成员个人粉之和 + 团粉盘
         group.dedicatedFans = (group.dedicatedFans or 0) + MathUtil.Round(fans * 0.4)
     end
+    local ticketRevenue = nil
     if def.cashBase then
-        local cash = MathUtil.Round(def.cashBase * (0.7 + (group.groupFans or 0) / 4000) * checkAvg)
-        state.resources.cash = state.resources.cash + cash
+        -- 门票收入随人气对数缩放（cashFanScale 量尺）：报名费是固定成本，
+        -- 低粉组合亏本办活动换涨粉，粉丝量级上来后门票收入超过成本开始赚钱
+        local scale = math.max(1, tonumber(def.cashFanScale) or 100000)
+        ticketRevenue = MathUtil.Round(
+            def.cashBase * math.log(1 + math.max(0, group.groupFans or 0) / scale) * checkAvg)
+        if ticketRevenue > 0 then
+            state.resources.cash = state.resources.cash + ticketRevenue
+        end
     end
     if def.cooldownHours then
         group.activityCooldown = group.activityCooldown or {}
         group.activityCooldown[def.id] = state.now + def.cooldownHours * Time.HOUR
     end
-    Shared.PushNotice(state, string.format("%s 结束：粉丝激情 +%d（当前 %d）",
-        def.label, MathUtil.Round(heatGain), MathUtil.Round(ActivityService.HeatOf(group))))
+    local settleLabel = def.tierLabel and (def.label .. "·" .. def.tierLabel) or def.label
+    Shared.PushNotice(state, ticketRevenue
+        and string.format("%s 结束：门票收入 +%d · 粉丝激情 +%d（当前 %d）",
+            settleLabel, ticketRevenue, MathUtil.Round(heatGain), MathUtil.Round(ActivityService.HeatOf(group)))
+        or string.format("%s 结束：粉丝激情 +%d（当前 %d）",
+            settleLabel, MathUtil.Round(heatGain), MathUtil.Round(ActivityService.HeatOf(group))))
     -- 公司经验：完成活动获得
     local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
     CompanyGrowthService.AddExp(sim, Catalogs.ActivityCompanyExp(def.id), def.label)

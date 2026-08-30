@@ -17,6 +17,7 @@ end
 require "LuaScripts/Utilities/Sample"
 
 local UI = require("urhox-libs/UI")
+local SystemNotification = require("urhox-libs.System.SystemNotification")
 local Simulation = require("IdolCompany.Domain.SimulationFacade")
 local RoomRenderer = require("IdolCompany.RoomRenderer")
 local CharacterEditor = require("IdolCompany.CharacterEditor")
@@ -49,6 +50,10 @@ function WidgetClass:OnClick(event)
     end
     return widgetOrigOnClick(self, event)
 end
+
+-- 滑动防误触：按下→抬起位移超过 tap 阈值时不再触发 click，
+-- 修复触摸滚动列表结束抬手时误开卡片的问题。需在 UI.Init 前安装。
+require("IdolCompany.UI.PanClickGuard").Install(UI)
 local AvatarPortrait = require("IdolCompany.AvatarPortrait")
 local CharacterFigure = require("IdolCompany.CharacterFigure")
 local Onboarding = require("IdolCompany.Onboarding")
@@ -204,7 +209,9 @@ local function GetRoomViewport()
 end
 
 local function GetDisplayNow()
-    return displayClock_:GetNow()
+    -- displayClock_ 在 Start 内创建；兜底 sim 时钟防初始化前调用
+    if displayClock_ then return displayClock_:GetNow() end
+    return simulation_ and simulation_.state and simulation_.state.now or 0
 end
 
 local function FormatNumber(value)
@@ -308,6 +315,30 @@ end
 
 
 
+--- 判断两份（已 NormalizeAppearance）外形的关键字段是否完全一致。
+--- 服务器快照同步频繁（autosave/命令回执），内容相同就不必整表替换，
+--- 避免外部在渲染帧间换表引起潜在的画面抖动或日志噪音。
+local function SameManagerAppearance(current, nextAppearance)
+    if type(current) ~= "table" or type(nextAppearance) ~= "table" then return false end
+    for _, key in ipairs({
+        "gender", "skin", "bangs", "backHair", "eyes", "top", "bottom", "outfit",
+        "hat", "accessory", "hairColor", "eyeColor", "topColor", "bottomColor",
+        "outfitColor", "hatColor", "accessoryColor",
+    }) do
+        local a, b = current[key], nextAppearance[key]
+        if type(b) == "table" then
+            if type(a) ~= "table"
+                or a[1] ~= b[1] or a[2] ~= b[2] or a[3] ~= b[3]
+                or (a[4] or 255) ~= (b[4] or 255) then
+                return false
+            end
+        elseif a ~= b then
+            return false
+        end
+    end
+    return true
+end
+
 local function SyncOfficeManager(profile)
     local actor = officeManagerSimulation_:GetActors()[1]
     if not actor then return end
@@ -316,11 +347,16 @@ local function SyncOfficeManager(profile)
     local appearance = manager and manager.appearance or characterEditor_:GetAvatar()
     local managerName = manager and manager.name or appearance.name or "经纪人"
 
+    local normalized = CharacterEditor.NormalizeAppearance(appearance)
+    normalized.name = managerName
+
     local nameChanged = actor.name ~= managerName
+    if not SameManagerAppearance(actor.appearance, normalized) then
+        print("[OFFICE] 经纪人形象已应用：" .. managerName)
+    end
     actor.name = managerName
     actor.role = "manager"
-    actor.appearance = CharacterEditor.NormalizeAppearance(appearance)
-    actor.appearance.name = managerName
+    actor.appearance = normalized
     actor.wanderOnly = true
     actor.wanderLabel = managerName
 
@@ -470,13 +506,15 @@ local function GetM2Context()
         COLORS = COLORS,
         PANEL_SHADOW = PANEL_SHADOW,
         simulation = simulation_,
-        rankingProvider = sessionController_ and sessionController_:GetRankingProvider() or nil,
         playerProfile = playerProfile_,
         characterEditor = characterEditor_,
         AvatarPortrait = AvatarPortrait,
         CharacterFigure = CharacterFigure,
         Card = Card,
         SectionLabel = SectionLabel,
+        -- 显示时钟（快照基准 + 真实流逝外推）：M2 页面的倒计时/开放日判定
+        -- 与服务端报名判定同相位；MainRefresh/工厂模块各自装配，这里供页面用
+        GetDisplayNow = GetDisplayNow,
         RunCommand = RunCommand,
         CanRunCommand = function(command)
             return sessionController_ and sessionController_:CanExecute(command) or false
@@ -623,7 +661,7 @@ function BuildUI()
     }
 
     local children = {
-        -- 顶栏：头像 | 公司名+时间 / 经纪人+资源胶囊
+        -- 顶栏：头像 | 公司名+时间 / 经纪人+资源胶囊（所有页面一致显示）
         UI.Panel {
             position = "absolute", top = 0, left = 0, right = 0,
             height = TOPBAR_HEIGHT, padding = { 12, 14, 12, 14 },
@@ -798,8 +836,8 @@ function BuildUI()
                     id = "hud_welfare",
                     text = welfareLabel,
                     variant = "secondary",
-                    width = welfareClaimable > 0 and 84 or 68, height = 36, fontSize = 12,
-                    borderRadius = 999, borderWidth = 1,
+                    width = welfareClaimable > 0 and 84 or 68, height = 46, fontSize = 12,
+                    borderRadius = 12, borderWidth = 1,
                     borderColor = COLORS.lemon,
                     backgroundColor = COLORS.lemon,
                     textColor = COLORS.lemonText,
@@ -808,6 +846,46 @@ function BuildUI()
                 },
             },
         })
+        -- 奖励入口：福利按钮下方；有待领取奖励邮件（登录/周评级/打歌上榜）时才显示，
+        -- 按钮右上角红点提醒（APP 常见样式）。无待领取时整个入口不渲染，
+        -- 显隐随房间页签名重建（GetRoomsPageSignature 含 rm: 待领取数）
+        local rewardClaimable = simulation_.GetRewardMailPending
+            and (simulation_:GetRewardMailPending().count or 0) or 0
+        if rewardClaimable > 0 then
+            table.insert(children, UI.Panel {
+                -- 纵向位置 = 福利按钮（top=headerBottom+8，高46）底部 + 10 间距
+                position = "absolute", top = headerBottom + 8 + 46 + 10, left = 16,
+                pointerEvents = "auto",
+                children = {
+                    UI.Panel {
+                        position = "relative",
+                        children = {
+                            UI.Button {
+                                id = "hud_reward_mail",
+                                text = "奖励",
+                                variant = "secondary",
+                                width = 68, height = 46, fontSize = 12,
+                                borderRadius = 12, borderWidth = 1,
+                                borderColor = COLORS.primary,
+                                backgroundColor = COLORS.primary,
+                                textColor = COLORS.white,
+                                boxShadow = { { x = 0, y = 3, blur = 8, color = { 230, 70, 105, 60 } } },
+                                onClick = function() M2Pages.OpenRewardMailModal(GetM2Context()) end,
+                            },
+                            UI.Badge {
+                                content = rewardClaimable,
+                                size = "md",
+                                position = "absolute",
+                                right = -8, top = -8,
+                                borderWidth = 2,
+                                borderColor = COLORS.white,
+                                variantBgColor = { error = { 250, 62, 62, 255 } },
+                            },
+                        },
+                    },
+                },
+            })
+        end
         table.insert(children, UI.Panel {
             position = "absolute", top = headerBottom + 8, right = 16,
             pointerEvents = "auto",
@@ -892,25 +970,53 @@ function BuildUI()
         end
     else
         -- 业务页面由 UI 内容区负责绘制；这里用透明层承接底部结构，不让 NanoVG 房间场景覆盖上方页面。
+        -- 所有页面统一从顶栏下方开始布局。
+        local contentTop = TOPBAR_HEIGHT
         table.insert(children, UI.Panel {
-            position = "absolute", left = 0, right = 0, top = TOPBAR_HEIGHT, bottom = 60,
+            position = "absolute", left = 0, right = 0, top = contentTop, bottom = 60,
             backgroundColor = COLORS.canvas,
             pointerEvents = "none",
             children = {},
         })
-        table.insert(children, UI.Panel {
-            position = "absolute", left = 12, right = 12, top = TOPBAR_HEIGHT + 8, bottom = 60,
-            padding = 4, gap = 6,
-            backgroundColor = COLORS.canvas,
-            overflow = "hidden", pointerEvents = "auto",
-            children = {
-                EnableDragScroll(UI.ScrollView {
-                    flexGrow = 1, flexBasis = 0, scrollY = true, scrollX = false,
-                    showScrollbar = false, gap = 10,
-                    children = BuildPageContent(),
-                }),
-            },
-        })
+        if activePage_ == "rank" then
+            -- 活动页：页签切换栏固定在内容区顶部，下方卡片列表独立滚动。
+            -- SegmentedTabs 实际高度约 46（36 + 上下 padding 4 + 边框 2），预留 62 让出间距。
+            -- 容器必须显式高度：absolute 节点若布局高度异常，命中测试会连同整棵子树被跳过，
+            -- 表现为「页签看得见但点击无响应」。
+            table.insert(children, UI.Panel {
+                position = "absolute", left = 12, right = 12, top = TOPBAR_HEIGHT + 8,
+                height = 46,
+                pointerEvents = "auto",
+                children = { M2Pages.RankSegmentTabs(GetM2Context()) },
+            })
+            table.insert(children, UI.Panel {
+                position = "absolute", left = 12, right = 12, top = TOPBAR_HEIGHT + 62, bottom = 60,
+                padding = 4, gap = 6,
+                backgroundColor = COLORS.canvas,
+                overflow = "hidden", pointerEvents = "auto",
+                children = {
+                    EnableDragScroll(UI.ScrollView {
+                        flexGrow = 1, flexBasis = 0, scrollY = true, scrollX = false,
+                        showScrollbar = false, gap = 10,
+                        children = BuildPageContent(),
+                    }),
+                },
+            })
+        else
+            table.insert(children, UI.Panel {
+                position = "absolute", left = 12, right = 12, top = contentTop + 8, bottom = 60,
+                padding = 4, gap = 6,
+                backgroundColor = COLORS.canvas,
+                overflow = "hidden", pointerEvents = "auto",
+                children = {
+                    EnableDragScroll(UI.ScrollView {
+                        flexGrow = 1, flexBasis = 0, scrollY = true, scrollX = false,
+                        showScrollbar = false, gap = 10,
+                        children = BuildPageContent(),
+                    }),
+                },
+            })
+        end
     end
 
     -- 底部导航放在 SafeAreaView 外层，避免页面 ScrollView 截获全局导航点击。
@@ -971,6 +1077,47 @@ local function BuildRootUI()
     BuildUI()
 end
 
+--- 进入"异地登录锁定"全黑屏（应用层顶号协议与平台踢出通知共用入口）。
+local function EnterSessionReplacedLock(message)
+    print("[NETWORK] 客户端进入异地登录锁定：" .. tostring(message))
+    if sessionReplaced_ then return end
+    sessionReplaced_ = true
+    sessionReplacedMessage_ = message
+    if modalController_ then modalController_:Close() end
+    SyncModalState()
+    if roomInteraction_ then roomInteraction_:Cancel() end
+    if DecorMode.IsActive() then DecorMode.Exit() end
+    BuildRootUI()
+end
+
+--- 平台联机通知接管：顶号/移出 → 全黑锁定屏；断线检查/重连 → 顶栏浮动提示；普通弹窗交引擎默认。
+local function HandleSystemNotification(info)
+    local view = SystemNotification.Resolve(info)
+    if view.kind == "kicked" then
+        local message
+        if view.id == SystemNotification.Id.DuplicateLogin then
+            message = "该账号已在其他设备登录，当前会话已退出。"
+        elseif view.reason and view.reason ~= "" then
+            message = (view.message or "当前会话已退出。") .. "（原因：" .. view.reason .. "）"
+        else
+            message = view.message or "当前会话已退出。"
+        end
+        EnterSessionReplacedLock(message)
+        -- 网络层同步进入 replaced 终态：停止应用层重试/心跳循环，
+        -- 避免与引擎层自动重连互相竞争底层连接（黑屏后 wasm socket.onclose 崩溃的诱因）。
+        local companySession = GetCompanySession()
+        if companySession and companySession.MarkReplacedByPlatform then
+            companySession:MarkReplacedByPlatform(message)
+        end
+        return true
+    end
+    if view.kind == "error" then
+        SetNotice(view.message or view.title or "连接异常", "warning")
+        return true
+    end
+    return false
+end
+
 
 
 
@@ -1001,20 +1148,21 @@ local function SetupCompanySession(profile)
                 floatingNotice_:Clear()
             end,
             ShowSessionReplaced = function(message)
-                print("[NETWORK] 客户端进入异地登录锁定：" .. tostring(message))
-                if sessionReplaced_ then return end
-                sessionReplaced_ = true
-                sessionReplacedMessage_ = message
-                if modalController_ then modalController_:Close() end
-                SyncModalState()
-                if roomInteraction_ then roomInteraction_:Cancel() end
-                if DecorMode.IsActive() then DecorMode.Exit() end
-                BuildRootUI()
+                EnterSessionReplacedLock(message)
             end,
             SetServerTimeBase = function(serverTime, stateNow)
                 displayClock_:SetServerTimeBase(serverTime, stateNow)
             end,
-            SetPlayerProfile = function(profileData) playerProfile_ = profileData end,
+            --- 更新玩家档案；返回外观是否与替换前不同（供快照回调决定是否重建顶栏头像）
+            SetPlayerProfile = function(profileData)
+                local currentManager = playerProfile_ and playerProfile_.manager or nil
+                local nextManager = profileData and profileData.manager or nil
+                local appearanceChanged = not SameManagerAppearance(
+                    currentManager and currentManager.appearance or nil,
+                    nextManager and nextManager.appearance or nil)
+                if playerProfile_ ~= profileData then playerProfile_ = profileData end
+                return appearanceChanged
+            end,
             SyncOfficeManager = SyncOfficeManager,
             ShouldRebuildPage = ShouldRebuildForCurrentPage,
             BuildUI = BuildUI,
@@ -1048,7 +1196,6 @@ local function RestartWithClearedSave()
             SyncOfficeManager(profile)
             SetupCompanySession(profile)
             LoadGameProgress()
-            SyncOfficeManager(profile)
             BuildRootUI()
         end,
     })
@@ -1067,6 +1214,8 @@ end
 
 local function InitializeClientApplication()
     SampleStart()
+    -- 尽早接管平台联机通知（顶号/断线检查等），避免引擎默认弹窗盖住项目黑屏锁定效果。
+    SystemNotification.RegisterHandler(HandleSystemNotification)
     graphics.windowTitle = "LUMEN 娱乐 · 在线经营"
     SampleInitMouseMode(MM_FREE)
     nvgContext_ = nvgCreate(1)
@@ -1200,6 +1349,7 @@ local function ShutdownClientApplication()
     if sessionController_ then
         sessionController_:Stop()
     end
+    SystemNotification.UnregisterHandler()
     UI.Shutdown()
     if clientEventHost_ then clientEventHost_:Stop() end
     clientEventHost_ = nil

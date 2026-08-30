@@ -17,6 +17,8 @@ function Start()
         assert(grouped, "debug group: " .. tostring(groupMessage))
         local group = sim:GetGroups()[1]
         assert(group, "group")
+        -- 日常活动参与门槛（minGroupFans）测试豁免：本探针测重复报名机制，不测门槛
+        group.dedicatedFans = 100000
 
         -- ===== 验证 1：日常活动重复报名 =====
         local ok1, msg1 = sim:BookActivity({ groupId = group.id, activityId = "social", scope = "group" })
@@ -30,7 +32,7 @@ function Start()
         print("[V] 重复报名成功（不再提示已有档期）: " .. tostring(msg2))
         assert(#(sim.state.schedules or {}) == 2, "重复报名后应有 2 条活动档期")
 
-        -- 个人 scope 重复报名也验证（magazine：member 活动，门槛 500）
+        -- 个人 scope 重复报名也验证（magazine：member 活动，组合粉丝门槛 2000）
         local memberId = group.memberIds[1]
         local ok3, msg3 = sim:BookActivity({
             groupId = group.id, activityId = "magazine", scope = "member", idolIds = { memberId },

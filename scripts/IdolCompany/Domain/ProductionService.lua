@@ -95,6 +95,13 @@ function ProductionService.StartSongProduction(sim, payload)
     local tier = tonumber(payload.tier) or 2
     local tierInfo = TierDef(tier)
     if not tierInfo then return Shared.Fail("未知投入档位") end
+    -- 公司等级门槛：豪华企划(T5)/殿堂工程(T6)需等级达标，防止开局砸钱直接买评级
+    local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
+    local companyLevel = CompanyGrowthService.NormalizeState(sim).level
+    if (tierInfo.unlockLevel or 1) > companyLevel then
+        return Shared.Fail(string.format("「%s」需公司等级 Lv.%d（当前 Lv.%d），提升公司等级后解锁",
+            tierInfo.name, tierInfo.unlockLevel, companyLevel))
+    end
     if sim.state.resources.cash < tierInfo.fee then
         return Shared.Fail("资金不足，制作费 " .. tostring(tierInfo.fee))
     end

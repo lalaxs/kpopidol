@@ -85,6 +85,34 @@ function Schema.CalcFireFee(person)
     return math.ceil(dailySalary * 7 / 100) * 100
 end
 
+--- 偶像当前日薪 = 签约基础日薪 + 粉丝加成（巨星身价：粉丝越多日薪越高）。
+--- 加成对数缩放：coef × ln(1 + 个人粉 / base)，早期无感、巨星级显著但收益递减。
+function Schema.CalcFanSalaryBonus(personalFans)
+    local cfg = Catalogs.SALARY_FAN or {}
+    local coef = tonumber(cfg.coef) or 0
+    if coef <= 0 then return 0 end
+    local base = math.max(1, tonumber(cfg.base) or 100000)
+    local fans = math.max(0, tonumber(personalFans) or 0)
+    return coef * math.log(1 + fans / base)
+end
+
+--- 重算偶像日薪并写回（dailySalary = baseSalary + 粉丝加成，取整到 50）。
+--- 老存档惰性迁移：无 baseSalary 时把现有 dailySalary 视为签约基础值。
+--- @return number oldSalary 刷新前的日薪
+--- @return number newSalary 刷新后的日薪
+function Schema.ApplyIdolFanSalary(idol)
+    if not idol or idol.status == "retired" then
+        local frozen = MathUtil.Round(math.max(0, tonumber(idol and idol.dailySalary) or 0))
+        return frozen, frozen
+    end
+    local oldSalary = math.max(0, tonumber(idol.dailySalary) or 0)
+    idol.baseSalary = math.max(0, tonumber(idol.baseSalary) or oldSalary)
+    local bonus = Schema.CalcFanSalaryBonus(idol.personalFans)
+    local newSalary = MathUtil.Round((idol.baseSalary + bonus) / 50) * 50
+    idol.dailySalary = newSalary
+    return oldSalary, newSalary
+end
+
 function Schema.StatGrade(value)
     value = tonumber(value) or 0
     if value >= 90 then return "S"
@@ -173,6 +201,7 @@ function Schema.CreateIdol(options)
         loyalFans = options.loyalFans,
         haters = 0,
         dailySalary = dailySalary,
+        baseSalary = dailySalary,
         signingFeePaid = signingFee,
         groupId = nil,
         roomId = options.roomId or "office",

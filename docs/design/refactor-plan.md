@@ -2,8 +2,8 @@
 
 > **状态**：执行中（2026-08-15）  
 > **权威玩法/规格**：`docs/玩法规则.md` + `docs/design/system-spec.md`  
-> **过时文档**：`docs/design/implementation-guide.md`（旧 Simulation / 大厅模型，勿再跟）  
-> **原则**：命令名与 `CompanyProtocol` / Gateway **保持稳定**；先减负再纵向拆；每步可构建、可冒烟。
+> **原则**：命令名与 `CompanyProtocol` / Gateway **保持稳定**；先减负再纵向拆；每步可构建、可冒烟。  
+> （2026-08-27 清理：旧实施指南 `implementation-guide.md` 与旧设计稿 `kpop-idol-comeback-competition-design.md` 已删除，以本清单头部"权威玩法/规格"为准。）
 
 ---
 
@@ -43,8 +43,6 @@ scripts/
       RoomsPanel.lua
       CharacterPage.lua            # 从 main 迁出
       M2Pages.lua                  # 兼容 re-export（过渡）
-    _archive/
-      Simulation.legacy.lua        # 旧企划模型，禁止 require
 ```
 
 ### 0.2 验收标准

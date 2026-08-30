@@ -226,7 +226,7 @@ end
 
 local function AlbumScrollBody(children, opts)
     opts = opts or {}
-    local maxH = AlbumModalBodyMaxHeight(opts.hasFooter ~= false)
+    local maxH = tonumber(opts.maxHeight) or AlbumModalBodyMaxHeight(opts.hasFooter ~= false)
     local minH = tonumber(opts.minHeight) or nil
     if minH and minH > maxH then minH = maxH end
     return EnableAlbumDragScroll(UILib.ScrollView {
@@ -889,17 +889,17 @@ function M2Pages.BuildAlbumWizardBody(ctx)
         table.insert(kids, UI.Panel { height = 24 })
     end
 
-    local minH = nil
-    if step >= 3 then
-        -- 第三步曲目卡多，先把可视区抬高，避免只露出半张卡。
-        minH = math.floor(AlbumModalBodyMaxHeight(true) * 0.92)
-    end
-    return AlbumScrollBody(kids, { hasFooter = true, gap = 8, minHeight = minH })
+    -- 弹窗整体高度约 60% 屏高（fullscreen 上限 90% × 2/3 = 60%）：
+    -- body 固定高（min=max），内容多时在滚动区内部滚动，弹窗高度保持稳定不随内容变高。
+    local bodyH = math.max(280, math.floor(AlbumModalMaxHeight() * 2 / 3) - 148)
+    return AlbumScrollBody(kids, { hasFooter = true, gap = 8, minHeight = bodyH, maxHeight = bodyH })
 end
 
 local function AlbumWizardModalSize()
-    -- 竖屏始终用 md 宽；高度由内容决定，超出 md 上限时内部滚动。
-    return "md"
+    -- 竖屏锁定，用 fullscreen 预设（宽 90% 屏宽、高上限 90% 屏高）。
+    -- 不能用 md：md 预设的 maxHeight 会把弹窗高度钳死在矮高度，
+    -- body 的 minHeight/modalMaxHeight 都绕不过；WelfareModal 已验证 fullscreen 可行。
+    return "fullscreen"
 end
 
 function M2Pages.OpenAlbumWizard(ctx, groupId, keepDraft)
@@ -911,8 +911,9 @@ function M2Pages.OpenAlbumWizard(ctx, groupId, keepDraft)
         key = "album_wizard",
         title = "制作专辑",
         modalSize = AlbumWizardModalSize(),
-        modalFit = "portrait",
-        modalHeightRatio = (ui.albumStep or 1) >= 3 and 0.92 or 0.86,
+        -- 不用 modalFit="portrait"：该模式会把尺寸表覆盖为自定义表，
+        -- SIZE_PRESETS 查询落到 md 预设（maxHeight=600），弹窗高度被截断。
+        -- 用 fullscreen 预设（高上限 90% 屏高）+ body minHeight 撑满（参照 WelfareModal）。
         modalMaxHeight = AlbumModalMaxHeight(),
         contentPadding = { 16, 16, 16, 16 },
         contentGap = 10,

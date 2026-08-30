@@ -1,5 +1,7 @@
 --[[
-  RankingService — 三轨榜与竞争池（全部由真实玩家构成，无 NPC 假数据）
+  RankingService — 主排行榜三轨（公司实力 / 团体热度 / 粉丝总榜）与竞争池
+  （全部由真实玩家构成，无 NPC 假数据）。
+  音源榜（实时/日/周 × 三平台）属另一套系统，见 MusicChartService。
 ]]
 
 local MathUtil = require("IdolCompany.Core.MathUtil")
@@ -12,7 +14,7 @@ local RankingService = {}
 -- 保留函数名以兼容既有调用方；不再创建任何假 NPC，竞争数据由服务器注入的真实玩家排行提供。
 function RankingService.EnsureRankingNpcs(sim)
     local state = sim.state
-    state.rankings = state.rankings or { weeklyStage = 0, weekKey = Time.WeekKey(state.now) }
+    state.rankings = state.rankings or { weekKey = Time.WeekKey(state.now) }
 end
 
 --- 团体本周回归热度分：进行中回归（销量）+ 本周内结束的回归（销量）
@@ -34,11 +36,9 @@ function RankingService.GetRankings(sim)
     local weekKey = Time.WeekKey(state.now)
     if state.rankings.weekKey ~= weekKey then
         state.rankings.weekKey = weekKey
-        state.rankings.weeklyStage = 0
     end
 
-    local myFans = state.resources.fans or 0
-    local fansBoard, promoBoard, companyBoard, groupBoard = {}, {}, {}, {}
+    local fansBoard, companyBoard, groupBoard = {}, {}, {}
     -- 服务器注入的真实玩家竞争池（赛季分数），无 NPC
     local realPool = {}
     for _, real in ipairs(state.rankings.realPool or {}) do
@@ -154,53 +154,12 @@ function RankingService.GetRankings(sim)
         end
     end
 
-    -- 宣发窗：本公司发行物（真实作品，无 NPC 假成绩）
-    for _, release in pairs(state.releases) do
-        if release.state == "published" and release.promo then
-            local group = state.groups[release.groupId]
-            local score = MathUtil.Round((release.promo.sales.units or 0) * 0.4)
-            table.insert(promoBoard, {
-                rank = 0,
-                name = "《" .. release.title .. "》",
-                company = group and group.name or state.name,
-                score = score,
-                sales = release.promo.sales.units,
-                me = true,
-                kind = "release",
-                releaseId = release.id,
-            })
-        elseif release.state == "ended" and release.summary then
-            local group = state.groups[release.groupId]
-            local score = MathUtil.Round((release.summary.sales or 0) * 0.4)
-            table.insert(promoBoard, {
-                rank = 0,
-                name = "《" .. release.title .. "》",
-                company = group and group.name or state.name,
-                score = score,
-                sales = release.summary.sales,
-                me = true,
-                kind = "release",
-                releaseId = release.id,
-                ended = true,
-            })
-        end
-    end
-    promoBoard = KeepScored(promoBoard)
-    sortBoard(promoBoard)
-
     return {
         weekKey = weekKey,
         fans = fansBoard,
-        promo = promoBoard,
         company = companyBoard,
         groupHeat = groupBoard,
-        real = realPool,
         my = {
-            fans = myFans,
-            fansRank = (function()
-                for _, e in ipairs(fansBoard) do if e.me then return e.rank end end
-                return nil
-            end)(),
             companyRank = (function()
                 for _, e in ipairs(companyBoard) do if e.me then return e.rank end end
                 return nil

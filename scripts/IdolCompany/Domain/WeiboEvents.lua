@@ -6,11 +6,7 @@ local MathUtil = require("IdolCompany.Core.MathUtil")
 local Shared = require("IdolCompany.Domain.Shared")
 
 -- 个人趋势对心情的影响（每 10 分钟结算一次，SettleTrendEffects 与 tips 展示共用）
--- 本轮文案统一为「趋势热度」，同步构建工作区 v2
-local TREND_MOOD_PER_TICK = {
-    good = 0.3,  -- 好趋势：心情 +0.3 / 10分钟（+1.8 / 小时）
-    bad = -0.6,  -- 坏趋势：心情 -0.6 / 10分钟（-3.6 / 小时）
-}
+-- 常量定义在 WeiboService.lua，经 deps 注入，避免两份定义漂移
 
 local WeiboEvents = {}
 
@@ -23,22 +19,10 @@ function WeiboEvents.Install(WeiboService, deps)
     local InsertPost = deps.InsertPost
     local MakeComment = deps.MakeComment
     local MemberFeedbackScore = deps.MemberFeedbackScore
-    local NetizenName = deps.NetizenName
     local Pick = deps.Pick
-    local RollCommentLikes = deps.RollCommentLikes
-
-function WeiboService.AdvancePosts(sim, hours)
-    local wb = EnsureState(sim)
-    wb._postAcc = (tonumber(wb._postAcc) or 0) + math.max(0, tonumber(hours) or 0)
-    if wb._postAcc < 8 then return end
-    wb._postAcc = 0
-    for _, post in ipairs(wb.posts or {}) do
-        -- 互动量增长：点赞 +1%~5%，转发约为新增点赞的 30%
-        local growth = MathUtil.Round((post.likes or 0) * (0.01 + math.random() * 0.04))
-        post.likes = (post.likes or 0) + growth
-        post.reposts = (post.reposts or 0) + math.max(1, MathUtil.Round(growth * 0.3))
-    end
-end
+    local TREND_MOOD_PER_TICK = deps.TREND_MOOD_PER_TICK
+    -- 个人趋势热度输入：与出道/回归点评选人的 MemberFeedbackScore 共用同一份权重
+    local AmbientAttention = deps.MemberAttentionBase
 
 local function QualityBand(song)
     local quality = tonumber(song and song.quality) or 0
@@ -78,401 +62,34 @@ local function PickText(item, fallback)
     return fallback
 end
 
--- 听感：营销号口吻，标签化、能截屏，不写制作人口径
-local GENRE_LISTEN = {
-    pop = {
-        "副歌太上头了，一遍就洗脑",
-        "副歌一进来人就跟着走了，听完脑子里全是那个调",
-        "旋律一起青春DNA就动了，副歌那一下绝了",
-    },
-    dance = {
-        "鼓点一进来人就想跟着晃，预告里那截编舞已经够炸",
-        "节奏咬死了，听着就想看他们怎么排这支舞",
-        "刀群舞感从预告里就能听出来，听着就想跟手势",
-    },
-    ballad = {
-        "声线铺得很满，听到后半段会停一下再倒回去",
-        "情绪是一点点叠上去的，耳机里听更狠",
-        "高音没有硬冲，唱完会停一下",
-    },
-    rnb = {
-        "夜里循环更对味，中低音甜而不腻",
-        "律动不赶，一个人听会陷进去",
-        "越听越顺，适合关灯单曲循环",
-    },
-    rock = {
-        "吉他一进来气场就炸了，开口就有冲击",
-        "失真和鼓点压得很满，这不是软流行",
-        "听完会想把音量再推一格",
-    },
-    hiphop = {
-        "说唱那段态度拉满，咬字利落到能逐句跟",
-        "flow 踩得很稳，听完会倒回去听",
-        "这不是软流行套壳，态度写在咬字上",
-    },
-    electronic = {
-        "drop 那一下很会，耳机食用更狠",
-        "灯光感都能听出来，空间铺得很开",
-        "未来感压得很满，适合关灯听",
-    },
-    disco = {
-        "放克底很清楚，循环位已经占上了",
-        "听着就热，夏日神曲预定",
-        "这鼓点是奔着循环去的，停不下来",
-    },
-    jazz = {
-        "适合夜里慢慢听，越听越静",
-        "克制得很，不往热闹里挤",
-        "即兴感压在后面，不是填曲交差",
-    },
-    latin = {
-        "拉丁节奏踩得很稳，身体会跟着动",
-        "听完会在脑子里再响一遍，停不下来",
-        "热度肉眼可见，听着就想上场",
-    },
-}
+-- 营销号长文文案池：已迁移至 Data/CatalogWeibo.lua（Catalogs.WEIBO_ARTICLES），此处取本地别名
+local ARTICLES = Catalogs.WEIBO_ARTICLES or {}
+local GENRE_LISTEN = ARTICLES.GENRE_LISTEN or {}
+local GENRE_STAGE_GOOD = ARTICLES.GENRE_STAGE_GOOD or {}
+local GENRE_STAGE_BAD = ARTICLES.GENRE_STAGE_BAD or {}
+local THEME_HOOKS = ARTICLES.THEME_HOOKS or {}
+local MOOD_HOOKS = ARTICLES.MOOD_HOOKS or {}
+local THEME_MOOD_ALLOW = ARTICLES.THEME_MOOD_ALLOW or {}
+local TEXTURE_HOOKS = ARTICLES.TEXTURE_HOOKS or {}
 
-local GENRE_STAGE_GOOD = {
-    pop = {
-        "副歌现场完成度很高，钩子唱得很清楚",
-        "副歌那段现场很好跟，记忆点立住了",
-    },
-    dance = {
-        "队形齐，编舞层次一眼就能看明白",
-        "刀群舞排得很干净，走位没有糊",
-    },
-    ballad = {
-        "高音稳住了，情绪没有断",
-        "live 很稳，情绪是一路托上去的",
-    },
-    rnb = {
-        "现场律动顺，气场对得上",
-        "中低音现场很清楚，没有虚",
-    },
-    rock = {
-        "开口气势足，现场冲击力很明显",
-        "吉他和鼓点现场压得很满",
-    },
-    hiphop = {
-        "说唱发挥利落，节奏没有散",
-        "现场 flow 很稳，词没有赶",
-    },
-    electronic = {
-        "电音还原清楚，舞台视觉也跟得上",
-        "drop 现场很清楚，灯光也咬在点上",
-    },
-    disco = {
-        "复古鼓点把现场气氛带起来了",
-        "现场热度一直往上走，鼓点没有断",
-    },
-    jazz = {
-        "现场偏克制，听感干净",
-        "live 不赶，高级感还在",
-    },
-    latin = {
-        "拉丁节奏踩点准确，身体感很足",
-        "现场踩点很稳，热度是肉眼可见的",
-    },
-}
-
-local GENRE_STAGE_BAD = {
-    pop = {
-        "副歌没有完全立住，记忆点有点散",
-        "副歌现场有点虚，钩子没有唱清楚",
-    },
-    dance = {
-        "队形出现松散，编舞整齐度不够",
-        "走位有点乱，刀群舞没有排干净",
-    },
-    ballad = {
-        "高音稳定性不足，情绪有点晃",
-        "live 高音飘了，情绪没有托住",
-    },
-    rnb = {
-        "现场律动偏软，气场没有跟上",
-        "中低音现场发虚，律动没有立住",
-    },
-    rock = {
-        "开口气势不够，现场冲击力偏弱",
-        "吉他和鼓点现场都偏散，冲击没有出来",
-    },
-    hiphop = {
-        "说唱节奏偏赶，态度感没有立住",
-        "现场 flow 有点乱，词没有咬死",
-    },
-    electronic = {
-        "电音还原一般，现场少了冲击",
-        "drop 现场糊了，灯光也没有咬上",
-    },
-    disco = {
-        "复古鼓点没能把现场带起来",
-        "现场热度起不来，鼓点有点散",
-    },
-    jazz = {
-        "现场氛围偏散，高级感没有立住",
-        "live 有点赶，克制感没有了",
-    },
-    latin = {
-        "拉丁节奏踩点不稳，身体感偏弱",
-        "现场踩点飘了，热度没有起来",
-    },
-}
-
-local THEME_HOOKS = {
-    first_love = { "写的是初恋那种说不出口的心动", "青涩感压得很满，像把第一次心动又翻出来一遍" },
-    summer = { "整首歌都带着夏天的热度和汗水", "盛夏那股热浪是写进鼓点里的" },
-    youth = { "青春感写得很满，像把那段日子又翻出来一遍", "少年感很清楚，成长的那一截没有藏" },
-    campus = { "校园感很重，校服和课间的味道都在", "教室和课间被写得很近" },
-    friendship = { "写的是队友情，团体感听得很清楚", "羁绊写得很直，团体声部托得很满" },
-    dream = { "追梦叙事铺得很直，适合出道概念", "逆袭感压在副歌里，听完会停一下" },
-    city = { "夜行感很重，霓虹和高楼都写进编曲里了", "都市夜色铺得很开，像在路上走" },
-    club = { "夜场灯光感很强，律动是往前推的", "夜店感压得很满，灯光是跟着鼓点走的" },
-    breakup = { "告别写得很满，虐心的部分没有藏", "分手那一下写得很直，听完会沉默一会儿" },
-    travel = { "路上风景的感觉很清楚，听着像在走", "远方感铺得很开，像把车窗摇下来了" },
-    idol_daily = { "待机室和打歌日常被写得很近", "追光和待机室的距离被拉得很近" },
-    festival = { "大场面感很足，烟花和万人场都在", "庆典感压在前奏里，场面是往上走的" },
-    rainy_night = { "雨夜的情绪铺得很满，路灯感很重", "雨声和路灯被写进前奏里了" },
-    cosmos = { "超现实的概念拉得很开，星空感清楚", "星空和光年都被写进编曲里了" },
-    comeback_king = { "回归宣言写得很硬，冲击力压在前奏里", "王者感压得很满，开口就在宣战" },
-}
-
-local MOOD_HOOKS = {
-    sweet = { "糖分给得很足", "甜而不腻，不往腻里堆" },
-    fiery = { "热血是往前冲的", "斗志写在鼓点上，不藏" },
-    heartbeat = { "心跳感压在副歌前那一拍", "脸红那一下写进节奏里了" },
-    heal = { "听感偏暖，像被人按住了肩", "不扎人，听完会松一口气" },
-    playful = { "俏皮感很清楚，不端着", "灵动感在，不往正经里演" },
-    easy = { "整首歌不赶，听着很轻", "负担不大，适合随手放" },
-    glam = { "一耳朵就知道砸了钱的编曲", "亮面很足，一出来就是主打规格" },
-    sexy = { "成熟感写得很满，没有躲", "气场偏晚，不往清纯里靠" },
-    melancholy = { "忧郁是慢慢渗出来的", "心事压在后半段，不喊" },
-    nostalgic = { "怀旧感很重，像把旧磁带又翻出来", "旧日子的味道还在，不装新" },
-    lonely = { "孤独感铺得很开，适合夜里听", "一个人听更对味，不热闹" },
-    dark = { "暗色压得很满，禁欲感清楚", "不往亮处走，气场偏冷" },
-    rebel = { "叛逆写得很直，规则是被推开的", "态度很硬，不顺着唱" },
-    epic = { "场面感拉得很开，像把镜头往后拉", "不是小打小闹，是冲着万人场写的" },
-}
-
--- 主题/情绪语义白名单：不在表里的搭配不写进正文（例如初恋不写热血）。
--- 无主题时情绪可以单独出现；无情绪时只写主题。
-local THEME_MOOD_ALLOW = {
-    -- 覆盖涌现配方合法搭配，并拦语义硬撞（初恋不写热血/黑暗/史诗）
-    first_love = { sweet = true, heartbeat = true, playful = true, heal = true, melancholy = true, nostalgic = true, lonely = true, easy = true, sexy = true, rebel = true },
-    summer = { fiery = true, easy = true, playful = true, heartbeat = true, sweet = true, glam = true, sexy = true, heal = true, nostalgic = true, rebel = true },
-    youth = { fiery = true, playful = true, heartbeat = true, sweet = true, heal = true, easy = true, rebel = true, nostalgic = true, epic = true, dark = true },
-    campus = { sweet = true, playful = true, heartbeat = true, heal = true, melancholy = true, fiery = true, easy = true, nostalgic = true, rebel = true },
-    friendship = { heal = true, sweet = true, fiery = true, heartbeat = true, playful = true, easy = true, nostalgic = true, epic = true, rebel = true, dark = true },
-    dream = { fiery = true, epic = true, glam = true, rebel = true, dark = true, heartbeat = true, heal = true, sweet = true, lonely = true },
-    city = { lonely = true, dark = true, sexy = true, glam = true, heartbeat = true, easy = true, rebel = true, melancholy = true, nostalgic = true, sweet = true, fiery = true },
-    club = { sexy = true, glam = true, heartbeat = true, fiery = true, easy = true, rebel = true, dark = true, playful = true, lonely = true },
-    breakup = { melancholy = true, lonely = true, nostalgic = true, sexy = true, heal = true, dark = true, easy = true, rebel = true },
-    travel = { easy = true, heal = true, nostalgic = true, heartbeat = true, lonely = true, sweet = true, playful = true, epic = true, glam = true, sexy = true, fiery = true },
-    idol_daily = { playful = true, glam = true, easy = true, heartbeat = true, sweet = true, heal = true, fiery = true, lonely = true, rebel = true, dark = true, sexy = true },
-    festival = { fiery = true, glam = true, epic = true, playful = true, heartbeat = true, sweet = true, easy = true, sexy = true },
-    rainy_night = { melancholy = true, lonely = true, dark = true, sexy = true, heal = true, easy = true, nostalgic = true, rebel = true },
-    cosmos = { lonely = true, epic = true, dark = true, glam = true, melancholy = true, heartbeat = true, sexy = true, fiery = true, easy = true, rebel = true, playful = true },
-    comeback_king = { fiery = true, rebel = true, epic = true, glam = true, dark = true, sexy = true, heartbeat = true, nostalgic = true, heal = true },
-}
-
-local TEXTURE_HOOKS = {
-    synth = "合成器把空间感拉得很开",
-    guitar = "吉他的实感很清楚",
-    heavy_drums = "鼓点压得很满",
-    piano = "钢琴把情绪托在下面",
-    strings = "弦乐铺得很满",
-    vocal_stack = "人声堆叠把团体感听得很清楚",
-}
-
--- hype = 吹爆安利；review = 真实测评。营销号要有立场，不写官方公告。
-local DEBUT_OPENS = {
-    hype = {
-        "来了来了！「%s」出道曲《%s》终于正式上线了。",
-        "全网等的就是今天，「%s」出道曲《%s》上线。",
-        "预告那截副歌刷了好几天，「%s」出道曲《%s》完整版终于来了。",
-    },
-    review = {
-        "认真听完了「%s」的出道曲《%s》，说点真实感受。",
-        "「%s」出道曲《%s》完整版出来了，先把期待值放一放再听。",
-        "预告吊了几天胃口，「%s」出道曲《%s》全曲听完，说两句人话。",
-    },
-}
-
-local COMEBACK_OPENS = {
-    hype = {
-        "来了！「%s」新作《%s》今日上线，预告片前几天就在刷。",
-        "「%s」回归主打《%s》上线，概念短片吊了好几天，完整版终于到。",
-        "等回归等到今天，「%s」《%s》正式上线，预告那一截没白吊。",
-    },
-    review = {
-        "听完「%s」回归主打《%s》，说点真实感受。",
-        "「%s」《%s》完整版出来了，预告好听不代表全曲能撑住，先听再说。",
-        "「%s」这轮回归《%s》上线，听完再决定吹不吹。",
-    },
-}
-
-local DEBUT_CLOSES = {
-    hype = {
-        "音源试听前几天就在刷，完整版没让人白等。单曲循环中，你们被哪一段击中了？",
-        "MV也一起释出了，建议耳机食用。单曲循环了几遍，报个数。",
-        "出道作品就在这儿，听完再说值不值得循环。",
-    },
-    review = {
-        "作为出道作品及格以上，惊喜还没满。后续舞台再看。你们觉得值不值得继续追？",
-        "完整版比预告稳，但没到神曲。观望一下打歌。你们听感怎么样？",
-        "能听，但别吹太满。新人常犯的坑他们避开了一些，没避开另一些。你们怎么看？",
-    },
-}
-
-local COMEBACK_CLOSES = {
-    hype = {
-        "造型图和概念短片前几天就在转，完整版对得上。今晚循环起来，最上头的一句评论区见。",
-        "回归没藏着，预告片吊足了，全曲也接得住。单曲循环中。",
-        "这轮回归把想说的话写进歌里了，先听。你们被哪一段击中了？",
-    },
-    review = {
-        "回归完成度在线，但别急着封神。舞台拿出来再算。你们觉得这轮够不够硬？",
-        "比预告稳，全曲没有明显拉胯。后续打歌再看能不能打住。你们怎么看？",
-        "能听，野心有，缺口也有。这轮是突破还是熟路？",
-    },
-}
-
-local SONG_HOT_OPENS = {
-    "《%s》这几天循环的人明显多了。",
-    "最近走到哪都能听到《%s》。",
-    "《%s》被安利到反复出现，循环量肉眼可见地在涨。",
-}
-
-local SONG_HOT_CLOSES = {
-    "半夜听完会停不下来，你们单曲循环了几遍？",
-    "单曲循环停不下来，最上头的一句扣在评论区。",
-    "听完会倒回去再听一遍，这波安利我先站了。你们呢？",
-}
-
-local NUMBER_ONE_OPENS = {
-    "「%s」在%s拿下一位，直拍已经开始炸了。",
-    "「%s」今晚在%s把一位拿走了，成绩单一出来直拍就在转。",
-    "成绩出来了，「%s」在%s拿下一位，这场值得反复看。",
-}
-
-local STAGE_HIGH_OPENS = {
-    "「%s」今晚在%s把舞台打满了，直拍已经开始转。",
-    "「%s」这场%s交得很稳，现场那一下很清楚。",
-    "「%s」今晚在%s的舞台完成度拉满，直拍值得存。",
-}
-
-local STAGE_LOW_OPENS = {
-    "「%s」今晚在%s的舞台被截出来了，评论区已经没停过。",
-    "「%s」这场%s出来以后逐帧对的人比听歌的人还多。",
-    "「%s」今晚在%s翻车片段在转，先把话说在前面。",
-}
-
-local STAGE_GOOD_CLOSES = {
-    "直拍还在转，这场值得再看一遍。你们反复看的是哪一秒？",
-    "成绩单就在这儿，今晚先把这场看完。你们给几分？",
-    "这场能打，回头还会再看。",
-}
-
-local STAGE_BAD_CLOSES = {
-    "这波是突破没站稳，还是状态没跟上？你们怎么看？",
-    "片段还在转，这下不好看。翻车还是发挥失常？",
-    "现场那一下被截得很清楚，已经有人在逐帧了。",
-}
-
-local MAGAZINE_OPENS = {
-    "「%s」登上《%s》封面，这组造型一出来就被盯上了。",
-    "「%s」这组《%s》封面先出来了。",
-    "「%s」登上《%s》，造型一公开就被截了不少。",
-    "「%s」《%s》封面一放，路人盘已经开始问是谁拍的。",
-}
-
-local MAGAZINE_BODIES = {
-    "妆造没有走熟路，封面一公开讨论就起来了。",
-    "片场图一放讨论就跟上，封面和内页都值得把图存下来。",
-    "妆造细节压得很满，这波曝光来得很干脆。",
-    "色调和造型都没有走熟路，内页比封面还敢拍。",
-}
-
-local MAGAZINE_CLOSES = {
-    "这套你们更吃哪一组？",
-    "这组造型值得存。",
-    "这套能出圈吗？你们站哪套？",
-    "路人盘也在问，这波你们站哪套？",
-}
-
-local SALES_OPENS = {
-    "《%s》这轮销量确实不错，粉丝买单很干脆。",
-    "《%s》销量榜又往上走了一截。",
-    "《%s》这轮卖得很稳，榜单一出来讨论就跟上了。",
-    "《%s》数字先说话，这张专没有白等。",
-}
-
-local SALES_BODIES = {
-    "专辑销量榜上又添一笔，粉丝下单不拖。",
-    "这轮成绩单比预想里更硬，牌面在这儿。",
-    "粉丝把数字砸实了，音源和销量都在线。",
-    "预售那一波就把底打住了，后续还在涨。",
-}
-
-local SALES_CLOSES = {
-    "这轮销量你们贡献了多少？",
-    "后面舞台跟上没有？这波够不够硬？",
-    "这波销量够不够硬，你们说。",
-    "数字会说话，先把成绩单放下。",
-}
-
--- 曲风开头骨架：不再锁死「把X拉得很满」
-local GENRE_HEADS = {
-    pop = {
-        "这支流行曲不靠堆砌，靠副歌那一下",
-        "流行写得很直，钩子不藏",
-        "副歌才是这支流行曲的杀招",
-    },
-    dance = {
-        "这支舞曲是奔着刷屏去的",
-        "舞曲味道很正，鼓点不给人喘气",
-        "整首歌都在为那支刀群舞铺路",
-    },
-    ballad = {
-        "抒情铺得很满，不靠吼",
-        "这支抒情曲把情绪慢慢托上去",
-        "慢歌写成这样，听完会沉默一会儿",
-    },
-    rnb = {
-        "R&B 写得很夜，不赶",
-        "这支 R&B 把中低音托住了",
-        "R&B 的劲在后面，不往副歌硬冲",
-    },
-    rock = {
-        "摇滚开口就炸，不装软",
-        "这支摇滚把气场压在第一拍",
-        "乐队感拉满，不是电子底冒充摇滚",
-    },
-    hiphop = {
-        "嘻哈态度拉满，不是蹭热度",
-        "这支嘻哈把 flow 踩死了",
-        "说唱才是主菜，词密但不乱",
-    },
-    electronic = {
-        "电子底铺得很开，drop 才是杀招",
-        "这支电子曲科技感压满",
-        "合成器抓耳，未来感不藏",
-    },
-    disco = {
-        "迪斯科鼓点一直往前推",
-        "这支迪斯科夏天感直接拉满",
-        "复古律动很正，放克底不藏",
-    },
-    jazz = {
-        "爵士写得很克制，高级感慢慢出来",
-        "高级感是慢慢渗出来的，不是喊出来的",
-        "音色偏懒，不是流水线填曲",
-    },
-    latin = {
-        "拉丁热度是往上走的",
-        "这支拉丁把身体感写进节奏里了",
-        "桑巴感很清楚，踩点不散",
-    },
-}
+local DEBUT_OPENS = ARTICLES.DEBUT_OPENS or {}
+local COMEBACK_OPENS = ARTICLES.COMEBACK_OPENS or {}
+local DEBUT_CLOSES = ARTICLES.DEBUT_CLOSES or {}
+local COMEBACK_CLOSES = ARTICLES.COMEBACK_CLOSES or {}
+local SONG_HOT_OPENS = ARTICLES.SONG_HOT_OPENS or {}
+local SONG_HOT_CLOSES = ARTICLES.SONG_HOT_CLOSES or {}
+local NUMBER_ONE_OPENS = ARTICLES.NUMBER_ONE_OPENS or {}
+local STAGE_HIGH_OPENS = ARTICLES.STAGE_HIGH_OPENS or {}
+local STAGE_LOW_OPENS = ARTICLES.STAGE_LOW_OPENS or {}
+local STAGE_GOOD_CLOSES = ARTICLES.STAGE_GOOD_CLOSES or {}
+local STAGE_BAD_CLOSES = ARTICLES.STAGE_BAD_CLOSES or {}
+local MAGAZINE_OPENS = ARTICLES.MAGAZINE_OPENS or {}
+local MAGAZINE_BODIES = ARTICLES.MAGAZINE_BODIES or {}
+local MAGAZINE_CLOSES = ARTICLES.MAGAZINE_CLOSES or {}
+local SALES_OPENS = ARTICLES.SALES_OPENS or {}
+local SALES_BODIES = ARTICLES.SALES_BODIES or {}
+local SALES_CLOSES = ARTICLES.SALES_CLOSES or {}
+local GENRE_HEADS = ARTICLES.GENRE_HEADS or {}
 
 local function GenreListen(song)
     return PickText(GENRE_LISTEN[SongGenreId(song)], "听完会不自觉地哼出来")
@@ -488,7 +105,7 @@ end
 
 local function ThemeHook(song)
     local axes = song and song.axes or {}
-    return PickText(THEME_HOOKS[axes.themeId])
+    return PickText(THEME_HOOKS[axes.themeId], "")
 end
 
 local function MoodAllowed(themeId, moodId)
@@ -501,8 +118,8 @@ end
 
 local function MoodHook(song)
     local axes = song and song.axes or {}
-    if not MoodAllowed(axes.themeId, axes.moodId) then return nil end
-    return PickText(MOOD_HOOKS[axes.moodId])
+    if not MoodAllowed(axes.themeId, axes.moodId) then return "" end
+    return PickText(MOOD_HOOKS[axes.moodId], "")
 end
 
 local function TextureHook(song)
@@ -519,14 +136,46 @@ local function JoinSentences(...)
     return table.concat(parts, "")
 end
 
-local function JoinClauses(...)
-    local parts = {}
-    for i = 1, select("#", ...) do
-        local s = select(i, ...)
-        if s and s ~= "" then table.insert(parts, s) end
+--- 钩子文案 → 完整句：去尾部标点/空白后补句号。
+--- 文案池条目不带句读，句读统一由拼装层控制，保证正文是一句句完整的话。
+local function FullSentence(text)
+    local s = string.gsub(tostring(text or ""), "[%s。！？~～]+$", "")
+    if s == "" then return "" end
+    return s .. "。"
+end
+
+--- 收尾与正文共用同一传播意象时跳过收尾：
+--- 旧版出现过「翻车片段已经在转。片段还在转。」式复读（字面不同、语义相同）。
+local TREND_ECHO_WORDS = { "在转", "逐帧", "切片", "被截", "传开", "停不下来" }
+local function EchoesBody(detail, close)
+    for _, word in ipairs(TREND_ECHO_WORDS) do
+        if string.find(detail or "", word, 1, true)
+            and string.find(close or "", word, 1, true) then
+            return true
+        end
     end
-    if #parts == 0 then return "" end
-    return table.concat(parts, "，") .. "。"
+    return false
+end
+
+--- 追加收尾短句：与正文重复或意象撞车则跳过；正文没有以句尾标点收束时先补句号
+-- （个人趋势与社交更新热搜的收尾拼接共用）
+local function AppendCloseSentence(detail, close)
+    if close == nil or close == "" then return detail end
+    if string.find(detail or "", close, 1, true) then return detail end
+    -- 正文已用问句收尾时不再接问句收尾（旧版出现过连续两个「…？这波你们怎么看？」）
+    if string.find(detail or "", "？%s*$") and string.find(close, "？", 1, true) then
+        return detail
+    end
+    if EchoesBody(detail, close) then
+        if not string.find(detail or "", "[。！？]%s*$") then
+            detail = (detail or "") .. "。"
+        end
+        return detail
+    end
+    if not string.find(detail or "", "[。！？]%s*$") then
+        detail = (detail or "") .. "。"
+    end
+    return detail .. close
 end
 
 local function VoiceOf(song)
@@ -553,13 +202,36 @@ local function GenreHead(song)
     return PickText(GENRE_HEADS[gid], "编曲不花哨，但每一轨都摆得正")
 end
 
+--- 概念句：主题句在前、情绪短评以逗号并入同一句（白名单校验沿用，避免初恋+热血这类撞车）。
+--- 主题/情绪只配其一时单写；都缺（无 axes 的曲目）时返回空串。
+local function ConceptLine(song)
+    local theme = ThemeHook(song)
+    local mood = MoodHook(song)
+    if theme ~= "" and mood ~= "" then
+        return FullSentence(string.gsub(theme, "。$", "") .. "，" .. mood)
+    end
+    if theme ~= "" then return FullSentence(theme) end
+    if mood ~= "" then return FullSentence(mood) end
+    return ""
+end
+
+--- 营销号正文骨架：定性句 + 概念句 +（半数概率）编制句 + 传播句。
+--- 每条钩子独立成句（句号分隔），总量 2~4 句。
+--- 旧版把 5 个碎片用逗号连成一句，读起来像功能清单，是「尬文」的主要来源。
 local function SongBody(song)
-    local listen = GenreListen(song)
-    local themeHook = ThemeHook(song)
-    local moodHook = MoodHook(song)
-    local textureHook = TextureHook(song)
-    -- 主题讲故事；情绪只在白名单内才并入，避免初恋+热血这类撞车
-    return JoinClauses(GenreHead(song), themeHook, moodHook, textureHook, listen)
+    local parts = {}
+    local head = FullSentence(GenreHead(song))
+    if head ~= "" then table.insert(parts, head) end
+    local concept = ConceptLine(song)
+    if concept ~= "" then table.insert(parts, concept) end
+    if math.random() < 0.5 then
+        local texture = TextureHook(song)
+        if texture and texture ~= "" then
+            table.insert(parts, FullSentence(texture))
+        end
+    end
+    table.insert(parts, FullSentence(GenreListen(song)))
+    return table.concat(parts)
 end
 
 -- 出道/回归长文：正式上线只用预告/试听/造型图，不用「路透」
@@ -630,16 +302,12 @@ function SubmitEvent(sim, candidate)
     candidate.eventId = candidate.eventId or candidate.eventKey
     candidate.activeSince = candidate.activeSince or candidate.at
     candidate.feedback = candidate.feedback or {}
-    -- 路人粉拉动趋势热度（热搜话题涨得快）
+    -- 路人粉拉动趋势热度（热搜话题涨得快）；同时补充团名/风格随条目持久化
+    -- （跨服热搜与默认热搜不依赖客户端本地 state 也能生成带名字的生态位评论）
     if candidate.groupId and sim.state.groups[candidate.groupId] then
         local group = sim.state.groups[candidate.groupId]
         local casual = Shared.GroupCasual(sim.state, group)
         candidate.heat = (candidate.heat or 0) * (1 + casual / (Catalogs.FAN_POWER.trendCasualCoef or 15000))
-    end
-    -- 补充名称字段：团名/风格/歌名/专辑名随热搜条目持久化，
-    -- 跨服热搜与默认热搜不依赖客户端本地 state 也能生成带名字的生态位评论
-    if candidate.groupId and sim.state.groups[candidate.groupId] then
-        local group = sim.state.groups[candidate.groupId]
         if not candidate.groupName then candidate.groupName = group.name or "" end
         if not candidate.groupStyle then candidate.groupStyle = group.groupStyle or "pure" end
     end
@@ -737,18 +405,17 @@ local function SubmitPersonTrend(sim, idol, tone, releaseId, heat)
     if type(def.details) == "table" and #def.details > 0 then
         body = Pick(def.details)
     end
-    local closePool = tone == "good" and pool.goodCloses or pool.badCloses
+    -- 收尾优先用该类趋势的专属池（采访配「被哪句话圈了」、舞台配「反复看哪一秒」），
+    -- 未配置时回退共享 goodCloses/badCloses
+    local closePool = def.closes
+    if type(closePool) ~= "table" or #closePool == 0 then
+        closePool = tone == "good" and pool.goodCloses or pool.badCloses
+    end
     local close = ""
     if type(closePool) == "table" and #closePool > 0 then
         close = Pick(closePool)
     end
-    local detail = Fill(tostring(body or ""), { name = idol.name })
-    if close ~= "" and not string.find(detail, close, 1, true) then
-        if not string.find(detail, "。%s*$") then
-            detail = detail .. "。"
-        end
-        detail = detail .. close
-    end
+    local detail = AppendCloseSentence(Fill(tostring(body or ""), { name = idol.name }), close)
     return SubmitEvent(sim, {
         text = Fill(def.text, { name = idol.name }),
         heat = heat,
@@ -1016,30 +683,7 @@ function WeiboService.OnReleaseEnded(sim, release)
             detail = ComposeSalesArticle(release.title, group.name),
         })
     end
-    local post = WeiboService.FindPostByRelease(sim, release.id)
-    if post then
-        local summary = release.summary or {}
-        local strong = (tonumber(summary.sales) or 0) >= 400
-        local tones = strong
-            and "这次回归的成绩单很漂亮，评论区一起庆祝吧！"
-            or "这次回归告一段落，谢谢大家的支持与建议。"
-        -- 收尾评论：按回归成绩的舆论方向计算赞踩
-        local tone = strong and "praise" or "neutral"
-        local trendTone = strong and "good" or nil
-        local base = math.max(200, (post.likes or 0) * (0.05 + math.random() * 0.45))
-        local likes, dislikes = RollCommentLikes(base, tone, trendTone)
-        local comment = {
-            id = Id.Next("wbcmt"),
-            author = NetizenName(),
-            text = tones,
-            likes = likes,
-            dislikes = dislikes,
-            at = sim.state.now,
-            tone = tone,
-            topic = "general",
-        }
-        AppendComments(post, { comment }, sim.state.now)
-    end
+    -- 收尾评论已移除：微博评论固定 10 条、发博时一次性生成，结算时不再追加
 end
 
 -- ===== 活动热搜：预告片/杂志/见面会/社交 在活动结算时按概率+冷却提交 =====
@@ -1250,12 +894,15 @@ local function SubmitSocialTrend(sim, schedule, group)
     local release = group.currentReleaseId and state.releases[group.currentReleaseId] or nil
     local mods = IdolTrendMods(idol)
     local detail = Fill(tostring(Pick(def.details) or ""), { name = idol.name })
-    local closePool = (Catalogs.WEIBO_PERSON_TRENDS or {})[tone == "good" and "goodCloses" or "badCloses"]
-    local close = Pick(closePool or {})
-    if close ~= "" and not string.find(detail, close, 1, true) then
-        detail = detail .. "。"
-        detail = detail .. close
+    -- 收尾优先用该条趋势的专属池，未配置时回退共享池（性格趋势多为通用场景）
+    local close = ""
+    if type(def.closes) == "table" and #def.closes > 0 then
+        close = Pick(def.closes)
+    else
+        local sharedPool = (Catalogs.WEIBO_PERSON_TRENDS or {})[tone == "good" and "goodCloses" or "badCloses"]
+        close = Pick(sharedPool or {})
     end
+    detail = AppendCloseSentence(detail, close)
     local heat = MathUtil.Round(((tone == "good" and 16 or 13) + mods.trendScore) * mods.snsMul)
     return SubmitEvent(sim, {
         text = Fill(def.text, { name = idol.name }),
@@ -1321,15 +968,76 @@ local function WeightedMemberPick(sim, group, release)
     return list[#list].idol
 end
 
---- 成员讨论度（个人趋势的热度输入）：人气主导 + part 曝光 + 属性辅助
-local function AmbientAttention(sim, idol, release)
-    local stats = idol.stats or {}
-    local avg = ((stats.vocal or 50) + (stats.dance or 50) + (stats.stage or 50)
-        + (stats.rap or 50) + (stats.looks or 50)) / 5
-    local fansScore = math.min(1, (idol.personalFans or 0) / 600) * 38
-    local partScore = release and release.parts
-        and math.max(0, math.min(100, (release.parts[idol.id]) or 0)) * 0.18 or 0
-    return fansScore + partScore + avg * 0.12
+--- 舞台/综艺结算的个人热搜（设计 §9.5）：从 live 事件流里筛「极端主角」提交单人词条。
+--- 触发阈值：
+---   坏词条 —— 本场负面事件 ≥ 2 次，或单次表现骤降 ≤ -7（走位失误级以上）；
+---   好词条 —— 单次表现提升 ≥ 6（高音高光级），且整体收在正区间。
+--- 同一人不重复出镜；若好/坏撞上同一人，坏（黑红）优先。每场合计最多 2 条，
+--- 词条文案池按 tone 自动抽取（WEIBO_PERSON_TRENDS），热度走 PersonTrendHeat 同一口径。
+local function SubmitStagePersonalTrends(sim, show, group, release)
+    local live = type(show) == "table" and show.live or nil
+    if not live or type(live.events) ~= "table" or #live.events == 0 then return end
+    local state = sim.state
+
+    -- 按 actorId 聚合本场的表现轨迹
+    local statsById = {}
+    for _, event in ipairs(live.events) do
+        local actorKey = tostring(event.actorId or "")
+        if actorKey ~= "" then
+            local stat = statsById[actorKey]
+            if not stat then
+                stat = { sumDelta = 0, negativeCount = 0, bestDelta = 0, worstDelta = 0 }
+                statsById[actorKey] = stat
+            end
+            local delta = tonumber(event.completionDelta) or 0
+            stat.sumDelta = stat.sumDelta + delta
+            if delta > stat.bestDelta then stat.bestDelta = delta end
+            if delta < stat.worstDelta then stat.worstDelta = delta end
+            if event.category == "negative" then
+                stat.negativeCount = stat.negativeCount + 1
+            end
+        end
+    end
+
+    local goodPick, badPick
+    for actorKey, stat in pairs(statsById) do
+        local idol = state.idols[actorKey]
+        if idol then
+            local member = live.members and live.members[idol.id] or nil
+            local completion = (member and tonumber(member.completion)) or 60
+            local negatives = math.max(member and (member.negativeCount or 0) or 0, stat.negativeCount)
+            -- 好候选：高光级表现 → 取完成度最高者
+            if stat.bestDelta >= 6 and stat.sumDelta > 0
+                and (not goodPick or completion > goodPick.completion) then
+                goodPick = { idol = idol, completion = completion }
+            end
+            -- 坏候选：连击翻车或重大失误 → 取完成度最低者
+            if (negatives >= 2 or stat.worstDelta <= -7)
+                and (not badPick or completion < badPick.completion) then
+                badPick = { idol = idol, completion = completion }
+            end
+        end
+    end
+
+    local releaseId = release and release.id or nil
+    if badPick then
+        local attention = AmbientAttention(sim, badPick.idol, release)
+        SubmitPersonTrend(sim, badPick.idol, "bad", releaseId,
+            PersonTrendHeat(attention, badPick.completion, "bad"))
+    end
+    if goodPick and badPick and goodPick.idol.id == badPick.idol.id then
+        return -- 同一主角不出双词条（坏已占用）
+    end
+    if goodPick then
+        local attention = AmbientAttention(sim, goodPick.idol, release)
+        SubmitPersonTrend(sim, goodPick.idol, "good", releaseId,
+            PersonTrendHeat(attention, goodPick.completion, "good"))
+    end
+end
+
+-- 舞台/综艺结算钩子（ShowService.SettleShow 调用）：提交本场的个人热搜词条
+function WeiboService.OnStagePersonalTrends(sim, show, group, release)
+    return SubmitStagePersonalTrends(sim, show, group, release)
 end
 
 --- 提交一条环境个人趋势（带 24h 个人冷却；坏概率受表现/状态/性格修正）
@@ -1403,28 +1111,6 @@ function WeiboService.AdvanceAmbientTrends(sim, hours)
                 end
             end
         end
-    end
-end
-
---- 回归期推进：微博点赞随回归期推进小幅增长（评论保持固定，不随时间追加）
-function WeiboService.AdvancePromotion(sim, release, hours)
-    local post
-    for _, candidate in ipairs(EnsureState(sim).posts or {}) do
-        if candidate.releaseId == release.id
-            and (candidate.kind == "debut" or candidate.kind == "comeback") then
-            post = candidate
-            break
-        end
-    end
-    if not post then return end
-    local elapsed = math.max(0, tonumber(hours) or 0)
-    post._ambientAcc = (post._ambientAcc or 0) + elapsed
-    local cycles = math.floor(post._ambientAcc / 6)
-    if cycles <= 0 then return end
-    post._ambientAcc = post._ambientAcc - cycles * 6
-    -- 互动量随热度增长，每个完整 6 小时周期都推进一次
-    for _ = 1, cycles do
-        post.likes = post.likes + math.random(800, 6000)
     end
 end
 

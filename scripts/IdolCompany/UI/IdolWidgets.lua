@@ -8,6 +8,9 @@ local Shared = require("IdolCompany.UI.Shared")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local CharacterEditor = require("IdolCompany.CharacterEditor")
 local GenderMark = require("IdolCompany.UI.GenderMark")
+local ProfileReviews = require("IdolCompany.UI.ProfileReviews")
+local AdRewards = require("IdolCompany.UI.AdRewards")
+local EditMark = require("IdolCompany.UI.EditMark")
 local Time = require("IdolCompany.Core.Time")
 
 local IdolWidgets = {}
@@ -177,6 +180,7 @@ function IdolWidgets.IdolCard(ctx, opts)
             maxLines = 1,
         },
         UI.Label {
+            id = opts.subtitleId,
             text = line2 or "未入团",
             fontSize = 11,
             fontWeight = "bold",
@@ -215,7 +219,7 @@ function IdolWidgets.IdolCard(ctx, opts)
     })
 
     return UI.Panel {
-        id = opts.id,
+        id = opts.cardId or opts.id,
         position = "relative",
         flexGrow = 1,
         flexBasis = 0,
@@ -224,6 +228,8 @@ function IdolWidgets.IdolCard(ctx, opts)
         gap = 2,
         alignItems = "center",
         justifyContent = "flex-start",
+        -- 置灰态（如日程冲突不可选）：整体降不透明度，onClick 由调用方置空
+        opacity = opts.dimmed and 0.55 or nil,
         backgroundColor = cardBackground,
         borderColor = cardBorder,
         borderWidth = cardBorderWidth,
@@ -521,8 +527,7 @@ function IdolWidgets.BuildProfileBody(ctx, person, extra)
         table.insert(statTags, ProfileStatTag(UI, COLORS, def, person.stats and person.stats[def.id], Schema.StatCap(person, def.id)))
     end
 
-    local kids = {
-        UI.Panel {
+    local headerPanel = UI.Panel {
             position = "relative",
             minHeight = 238,
             padding = { 8, 10 },
@@ -566,15 +571,45 @@ function IdolWidgets.BuildProfileBody(ctx, person, extra)
                     justifyContent = "center",
                     marginTop = 48,
                     gap = 3,
+                    -- 纯布局容器：自身必须对点击透明（box-none）。
+                    -- 该块横向铺满全宽且与上方状态条（健康/心情/体力）矩形重叠，
+                    -- 命中测试按子节点逆序先测到它，会把「心情感叹号」的点击整个吃掉
+                    -- （感叹号点了没反应的根因）；box-none 后子控件（立绘/名字/粉丝数）照常可点。
+                    pointerEvents = "box-none",
                     children = {
                         figure,
-                        UI.Label {
-                            text = displayName,
-                            fontSize = 18,
-                            fontWeight = "bold",
-                            fontColor = COLORS.dark,
-                            textAlign = "center",
-                            maxLines = 1,
+                        -- 名字行：成员档案在名字后方放改名入口（样式同组合改名的铅笔小按钮）；
+                        -- 试镜候选人未签约，不提供改名。
+                        UI.Panel {
+                            flexDirection = "row",
+                            alignItems = "center",
+                            gap = 6,
+                            maxWidth = "100%",
+                            pointerEvents = "box-none", -- 自身透明，点击落到名字/按钮子节点
+                            children = {
+                                UI.Label {
+                                    text = displayName,
+                                    fontSize = 18,
+                                    fontWeight = "bold",
+                                    fontColor = COLORS.dark,
+                                    textAlign = "center",
+                                    maxLines = 1,
+                                    flexShrink = 1,
+                                },
+                                not extra.isCandidate and UI.Panel {
+                                    width = 28,
+                                    height = 28,
+                                    flexShrink = 0,
+                                    alignItems = "center",
+                                    justifyContent = "center",
+                                    backgroundColor = { 55, 48, 58, 16 },
+                                    borderRadius = 10,
+                                    onClick = function()
+                                        IdolWidgets.OpenRenameIdolModal(ctx, person.id)
+                                    end,
+                                    children = { EditMark { width = 18, height = 18, dark = true } },
+                                } or nil,
+                            },
                         },
                         UI.Label {
                             text = FormatNumber(person.personalFans) .. " 粉丝",
@@ -605,24 +640,64 @@ function IdolWidgets.BuildProfileBody(ctx, person, extra)
                     },
                 },
             },
-        },
-        TraitsBlock(UI, COLORS, person),
-        UI.Panel {
+        }
+
+    local kids = {}
+
+    -- 页签：属性（资质/性格/特性 + 七维属性）/ 评价（模拟微博评论流）。
+    -- 页签固定在弹窗最顶部，样式复用全局 SegmentedTabs（与网络社区/福利中心页签一致）。
+    -- 试镜候选人无评价，不放页签。
+    if not extra.isCandidate then
+        local activeTab = Shared.ui.profileTab or "attrs"
+        table.insert(kids, 1, Shared.SegmentedTabs(UI, COLORS, {
+            { id = "attrs", label = "属性" },
+            { id = "reviews", label = "评价" },
+        }, activeTab, function(seg)
+            if Shared.ui.profileTab == seg then return end
+            Shared.ui.profileTab = seg
+            if ctx.RefreshModal then ctx.RefreshModal() end
+        end))
+        if activeTab == "reviews" then
+            -- 评价页签：不展示偶像信息头，仅页签 + 粉丝数量 + 评论流
+            table.insert(kids, ProfileReviews.BuildPanel(UI, COLORS, person))
+        else
+            table.insert(kids, headerPanel)
+            table.insert(kids, UI.Panel {
+                flexDirection = "column",
+                gap = 10,
+                width = "100%",
+                children = {
+                    TraitsBlock(UI, COLORS, person),
+                    UI.Panel {
+                        flexDirection = "row",
+                        flexWrap = "wrap",
+                        justifyContent = "space-between",
+                        gap = 7,
+                        children = statTags,
+                    },
+                },
+            })
+        end
+    else
+        table.insert(kids, 1, headerPanel)
+        table.insert(kids, TraitsBlock(UI, COLORS, person))
+        table.insert(kids, UI.Panel {
             flexDirection = "row",
             flexWrap = "wrap",
             justifyContent = "space-between",
             gap = 7,
             children = statTags,
-        },
-    }
+        })
+    end
 
     local physicalHeight = graphics:GetHeight()
     local dpr = graphics:GetDPR()
     local logicalHeight = physicalHeight / dpr
     local profileContentHeight = math.max(420, math.floor(logicalHeight * 0.85 - 132))
 
+    -- 高度固定（非 minHeight）：两个页签内容量不同，固定高度保证切换页签时弹窗高度不变
     return UI.Panel {
-        minHeight = profileContentHeight,
+        height = profileContentHeight,
         flexDirection = "column",
         children = {
             UI.ScrollView {
@@ -637,9 +712,182 @@ function IdolWidgets.BuildProfileBody(ctx, person, extra)
     }
 end
 
+--- 随机生成一个偶像名（与 Schema.CreateIdol 同池同概率：45% 单字名 / 55% 双字名）。
+--- 尽量避开在编成员重名（服务端 RenameIdol 拒绝重名）；多次撞名时数字后缀兜底。
+local function RandomIdolName(sim, gender)
+    local function Pick(pool) return pool[math.random(#pool)] end
+    local used = {}
+    for _, other in pairs(sim.state.idols or {}) do
+        if type(other) == "table" and other.name then used[other.name] = true end
+    end
+    local singlePool = (gender == "M" or gender == "male")
+        and Catalogs.IDOL_MALE_SINGLE_NAMES or Catalogs.IDOL_FEMALE_SINGLE_NAMES
+    for _ = 1, 30 do
+        local name
+        if math.random() < 0.45 then
+            name = Pick(Catalogs.LAST_NAMES) .. Pick(singlePool)
+        else
+            name = Pick(Catalogs.LAST_NAMES) .. Pick(Catalogs.FIRST_NAMES)
+        end
+        if not used[name] then return name end
+    end
+    return Pick(Catalogs.LAST_NAMES) .. Pick(Catalogs.FIRST_NAMES) .. tostring(math.random(10, 99))
+end
+
+--- 成员改名弹窗温馨提示（虚拟世界声明）：提醒玩家勿代入真实人名。
+IdolWidgets.RENAME_TIP = "请勿参考或使用真实人名，避免代入现实。"
+
+--- 成员改名弹窗（档案页名字旁铅笔按钮入口）：
+--- 输入新名字 / 随机 / 剩余改名次数 / 看广告获取次数 / 确认改名。
+--- 改名一次消耗 1 次机会（RenameIdol 命令，服务器权威；次数存 adBonus.renameCharges）。
+--- opts.draft：广告流程重开弹窗时保留玩家已输入的名字。
+function IdolWidgets.OpenRenameIdolModal(ctx, idolId, opts)
+    if not ctx.OpenModal then return end
+    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
+    local idol = sim and sim.state.idols and sim.state.idols[idolId]
+    if not idol then
+        if ctx.SetNotice then ctx.SetNotice("成员不存在") end
+        return
+    end
+    opts = opts or {}
+    local draft = tostring(opts.draft or "")
+    local submitting = false
+    local watchingAd = false
+
+    local function RenameCharges()
+        local info = sim.GetAdRewardInfo and sim:GetAdRewardInfo()
+        return info and (info.renameCharges or 0) or 0
+    end
+
+    -- 播放广告前弹窗已关（AdRewards.Play 先 CloseModal 让出层级），
+    -- 无论领到次数与否，结束后都重开本弹窗恢复入口并保留草稿
+    local function ReopenAfterAd()
+        watchingAd = false
+        IdolWidgets.OpenRenameIdolModal(ctx, idolId, { draft = draft })
+    end
+
+    ctx.OpenModal({
+        key = "idol_rename",
+        title = "成员改名",
+        showCloseButton = false, -- footer 功能按钮（再想想/确认改名）关闭，不放 ×
+        -- 弹窗拉高：最小高度锚定为屏高 42%（竖屏约 354+，横屏由自然高度兜底）
+        modalMinHeightRatio = 0.42,
+        -- 上下留余量：内容区上下内边距加大（左右维持 14）
+        contentPadding = { 18, 14, 18, 14 },
+        body = function()
+            return UI.Panel {
+                gap = 14,
+                padding = { 6, 2 },
+                children = {
+                    -- 新名字输入框 + 随机按钮（随机只改草稿，不消耗次数）
+                    UI.Panel {
+                        flexDirection = "row",
+                        gap = 8,
+                        alignItems = "center",
+                        children = {
+                            UI.TextField {
+                                value = draft,
+                                placeholder = "输入新名字",
+                                height = 46,
+                                fontSize = 14,
+                                flexGrow = 1,
+                                onChange = function(_, value) draft = value or "" end,
+                            },
+                            UI.Button {
+                                text = "随机",
+                                variant = "secondary",
+                                width = 74,
+                                height = 46,
+                                fontSize = 13,
+                                onClick = function()
+                                    draft = RandomIdolName(sim, idol.gender)
+                                    if ctx.RefreshModal then ctx.RefreshModal() end
+                                end,
+                            },
+                        },
+                    },
+                    -- 温馨提示：虚拟世界声明（输入区下方收尾，弱化配色不抢焦点）
+                    UI.Label {
+                        text = IdolWidgets.RENAME_TIP,
+                        fontSize = 11,
+                        fontColor = COLORS.caption,
+                        whiteSpace = "normal",
+                        textAlign = "center",
+                    },
+                },
+            }
+        end,
+        -- 底部操作区三段式：剩余次数（居中）→ 看广告获取次数 → 再想想/确认改名
+        footer = function(close)
+            local charges = RenameCharges()
+            return UI.Panel {
+                flexDirection = "column",
+                gap = 6,
+                children = {
+                    -- 剩余次数：看广告按钮上方的中间位置
+                    UI.Label {
+                        text = string.format("剩余改名次数：%d", charges),
+                        fontSize = 12,
+                        fontWeight = "bold",
+                        fontColor = charges > 0 and COLORS.mintText or COLORS.coral,
+                        textAlign = "center",
+                    },
+                    -- 看广告获取次数：「确认改名」行的上面一排（全宽）
+                    -- 禁用条件含全局广告忙锁：播放期间重开的弹窗按钮不再可点（Play 会静默拒绝）
+                    AdRewards.CtaButton(ctx, {
+                        text = AdRewards.IsBusy() and "广告播放中…" or "看广告获取改名次数",
+                        variant = "secondary",
+                        height = 48,
+                        fontSize = 13,
+                        disabled = watchingAd or AdRewards.IsBusy(),
+                        onClick = function()
+                            if watchingAd then return end
+                            watchingAd = true
+                            AdRewards.PlayWithTicketCheck({
+                                ctx = ctx,
+                                ticketKind = "rename",
+                                rewardText = "改名次数 +1",
+                                onTicketUsed = ReopenAfterAd,
+                                onSuccess = function()
+                                    Shared.SubmitCommand(ctx, "WatchAdGainRenameCharge", {}, function()
+                                        -- 成功/失败都重开：成功显示新次数，失败原因由会话层提示
+                                        ReopenAfterAd()
+                                    end)
+                                end,
+                                onFailure = ReopenAfterAd,
+                            })
+                        end,
+                    }),
+                    UI_Footer(ctx, {
+                        { text = "再想想", variant = "secondary", onClick = close },
+                        {
+                            text = "确认改名",
+                            variant = "primary",
+                            onClick = function()
+                                if submitting then return end
+                                submitting = true
+                                -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再关闭弹窗
+                                Shared.SubmitCommand(ctx, "RenameIdol", { idolId = idolId, name = draft }, function(success)
+                                    submitting = false
+                                    if success then
+                                        close()
+                                        -- 重开档案弹窗展示新名字（改名弹窗打开时替代了档案弹窗）
+                                        IdolWidgets.OpenIdolProfile(ctx, idolId)
+                                    end
+                                end)
+                            end,
+                        },
+                    }),
+                },
+            }
+        end,
+    })
+end
+
 --- 已签约偶像档案
 function IdolWidgets.OpenIdolProfile(ctx, idolId)
     if not ctx.OpenModal then return end
+    Shared.ui.profileTab = "attrs" -- 每次打开档案回到属性页签
     local sim = ctx.simulation
     local idol = sim and sim.state.idols[idolId]
     if not idol then

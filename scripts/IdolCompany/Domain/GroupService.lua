@@ -44,6 +44,20 @@ local function FindIdolByName(state, name, used)
     return nil
 end
 
+--- 组合当前是否处于回归周期：筹备 / 回归中 / 回归结算未归档。
+--- 回归周期内禁止解散组合与调整成员，直到发行计划取消或回归归档。
+local function ActiveCycleRelease(state, group)
+    if not group or not group.currentReleaseId then return nil end
+    local rel = state.releases and state.releases[group.currentReleaseId] or nil
+    if rel and (rel.state == "preparing" or rel.state == "published" or rel.state == "ended") then
+        return rel
+    end
+    return nil
+end
+
+-- 修改团名费用
+local GROUP_RENAME_FEE = 100000
+
 function GroupService.BuildRestorePayloads(sim, sourceState)
     local payloads = {}
     if type(sourceState) ~= "table" or type(sim.state) ~= "table" then
@@ -197,8 +211,21 @@ function GroupService.RenameGroup(sim, payload)
     if not group then return Shared.Fail("组合不存在") end
     local name = tostring(payload.name or ""):gsub("^%s+", ""):gsub("%s+$", "")
     if name == "" then return Shared.Fail("请填写团名") end
+    if name == group.name then return Shared.Fail("新团名与当前团名相同") end
+    for _, existing in pairs(sim.state.groups or {}) do
+        if existing and existing.id ~= group.id and existing.name == name then
+            return Shared.Fail("已有同名组合：" .. name)
+        end
+    end
+    if (sim.state.resources.cash or 0) < GROUP_RENAME_FEE then
+        return Shared.Fail(string.format("资金不足，修改团名需要 %d", GROUP_RENAME_FEE))
+    end
+    local oldName = group.name
+    sim.state.resources.cash = sim.state.resources.cash - GROUP_RENAME_FEE
     group.name = name
-    Shared.PushNotice(sim.state, "团名已更新：" .. name)
+    print(string.format("[GROUP] 组合改名 id=%s %s -> %s fee=%d",
+        tostring(group.id), tostring(oldName), name, GROUP_RENAME_FEE))
+    Shared.PushNotice(sim.state, string.format("%s 改名为 %s · 费用 %d", oldName, name, GROUP_RENAME_FEE))
     sim:_SyncLegacyViews()
     return Shared.Ok("已改名", group)
 end
@@ -262,11 +289,8 @@ function GroupService.RemoveGroupMember(sim, payload)
     payload = payload or {}
     local group = sim.state.groups[payload.groupId]
     if not group then return Shared.Fail("组合不存在") end
-    if group.currentReleaseId then
-        local rel = sim.state.releases[group.currentReleaseId]
-        if rel and (rel.state == "preparing" or rel.state == "published") then
-            return Shared.Fail("进行中的发行计划期间不可换人/踢人")
-        end
+    if ActiveCycleRelease(sim.state, group) then
+        return Shared.Fail("回归期间禁止调整成员，请等回归归档后再操作")
     end
     local idolId = payload.idolId
     local found = false
@@ -306,11 +330,8 @@ function GroupService.DisbandGroup(sim, payload)
     payload = payload or {}
     local group = sim.state.groups[payload.groupId]
     if not group then return Shared.Fail("组合不存在") end
-    if group.currentReleaseId then
-        local rel = sim.state.releases[group.currentReleaseId]
-        if rel and (rel.state == "preparing" or rel.state == "published") then
-            return Shared.Fail("有进行中的发行计划，禁止解散")
-        end
+    if ActiveCycleRelease(sim.state, group) then
+        return Shared.Fail("回归期间禁止解散组合，请等回归归档后再操作")
     end
     for _, album in pairs(sim.state.albums or {}) do
         if album.groupId == group.id and album.state == "releasing" then

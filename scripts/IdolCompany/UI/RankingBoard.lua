@@ -21,40 +21,7 @@ local BOARD_TABS = {
 local MODAL_HEIGHT_RATIO = 0.75
 local MODAL_FIXED_EXTRA = 84
 
--- 让 ScrollView 在非触摸输入（鼠标/笔）下也能拖动滚动（与打歌舞台一致）。
-local function EnableDragScroll(scroll)
-    if not scroll then return scroll end
-    function scroll:OnPanStart(event)
-        if not self.props.scrollX and not self.props.scrollY then
-            return false
-        end
-        if self.CancelSnap_ then self:CancelSnap_() end
-        self.state.isDragging = true
-        self.dragStartScrollX_ = self.state.scrollX
-        self.dragStartScrollY_ = self.state.scrollY
-        self.state.velocityX = 0
-        self.state.velocityY = 0
-        return true
-    end
-    function scroll:OnPanMove(event)
-        if not self.state.isDragging then return end
-        local dx = self.props.scrollX and -event.totalDeltaX or 0
-        local dy = self.props.scrollY and -event.totalDeltaY or 0
-        self:SetScroll(
-            self.dragStartScrollX_ + dx,
-            self.dragStartScrollY_ + dy
-        )
-        self.state.velocityX = -event.deltaX
-        self.state.velocityY = -event.deltaY
-    end
-    function scroll:OnPanEnd(event)
-        if not self.state.isDragging then return end
-        self.state.isDragging = false
-        self.state.velocityX = 0
-        self.state.velocityY = 0
-    end
-    return scroll
-end
+local EnableDragScroll = Shared.EnableDragScroll
 
 --- 真实玩家/对手的稳定占位形象（按名字哈希生成，多次查看一致）
 local function NpcAvatarAppearance(entry)
@@ -253,7 +220,10 @@ function M2Pages.OpenRankingBoard(ctx)
             local board = ui.rankBoardSeg == "groupHeat" and rankings.groupHeat
                 or ui.rankBoardSeg == "company" and rankings.company
                 or rankings.fans
-            -- 我方最高名次条目抽出固定底部；其余我方条目（如有）正常显示在榜上
+            -- 记录基线签名：服务器推来新的竞争池/自身分数变化后，
+            -- MainRefresh 比对签名才会重建弹窗（数据没变不重建，避免闪烁）
+            ui.rankingBoardSeen = Shared.RankingBoardSignature(rankings, ui.rankBoardSeg)
+            -- 我方最高名次条目固定底部行；列表中同时保留（两处同步展示）
             local mineEntry = nil
             local bestScore = -1
             if board and #board > 0 then
@@ -267,12 +237,10 @@ function M2Pages.OpenRankingBoard(ctx)
             local listRows = {}
             if board and #board > 0 then
                 for _, entry in ipairs(board) do
-                    if entry ~= mineEntry then
-                        if ui.rankBoardSeg == "company" and entry.rank > 10 then
-                            -- 公司实力榜仅展示前 10 名（金/银/铜奖牌区）
-                        else
-                            table.insert(listRows, RankRow(ctx, entry, EntryAvatar(ctx, entry)))
-                        end
+                    if ui.rankBoardSeg == "company" and entry.rank > 10 then
+                        -- 公司实力榜仅展示前 10 名（金/银/铜奖牌区）
+                    else
+                        table.insert(listRows, RankRow(ctx, entry, EntryAvatar(ctx, entry)))
                     end
                 end
             end

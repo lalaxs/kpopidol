@@ -15,10 +15,10 @@
     · 实时榜：当前日播放热度；回归期 12 天 + 结束后 48h 缓冲；公开 24h 内标记 NEW
     · 日榜：近 24 小时 / 最近一天热度（参考 Melon 24Hits 滚动口径）；回归期 12 天内
     · 周榜：近 7 日滚动累计（含当日）；最近 7 天内发行
-    NPC 竞争作品按确定性"伪发行时间"生成覆盖各时间窗口的作品池（每榜可达 100+ 名）。
+  榜单仅由真实数据构成（我方在榜作品），无 NPC 假作品。
 
   音源分（供舞台结算）：按作品在综合音源榜（全平台加权）的名次折算——
-  第 1 名 100 分、第 100 名 5 分，100 名以外或未入榜为 0（参考音乐银行"名次奖励制"）。
+  第 1 名 100 分、第 100 名 5 分，100 名以外或未入榜为 0（参考音源银行"名次奖励制"）。
 ]]
 
 local MathUtil = require("IdolCompany.Core.MathUtil")
@@ -34,14 +34,31 @@ local PLATFORMS = {
     { id = "echo", label = "Buzz", share = 0.15 },
 }
 
+--- 平台 id 归一：容错调用方（如节目配置）误用显示名 Mellow/Genius/Buzz，
+--- 映射回内部 id。否则查不到平台会让音源分静默恒 0（历史 bug 防线）。
+local PLATFORM_ALIASES = {
+    mellow = "stark", genius = "wave", buzz = "echo",
+    stark = "stark", wave = "wave", echo = "echo",
+}
+
+--- 按 id（含显示名别名）取平台定义；未知返回 nil
+---@param platformId string?
+local function PlatformDef(platformId)
+    local id = PLATFORM_ALIASES[platformId] or platformId
+    for _, platform in ipairs(PLATFORMS) do
+        if platform.id == id then return platform end
+    end
+    return nil
+end
+
 --- 时间维度（各平台通用，参考现实平台实时/日/周榜；无滞后，发布当天即可上榜）：
 ---   realtime 实时榜 — 当前日播放热度，1 小时更新；回归期 12 天 + 结束后 48h 缓冲
 ---   daily 日榜      — 近 24 小时 / 最近一天热度，每日更新；回归期 12 天内
 ---   weekly 周榜     — 近 7 日滚动累计（含当日）；最近 7 天内发行
 local CHART_TIMES = {
-    realtime = { id = "realtime", label = "实时", prevDelta = Time.HOUR, onChart = "realtime", maxAgeDays = 13 },
-    daily = { id = "daily", label = "日榜", prevDelta = Time.DAY, onChart = "daily", maxAgeDays = 12 },
-    weekly = { id = "weekly", label = "周榜", prevDelta = 7 * Time.DAY, onChart = "weekly", maxAgeDays = 7 },
+    realtime = { id = "realtime", label = "实时", prevDelta = Time.HOUR, onChart = "realtime" },
+    daily = { id = "daily", label = "日榜", prevDelta = Time.DAY, onChart = "daily" },
+    weekly = { id = "weekly", label = "周榜", prevDelta = 7 * Time.DAY, onChart = "weekly" },
 }
 
 --- 实时榜出榜缓冲：回归结束后仍保留 48h
@@ -53,35 +70,54 @@ local function ReleaseEndedAt(release)
         or release.windowEndsAt or 0
 end
 
--- ===== 我方作品入榜 / 出榜判定 =====
+--- 某作品在「指定时刻 at」的有效状态（用于历史榜/prev 榜回溯，避免用当前 state 穿越判定）：
+---   nil        — at 时刻尚未公开（不计入该时刻榜单）
+---   "published"— at 时刻处于回归期
+---   "ended"    — at 时刻已结束（仅当作品最终 ended 且 at >= 结束时刻）
+--- 依据：公开/结束时间单调，可从最终状态 + 时间戳还原任一历史时刻的在榜身份。
+---@return string? state "published" | "ended" | nil
+local function EffectiveState(release, at)
+    if not release then return nil end
+    local publishedAt = release.publishedAt
+    if not publishedAt or at < publishedAt then return nil end
+    if release.state == "ended" and at >= ReleaseEndedAt(release) then
+        return "ended"
+    end
+    return "published"
+end
 
-local function OnRealtime(release, now)
-    if release.state == "published" then return true end
-    if release.state == "ended" then
-        return (now - ReleaseEndedAt(release)) < REALTIME_GRACE
+-- ===== 我方作品入榜 / 出榜判定（均按统计时刻 at 的有效状态，支持 prev 榜回溯） =====
+
+local function OnRealtime(release, at)
+    local state = EffectiveState(release, at)
+    if state == "published" then return true end
+    if state == "ended" then
+        return (at - ReleaseEndedAt(release)) < REALTIME_GRACE
     end
     return false
 end
 
 -- 日榜（近 24 小时 / 最近一天）：回归中即在榜；结束后当天出榜
-local function OnDaily(release, now)
-    if release.state == "published" then return true end
-    if release.state == "ended" then
-        return Time.DayKey(now) == Time.DayKey(ReleaseEndedAt(release))
+local function OnDaily(release, at)
+    local state = EffectiveState(release, at)
+    if state == "published" then return true end
+    if state == "ended" then
+        return Time.DayKey(at) == Time.DayKey(ReleaseEndedAt(release))
     end
     return false
 end
 
--- 周榜反映近 7 日（滚动窗口，含当日）
-local function OnWeekly(release, now)
-    if not release or not release.publishedAt then return false end
-    local windowStart = now - 7 * Time.DAY
-    if release.publishedAt < windowStart then return false end
-    if release.state == "published" then return true end
-    if release.state == "ended" then
-        return ReleaseEndedAt(release) >= windowStart
+-- 周榜反映近 7 日（滚动窗口，含当日）：公开与结束都须在窗口内
+local function OnWeekly(release, at)
+    local state = EffectiveState(release, at)
+    if not state then return false end
+    local windowStart = at - 7 * Time.DAY
+    if not (release.publishedAt and release.publishedAt >= windowStart) then
+        return false
     end
-    return false
+    if state == "published" then return true end
+    -- ended：结束时间在近 7 日内才有累计留在周榜
+    return ReleaseEndedAt(release) >= windowStart
 end
 
 local ON_CHART = {
@@ -97,11 +133,13 @@ local function BaseStreams(song)
     return 4000 + (song and song.quality or 60) * 450
 end
 
---- 回归周期曲线：公开即冲榜（新曲保护加成，粉丝刷榜 + 平台新歌保护），
---- 玩家侧保护力度高于 NPC 池，保证新回归能稳定入榜；2 天内爬坡至峰值，第 3-9 天高位，第 9 天后缓降
+--- 回归周期曲线：公开即冲榜（新曲保护加成，粉丝刷榜 + 平台新歌保护）；
+--- 2 天内爬坡至峰值，第 3-9 天高位，第 9 天后缓降。
+--- 曲线按「统计时刻 at 的有效状态」取分支：回溯周榜/prev 榜的历史日时，
+--- ended 作品在结束前仍走爬坡/高位分支，结束后才走衰减分支。
 local function ComebackMultiplier(release, at)
     local days = math.max(0, (at - (release.publishedAt or 0)) / Time.DAY)
-    if release.state == "published" then
+    if EffectiveState(release, at) == "published" then
         local rise = math.max(0.9, math.min(days / 2, 1))
         local decay = math.max(0.55, 1 - math.max(0, days - 9) * 0.035)
         return rise * decay
@@ -139,6 +177,8 @@ end
 
 --- 日榜口径（近 24 小时 / 最近一天）：与实时同源，取当前日播放热度（无滞后）
 --- 周榜口径：近 7 日滚动累计（今日当前时刻 + 前 6 天各自全天）
+--- 注：历史日的粉丝基数/销量乘区取当前值（曲线分支已按时刻还原）；
+--- 销量随回归推进单调增长，该近似只会轻微高估 ended 前老作品的周榜历史日。
 local function RollingWeekStreams(sim, release, at)
     local total = DailyStreams(sim, release, at)
     local todayStart = Time.DayStart(at)
@@ -180,21 +220,13 @@ end
 
 -- ===== 榜单构建 =====
 
---- 构建单平台单时间维榜单
----@param platform table 平台定义
----@param timeId string 时间维度（realtime/daily/weekly）
----@param at number 统计时刻
-local function BuildBoard(sim, platform, timeId, at)
+--- 收集指定平台 × 时间维 × 时刻的全量在榜条目（仅真实数据：我方作品，无 NPC 假作品）
+local function CollectEntries(sim, platform, timeId, at)
     local state = sim.state
-
     local timeDef = CHART_TIMES[timeId] or CHART_TIMES.realtime
     local onChart = ON_CHART[timeDef.onChart or "realtime"]
-    local maxAgeDays = timeDef.maxAgeDays or 13
 
     local entries = {}
-    local prevEntries = {}
-
-    -- 我方作品（真实玩家作品，无 NPC 假作品池）
     for _, release in pairs(state.releases or {}) do
         if onChart(release, at) then
             local group = state.groups[release.groupId]
@@ -204,36 +236,41 @@ local function BuildBoard(sim, platform, timeId, at)
                 artist = (group and group.name) or state.name,
                 company = state.name,
                 streams = PlatformStreams(sim, release, platform, at, timeId),
-                isNew = release.state == "published"
+                -- NEW：公开 24h 内（按统计时刻的有效状态，prev 榜回溯同样成立）
+                isNew = EffectiveState(release, at) == "published"
                     and (at - (release.publishedAt or 0)) < Time.DAY,
                 me = true,
                 releaseId = release.id,
             })
         end
     end
+    return entries
+end
 
-    -- 上一统计时刻的榜单（用于名次变化）
-    local prevAt = at - timeDef.prevDelta
-    for _, release in pairs(state.releases or {}) do
-        if onChart(release, prevAt) then
-            table.insert(prevEntries, {
-                key = "release_" .. tostring(release.id),
-                streams = PlatformStreams(sim, release, platform, prevAt, timeId),
-            })
-        end
+--- 榜单排序：播放量降序，同量按作品名/键稳定排序（榜单名次与音源分名次同口径）
+local function CompareEntries(a, b)
+    if a.streams == b.streams then
+        if a.title == b.title then return tostring(a.key) < tostring(b.key) end
+        return tostring(a.title) < tostring(b.title)
     end
-    table.sort(prevEntries, function(a, b)
-        if a.streams == b.streams then return tostring(a.key) < tostring(b.key) end
-        return a.streams > b.streams
-    end)
+    return a.streams > b.streams
+end
+
+--- 构建单平台单时间维榜单
+---@param platform table 平台定义
+---@param timeId string 时间维度（realtime/daily/weekly）
+---@param at number 统计时刻
+local function BuildBoard(sim, platform, timeId, at)
+    local timeDef = CHART_TIMES[timeId] or CHART_TIMES.realtime
+
+    -- 当前榜单 + 上一统计时刻榜单（用于名次变化 ▲▼ / NEW）
+    local entries = CollectEntries(sim, platform, timeId, at)
+    local prevEntries = CollectEntries(sim, platform, timeId, at - timeDef.prevDelta)
+    table.sort(prevEntries, CompareEntries)
     local prevRank = {}
     for i, e in ipairs(prevEntries) do prevRank[e.key] = i end
 
-    -- 当前榜单排序 + 名次变化
-    table.sort(entries, function(a, b)
-        if a.streams == b.streams then return tostring(a.title) < tostring(b.title) end
-        return a.streams > b.streams
-    end)
+    table.sort(entries, CompareEntries)
     for i, e in ipairs(entries) do
         e.rank = i
         local p = prevRank[e.key]
@@ -263,7 +300,7 @@ end
 
 -- ===== 音源分（供舞台结算） =====
 
---- 音源分名次折算：第 1 名 100 分，第 100 名 5 分（参考音乐银行名次奖励制，线性衰减）
+--- 音源分名次折算：第 1 名 100 分，第 100 名 5 分（参考音源银行名次奖励制，线性衰减）
 local function RankScore(rank)
     if not rank or rank < 1 or rank > 100 then return 0 end
     return 100 - (rank - 1) * 95 / 99
@@ -271,23 +308,11 @@ end
 
 --- 作品在指定平台 × 时间维榜的名次（与榜单同口径排序）
 local function ChartRankOf(sim, releaseId, platform, at, timeId)
-    local state = sim.state
-
-    local timeDef = CHART_TIMES[timeId or "realtime"]
-    local onChart = ON_CHART[timeDef.onChart or "realtime"]
-    local maxAgeDays = timeDef.maxAgeDays or 13
     local myKey = "release_" .. tostring(releaseId)
-    local list = {}
-    for _, release in pairs(state.releases or {}) do
-        if onChart(release, at) then
-            table.insert(list, {
-                key = "release_" .. tostring(release.id),
-                streams = PlatformStreams(sim, release, platform, at, timeId),
-            })
-        end
-    end
-    table.sort(list, function(a, b) return a.streams > b.streams end)
-    for i, item in ipairs(list) do
+    -- 与榜单同口径：全量在榜条目（我方 + NPC）排序后取名次
+    local entries = CollectEntries(sim, platform, timeId or "realtime", at)
+    table.sort(entries, CompareEntries)
+    for i, item in ipairs(entries) do
         if item.key == myKey then return i end
     end
     return nil
@@ -312,17 +337,14 @@ end
 --- 各舞台主打不同的平台 + 时间榜时用此口径（Mellow/Genius/Buzz × 实时/日榜/周榜）。
 function MusicChartService.PlatformRankScore(sim, releaseId, platformId, timeId)
     local now = sim.state.now
-    for _, platform in ipairs(PLATFORMS) do
-        if platform.id == platformId then
-            local rank = ChartRankOf(sim, releaseId, platform, now, timeId)
-            return RankScore(rank or 0)
-        end
-    end
-    return 0
+    local platform = PlatformDef(platformId)
+    if not platform then return 0 end
+    local rank = ChartRankOf(sim, releaseId, platform, now, timeId)
+    return RankScore(rank or 0)
 end
 
 --- 公司概况报告用：指定时刻日榜我方作品最高名次摘要（每平台一条）。
---- 只统计该时刻「已公开」的作品（昨日未公开的新作不计入昨日榜），避免新作“穿越上榜”。
+--- 未公开作品由入榜判定（EffectiveState）自动排除，不会「穿越上榜」。
 ---@param at number 统计时刻（默认当前时刻）
 function MusicChartService.GetDailySummary(sim, at)
     local result = {}
@@ -333,17 +355,7 @@ function MusicChartService.GetDailySummary(sim, at)
         local best
         for _, entry in ipairs(board) do
             if entry.me == true and entry.rank and entry.rank <= 100 then
-                if entry.releaseId then
-                    local release = sim.state.releases[entry.releaseId]
-                    -- 昨日尚未公开的作品不计入昨日榜
-                    if release and (release.publishedAt or 0) > at then
-                        -- skip
-                    else
-                        if not best or entry.rank < best.rank then best = entry end
-                    end
-                else
-                    if not best or entry.rank < best.rank then best = entry end
-                end
+                if not best or entry.rank < best.rank then best = entry end
             end
         end
         result[platform.id] = best and {
@@ -354,6 +366,38 @@ function MusicChartService.GetDailySummary(sim, at)
         } or nil
     end
     return result
+end
+
+--- 音源收入日结算：按各作品当前日播放量变现（千次播放 pricePerThousand 元）。
+--- 播放量模型 DailyStreams 已吃路人粉乘数（fanMul）——粉丝越多播放越高，音源收入越高；
+--- 老歌下榜后播放归零，音源收入随之自然停止，无需按发行状态过滤。
+--- 累计音源收入记在 release.promo.sales.streamRevenue（回归档案可追溯）。
+---@return number total 今日音源总收入（已含福利资金加成，取整入账）
+function MusicChartService.SettleDailyRevenue(sim)
+    local state = sim.state
+    local cfg = Catalogs.STREAM_REVENUE or {}
+    local pricePerK = tonumber(cfg.pricePerThousand) or 0
+    if pricePerK <= 0 then return 0 end
+    local now = state.now
+    local WelfareService = require("IdolCompany.Domain.WelfareService")
+    local total = 0
+    for _, release in pairs(state.releases or {}) do
+        if release.publishedAt then
+            local streams = DailyStreams(sim, release, now)
+            if streams > 0 then
+                -- 单作品先取整再累积：总量与 release 记录严格一致，避免存档浮点漂移
+                local revenue = MathUtil.Round(WelfareService.ApplyCashGain(sim, streams / 1000 * pricePerK))
+                release.promo = release.promo or {}
+                release.promo.sales = release.promo.sales or { units = 0, revenue = 0 }
+                release.promo.sales.streamRevenue = (release.promo.sales.streamRevenue or 0) + revenue
+                total = total + revenue
+            end
+        end
+    end
+    if total > 0 then
+        state.resources.cash = state.resources.cash + total
+    end
+    return total
 end
 
 return MusicChartService

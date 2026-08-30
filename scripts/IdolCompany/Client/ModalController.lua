@@ -56,6 +56,29 @@ function ModalController:AddContent(config)
     if config.footer then self.modal:SetFooter(config.footer(function() self:Close() end)) end
 end
 
+-- 最小高度锚定：modalMinHeightRatio = 0.28 表示弹窗总高度至少为屏高的 28%。
+-- 与 ApplyPortraitFit 完全同源的测量钩子机制（试镜选择/奖项殿堂弹窗已验证生效）：
+-- 每帧渲染都经 self:CalculateContentHeight 取内容高，这里包一层下限。
+-- 与 portrait fit 的区别：不改宽度、不接管 Render，内容自然高度超过锚定值时按自然高度展示。
+function ModalController:ApplyMinHeight(config)
+    local ratio = tonumber(config.modalMinHeightRatio)
+    if not ratio or ratio <= 0 then return end
+    local UI = self.deps.UI
+    local screenH = (UI.GetHeight and UI.GetHeight()) or 800
+    local minHeight = math.floor(screenH * ratio)
+    local originalMeasure = self.modal.CalculateContentHeight
+    self.modal.CalculateContentHeight = function(modal, availableWidth)
+        local measured = originalMeasure(modal, availableWidth) or 0
+        local headerHeight = modal.props.headerHeight or 56
+        local cp = modal.props.contentPadding or 16
+        local pad = type(cp) == "table" and ((cp[1] or 0) + (cp[3] or 0)) or (cp * 2)
+        -- footer 框架估算 80（UI_Footer 按钮 44 + 上下 padding + Modal 页脚留底），与 ApplyPortraitFit 口径一致
+        local footerPad = modal.footerWidget_ and 80 or 0
+        local chrome = (modal.title_ and headerHeight or 0) + pad + footerPad
+        return math.max(measured, minHeight - chrome)
+    end
+end
+
 function ModalController:ApplyPortraitFit(config)
     if config.modalFit ~= "portrait" then return end
     local UI = self.deps.UI
@@ -134,6 +157,7 @@ function ModalController:Open(config)
         end,
     }
     self:AddContent(config)
+    self:ApplyMinHeight(config)
     self:ApplyPortraitFit(config)
     self.modal:Open()
     self.modal.animProgress_ = 1

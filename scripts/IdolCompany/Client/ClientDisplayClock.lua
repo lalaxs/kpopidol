@@ -1,3 +1,5 @@
+local Time = require("IdolCompany.Core.Time")
+
 local ClientDisplayClock = {}
 ClientDisplayClock.__index = ClientDisplayClock
 
@@ -22,7 +24,8 @@ end
 function ClientDisplayClock:GetNow()
     local simulation = self.deps.GetSimulation()
     if self.serverNowBase and self.stateNowBase then
-        local elapsed = os.time() - self.serverNowBase
+        -- 用权威时间源（common.get_server_time）计算偏移，避免设备时钟不准/被改导致显示错误
+        local elapsed = Time.RealNow() - self.serverNowBase
         if elapsed >= 0 and elapsed <= self.deps.OfflineCap then
             local speed = tonumber(simulation.state.debugSpeed) or 1
             return self.stateNowBase + elapsed * speed

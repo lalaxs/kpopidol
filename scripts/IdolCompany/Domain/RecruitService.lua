@@ -178,8 +178,9 @@ function RecruitService.FireTrainee(sim, payload)
         local group = sim.state.groups[idol.groupId]
         if group and group.currentReleaseId then
             local rel = sim.state.releases[group.currentReleaseId]
-            if rel and (rel.state == "preparing" or rel.state == "published") then
-                return Shared.Fail("进行中的发行计划期间不可解雇")
+            -- 回归周期（筹备/回归中/结算未归档）内团内成员不可解雇，等价于踢出组合
+            if rel and (rel.state == "preparing" or rel.state == "published" or rel.state == "ended") then
+                return Shared.Fail("回归期间禁止解雇团内成员，请等回归归档后再操作")
             end
         end
         if group then

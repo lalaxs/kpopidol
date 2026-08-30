@@ -199,6 +199,15 @@ local function SongStateLabel(sim, song)
     return song.state or ""
 end
 
+-- 曲库卡片状态：录音在专辑流程内进行（组盘 → 制作室录音棚），曲库单曲不展示录音相关状态。
+-- 录音中（旧档遗留）按「制作中」处理，避免出现曲库内无法执行的录音语义。
+local function LibrarySongStateLabel(song)
+    if not song then return "" end
+    if song.state == "producing" or song.state == "recording" then return "制作中" end
+    if song.state == "library_idle" then return "可入盘" end
+    return "待组盘"
+end
+
 local function SongLibraryTagChips(UI, COLORS, song)
     local chips = {}
     for _, axis in ipairs({ "genre", "theme", "mood", "texture" }) do
@@ -540,6 +549,13 @@ function M2Pages.OpenSongDetail(ctx, songId)
                     },
                     UI.Panel { height = 12 },
                     (function()
+                        if song.state == "recording" and song.recordEndsAt then
+                            local remain = math.max(0, song.recordEndsAt - sim.state.now)
+                            return UI.Label {
+                                text = "录音中 · 剩余 " .. Time.FormatDuration(remain),
+                                fontSize = 12, fontWeight = "bold", fontColor = COLORS.hero,
+                            }
+                        end
                         if song.mvState == "shooting" then
                             local remain = math.max(0, (song.mvEndsAt or sim.state.now) - sim.state.now)
                             return UI.Label {
@@ -551,23 +567,22 @@ function M2Pages.OpenSongDetail(ctx, songId)
                             return UI.Label { text = "MV 已就绪", fontSize = 12, fontColor = COLORS.mintText }
                         end
                         if Shared.SongIsRecorded and Shared.SongIsRecorded(song) then
-                            -- MV 拍摄费随歌曲+专辑造价波动
-                            local fee = Catalogs.MvFee(song, sim.state)
-                            local hours = (Catalogs.MV and Catalogs.MV.hours) or 6
+                            -- 录音/拍摄都必须在房间安排成员完成，这里只引导去摄影棚，不直接开拍
                             return UI.Button {
-                                text = string.format("拍摄 MV · %s / %s", FormatNumber(fee), Time.FormatHours(hours)),
-                                variant = "primary", height = 40, fontSize = 12,
+                                text = "去摄影棚拍摄 MV",
+                                variant = "secondary", height = 40, fontSize = 12,
                                 onClick = function()
-                                    if submitting then return end
-                                    -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再就地刷新
-                                    submitting = Shared.SubmitCommand(ctx, "StartMusicVideo", { songId = songId }, function(success)
-                                        submitting = false
-                                        if success and ctx.RefreshModal then ctx.RefreshModal() end
-                                    end)
+                                    if ctx.CloseModal then ctx.CloseModal() end
+                                    Shared.ui.studioSubTab = "mv"
+                                    if ctx.SelectPage then ctx.SelectPage("rooms") end
+                                    if ctx.SelectRoom then ctx.SelectRoom("studio") end
+                                    if ctx.SetNotice then
+                                        ctx.SetNotice("已前往「摄影棚」，安排成员后即可拍摄《" .. tostring(song.title or "") .. "》的 MV。")
+                                    end
                                 end,
                             }
                         end
-                        return UI.Label { text = "录音完成后才能拍 MV", fontSize = 11, fontColor = COLORS.caption }
+                        return UI.Label { text = "先在录音棚安排成员完成录音，才能去摄影棚拍 MV", fontSize = 11, fontColor = COLORS.caption }
                     end)(),
                     -- 删除歌曲：仅曲库可见状态可删（未入专辑/发行），制作/录音投入不退还
                     (function()
@@ -1411,7 +1426,7 @@ function M2Pages.BuildProduce(ctx)
                                     maxLines = 1,
                                 },
                                 UI.Label {
-                                    text = SongStateLabel(sim, song),
+                                    text = LibrarySongStateLabel(song),
                                     fontSize = 11,
                                     fontColor = COLORS.caption,
                                     maxLines = 1,

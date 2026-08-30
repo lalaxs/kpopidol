@@ -15,6 +15,10 @@ local PracticeService = {}
 -- 训练收益随机波动：±10%，每次训练结算在区间内浮动（预估显示对应区间）
 local GAIN_VARIANCE = 0.10
 
+-- 训练强度已取消三档设计（轻松/标准/特训），统一按原"标准"档数值结算
+local PRACTICE_GAIN = 1.0
+local PRACTICE_COST = 0.7
+
 local function GainRoll()
     return 1 + (math.random() * 2 - 1) * GAIN_VARIANCE
 end
@@ -304,13 +308,12 @@ local function MatchingTeacherMul(state, room, target)
     return best
 end
 
-local function EstimateIdolGain(idol, intensity, teacherMul, target, startAt)
-    intensity = intensity or Catalogs.INTENSITY.normal
+local function EstimateIdolGain(idol, teacherMul, target, startAt)
     teacherMul = tonumber(teacherMul) or 1
     local mood = idol and idol.condition and tonumber(idol.condition.mood) or 80
     local iq = idol and idol.stats and tonumber(idol.stats.iq) or 50
     -- 心情越高效率越高（统一心情因子）
-    local base = intensity.gain * (ConditionService.MoodEfficiency(mood) + iq / 500) * 1.1 * teacherMul
+    local base = PRACTICE_GAIN * (ConditionService.MoodEfficiency(mood) + iq / 500) * 1.1 * teacherMul
     return base * TraitGainMul(idol, target, startAt)
 end
 
@@ -321,7 +324,6 @@ end
 function PracticeService.EstimateSession(state, payload)
     payload = payload or {}
     local hours = tonumber(payload.hours) or 1
-    local intensity = Catalogs.INTENSITY[payload.intensity or "normal"] or Catalogs.INTENSITY.normal
     local target = Catalogs.PRACTICE_TARGETS[payload.target or "vocal"] or Catalogs.PRACTICE_TARGETS.vocal
     local room = ResolveTrainingRoom(state, payload.roomId or "practice_1")
     local teacherMul = room and MatchingTeacherMul(state, room, target) or 1
@@ -343,11 +345,11 @@ function PracticeService.EstimateSession(state, payload)
         moodEffSum = moodEffSum + moodEff
         moodEffCount = moodEffCount + 1
         -- 属性收益按当前心情 + IQ 计算，并带 ±10% 随机波动区间（含天赋收益/损耗）
-        local gainBase = EstimateIdolGain(idol, intensity, teacherMul, target, state.now) * hours * roomMul
+        local gainBase = EstimateIdolGain(idol, teacherMul, target, state.now) * hours * roomMul
         local gainLo = gainBase * (1 - GAIN_VARIANCE)
         local gainHi = gainBase * (1 + GAIN_VARIANCE)
-        local stamina = intensity.stamina * 5 * hours * EstimateCostMul(idol, "staminaCost")
-        local mood = intensity.stamina * 2 * hours * EstimateCostMul(idol, "moodCost")
+        local stamina = PRACTICE_COST * 5 * hours * EstimateCostMul(idol, "staminaCost")
+        local mood = PRACTICE_COST * 2 * hours * EstimateCostMul(idol, "moodCost")
         minGain = minGain and math.min(minGain, gainLo) or gainLo
         maxGain = maxGain and math.max(maxGain, gainHi) or gainHi
         minStamina = minStamina and math.min(minStamina, stamina) or stamina
@@ -356,9 +358,9 @@ function PracticeService.EstimateSession(state, payload)
         maxMood = maxMood and math.max(maxMood, mood) or mood
     end
     if not minGain then
-        local gainBase = EstimateIdolGain(nil, intensity, teacherMul, target, state.now) * hours * roomMul
-        local stamina = intensity.stamina * 5 * hours
-        local mood = intensity.stamina * 2 * hours
+        local gainBase = EstimateIdolGain(nil, teacherMul, target, state.now) * hours * roomMul
+        local stamina = PRACTICE_COST * 5 * hours
+        local mood = PRACTICE_COST * 2 * hours
         minGain, maxGain = gainBase * (1 - GAIN_VARIANCE), gainBase * (1 + GAIN_VARIANCE)
         minStamina, maxStamina = stamina, stamina
         minMood, maxMood = mood, mood
@@ -370,7 +372,6 @@ function PracticeService.EstimateSession(state, payload)
     end
     return {
         hours = hours,
-        intensity = intensity,
         target = target,
         teacherMul = teacherMul,
         roomMul = roomMul,
@@ -396,8 +397,6 @@ function PracticeService.StartPractice(sim, payload)
     if not RoomService.IsHourAllowed(sim.state, room.id, hours) then
         return Shared.Fail("该房间暂不支持 " .. Time.FormatHours(hours) .. " 训练，升级房间可解锁更长时长")
     end
-    local intensity = Catalogs.INTENSITY[payload.intensity or "normal"]
-    if not intensity then return Shared.Fail("未知强度") end
     local target = Catalogs.PRACTICE_TARGETS[payload.target or "vocal"]
     if not target then return Shared.Fail("未知练习目标") end
 
@@ -457,7 +456,6 @@ function PracticeService.StartPractice(sim, payload)
         idolIds = idolIds,
         roomId = roomId,
         target = target.id,
-        intensity = intensity.id,
         startedAt = sim.state.now,
         endsAt = sim.state.now + hours * Time.HOUR,
         -- 原始计划时长与累计加速量：加速不改变总时长，进度按已消耗+加速量计算
@@ -478,8 +476,8 @@ function PracticeService.StartPractice(sim, payload)
         end
     end
     local verb = isLesson and "上课" or "练习"
-    Shared.PushNotice(sim.state, string.format("已安排%s：%s · %s · %s · %d 人%s",
-        verb, target.label, intensity.label, Time.FormatHours(hours), #idolIds, teacherMul > 1 and " · 有老师加成" or ""))
+    Shared.PushNotice(sim.state, string.format("已安排%s：%s · %s · %d 人%s",
+        verb, target.label, Time.FormatHours(hours), #idolIds, teacherMul > 1 and " · 有老师加成" or ""))
     print(string.format("[ROOM] 开始%s room=%s target=%s hours=%.4g people=%d teacherMul=%.2f",
         verb, roomId, target.id, hours, #idolIds, teacherMul))
     sim:_SyncLegacyViews()
@@ -723,7 +721,6 @@ function PracticeService.AdvanceSchedules(sim, dt)
         if schedule.kind == "activity" then
             table.insert(remain, schedule)
         elseif schedule.kind == "practice" and schedule.endsAt > state.now - dt then
-            local intensity = Catalogs.INTENSITY[schedule.intensity] or Catalogs.INTENSITY.normal
             local target = Catalogs.PRACTICE_TARGETS[schedule.target] or Catalogs.PRACTICE_TARGETS.vocal
             local release = schedule.releaseId and state.releases[schedule.releaseId] or nil
             local teacherMul = tonumber(schedule.teacherMul) or 1
@@ -731,14 +728,14 @@ function PracticeService.AdvanceSchedules(sim, dt)
             for _, idolId in ipairs(schedule.idolIds or {}) do
                 local idol = state.idols[idolId]
                 if idol and not (idol.condition.injuryUntil and state.now < idol.condition.injuryUntil) then
-                    local gain = intensity.gain * (ConditionService.MoodEfficiency(idol.condition.mood) + idol.stats.iq / 500) * 1.1 * teacherMul * roomMul * TraitGainMul(idol, target, schedule.startedAt) * GainRoll()
+                    local gain = PRACTICE_GAIN * (ConditionService.MoodEfficiency(idol.condition.mood) + idol.stats.iq / 500) * 1.1 * teacherMul * roomMul * TraitGainMul(idol, target, schedule.startedAt) * GainRoll()
                     idol.stats[target.stat] = MathUtil.Clamp((idol.stats[target.stat] or 50) + gain * hours, 1, Schema.StatCap(idol, target.stat))
                     if schedule.prep and release and release.state == "preparing" and target.prep then
                         release.prep[target.prep] = MathUtil.Clamp((release.prep[target.prep] or 0) + gain * 1.8 * hours, 0, 100)
                     end
                     -- 天赋：练习体力/心情损耗（弱不禁风 +30%、皮实耐造 -15% 等）
-                    idol.condition.stamina = MathUtil.Clamp(idol.condition.stamina - intensity.stamina * 5 * hours * Shared.TraitMul(idol.traits, "staminaCost"), 0, 100)
-                    idol.condition.mood = MathUtil.Clamp(idol.condition.mood - intensity.stamina * 2 * hours * Shared.TraitMul(idol.traits, "moodCost"), 0, 100)
+                    idol.condition.stamina = MathUtil.Clamp(idol.condition.stamina - PRACTICE_COST * 5 * hours * Shared.TraitMul(idol.traits, "staminaCost"), 0, 100)
+                    idol.condition.mood = MathUtil.Clamp(idol.condition.mood - PRACTICE_COST * 2 * hours * Shared.TraitMul(idol.traits, "moodCost"), 0, 100)
                     idol.status = "training"
                     idol.roomId = schedule.roomId or "practice_1"
                     -- 设计规则：体力耗尽不强制中断（健康流失由 ConditionService 结算惩罚）
@@ -797,7 +794,6 @@ local function SettleOneSchedule(sim, schedule)
     local hours = math.max(0, (endsAt - now) / Time.HOUR)
     local RoomService = require("IdolCompany.Domain.RoomService")
     if schedule.kind == "practice" then
-        local intensity = Catalogs.INTENSITY[schedule.intensity] or Catalogs.INTENSITY.normal
         local target = Catalogs.PRACTICE_TARGETS[schedule.target] or Catalogs.PRACTICE_TARGETS.vocal
         local release = schedule.releaseId and state.releases[schedule.releaseId] or nil
         local teacherMul = tonumber(schedule.teacherMul) or 1
@@ -805,14 +801,14 @@ local function SettleOneSchedule(sim, schedule)
         for _, idolId in ipairs(schedule.idolIds or {}) do
             local idol = state.idols[idolId]
             if idol then
-                local gain = intensity.gain * (ConditionService.MoodEfficiency(idol.condition.mood) + idol.stats.iq / 500) * 1.1 * teacherMul * roomMul * TraitGainMul(idol, target, schedule.startedAt) * GainRoll()
+                local gain = PRACTICE_GAIN * (ConditionService.MoodEfficiency(idol.condition.mood) + idol.stats.iq / 500) * 1.1 * teacherMul * roomMul * TraitGainMul(idol, target, schedule.startedAt) * GainRoll()
                 idol.stats[target.stat] = MathUtil.Clamp((idol.stats[target.stat] or 50) + gain * hours, 1, Schema.StatCap(idol, target.stat))
                 if schedule.prep and release and release.state == "preparing" and target.prep then
                     release.prep[target.prep] = MathUtil.Clamp((release.prep[target.prep] or 0) + gain * 1.8 * hours, 0, 100)
                 end
                 -- 天赋：练习体力/心情损耗（弱不禁风 +30%、皮实耐造 -15% 等）
-                idol.condition.stamina = MathUtil.Clamp(idol.condition.stamina - intensity.stamina * 5 * hours * Shared.TraitMul(idol.traits, "staminaCost"), 0, 100)
-                idol.condition.mood = MathUtil.Clamp(idol.condition.mood - intensity.stamina * 2 * hours * Shared.TraitMul(idol.traits, "moodCost"), 0, 100)
+                idol.condition.stamina = MathUtil.Clamp(idol.condition.stamina - PRACTICE_COST * 5 * hours * Shared.TraitMul(idol.traits, "staminaCost"), 0, 100)
+                idol.condition.mood = MathUtil.Clamp(idol.condition.mood - PRACTICE_COST * 2 * hours * Shared.TraitMul(idol.traits, "moodCost"), 0, 100)
             end
         end
     elseif schedule.kind == "rest" then

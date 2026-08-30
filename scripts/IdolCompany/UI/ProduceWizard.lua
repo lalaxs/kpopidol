@@ -63,8 +63,19 @@ local function ModalScreenHeight()
 end
 
 -- 介于半屏与铺满之间：比当前高一截，但不顶到标题栏。
+-- 仅用于「选择制作人/创作者」子弹窗（md 尺寸）。
 local function ModalBodyHeight()
     return math.max(380, math.min(560, math.floor(ModalScreenHeight() * 0.64)))
+end
+
+-- 制作向导滚动区可视高度：fullscreen 弹窗壳上限为 90% 屏高，
+-- 从中扣除标题栏(48)/页脚(64)/内容内边距(18)/步骤头+摘要条+间距(~152)。
+-- 直接用满 90% 上限（此前额外压低 20%，导致第 3 步曲名区被裁进滚动区）。
+local WIZARD_VIEWPORT_CHROME = 282
+
+local function WizardViewportHeight()
+    local fill = math.floor(ModalScreenHeight() * 0.9) - WIZARD_VIEWPORT_CHROME
+    return math.max(300, math.min(940, fill))
 end
 
 -- 当前向导的滚动区域实例，用于点击词条刷新内容后恢复滚动位置
@@ -164,7 +175,14 @@ end
 local function EnsureDefaults(sim)
     local tags = sim.state.tags or {}
     ui.prodStep = ui.prodStep or 1
-    ui.prodTier = ui.prodTier or 5
+    -- 默认基础企划（T2）：高级制作应是玩家显式选择，而非默认体验（默认 T5 会让开局随手做歌就到 C）
+    ui.prodTier = ui.prodTier or 2
+    -- T5/T6 按公司等级解锁：会话内残留的选中档位若已被锁，回退基础档
+    local curCompanyLevel = sim.state.company and sim.state.company.level or 1
+    local curTierDef = Catalogs.PRODUCTION_TIERS[ui.prodTier]
+    if curTierDef and (curTierDef.unlockLevel or 1) > curCompanyLevel then
+        ui.prodTier = 2
+    end
     ui.prodPreset = ui.prodPreset or "genre"
     ui.prodComposerKind = ui.prodComposerKind or "staff"
     ui.prodLyricistKind = ui.prodLyricistKind or "staff"
@@ -904,7 +922,31 @@ local function BuildStepCrew(UI, COLORS, sim, ctx)
     local lyricist = ui.prodLyricistKind == "idol"
         and sim.state.idols[ui.prodLyricistId]
         or sim.state.staff[ui.prodLyricistId]
-    return {
+
+    -- 班底点评：选中班底对当前词条组合的搭配反馈。
+    -- 单张底图卡承载全部条目；语气即信号（涌现=效果很好/未命中=一般般吧/打架=不太对劲）。
+    -- 随向导在数据（座位/词条）变化时重建，无定时刷新；未选座位不显示。
+    local commentRows = {}
+    local function addCommentRow(person, job, staffStyle)
+        if not person then return end
+        local line = Catalogs.CrewSeatComment(job, staffStyle,
+            ui.prodGenreId, ui.prodThemeId, ui.prodMoodId, ui.prodTextureId, person.id)
+        if not line then return end
+        table.insert(commentRows, UI.Panel {
+            flexDirection = "row",
+            gap = 4,
+            alignItems = "flex-start",
+            children = {
+                UI.Label { text = person.name, fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, flexShrink = 0, maxLines = 1 },
+                UI.Label { text = "：" .. line, fontSize = 13, fontColor = COLORS.text, whiteSpace = "normal", flexGrow = 1 },
+            },
+        })
+    end
+    addCommentRow(producer, "producer", producer and producer.style or nil)
+    addCommentRow(composer, "composer", (composer and ui.prodComposerKind ~= "idol") and composer.style or nil)
+    addCommentRow(lyricist, "lyricist", (lyricist and ui.prodLyricistKind ~= "idol") and lyricist.style or nil)
+
+    local kids = {
         UI.Panel {
             flexDirection = "row",
             alignItems = "center",
@@ -948,6 +990,21 @@ local function BuildStepCrew(UI, COLORS, sim, ctx)
             },
         },
     }
+    if #commentRows > 0 then
+        kids[#kids + 1] = UI.Label { text = "班底点评", fontSize = 16, fontWeight = "bold", fontColor = COLORS.text }
+        kids[#kids + 1] = UI.Panel {
+            width = "100%",
+            flexDirection = "column",
+            padding = 12,
+            gap = 8,
+            borderRadius = 16,
+            backgroundColor = COLORS.surface,
+            borderColor = COLORS.line,
+            borderWidth = 1,
+            children = commentRows,
+        }
+    end
+    return kids
 end
 
 local function PaintPreset(btn, selected, COLORS)
@@ -1019,11 +1076,13 @@ local function BuildStepProduce(UI, COLORS, sim, ctx)
         end
     end
     local cards = {}
+    local companyLevel = sim.state.company and sim.state.company.level or 1
     for _, def in ipairs(Catalogs.PRODUCTION_TIERS) do
+        local locked = (def.unlockLevel or 1) > companyLevel
         local card = UI.Panel {
             width = "31%",
-            minHeight = 86,
-            padding = 10,
+            minHeight = 70,
+            padding = 8,
             gap = 2,
             alignItems = "center",
             justifyContent = "center",
@@ -1032,12 +1091,21 @@ local function BuildStepProduce(UI, COLORS, sim, ctx)
             borderColor = ui.prodTier == def.tier and COLORS.primary or COLORS.line,
             borderWidth = ui.prodTier == def.tier and 2 or 1,
             onClick = function()
+                if locked then
+                    if ctx.SetNotice then
+                        ctx.SetNotice(string.format("「%s」需公司等级 Lv.%d（当前 Lv.%d）",
+                            def.name, def.unlockLevel, companyLevel))
+                    end
+                    return
+                end
                 applyTier(def.tier)
             end,
             children = {
                 UI.Label { text = "Lv." .. tostring(def.tier), fontSize = 10, fontColor = COLORS.caption },
-                UI.Label { text = def.name, fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, textAlign = "center" },
-                UI.Label { text = "¥" .. FormatNumber(def.fee), fontSize = 12, fontColor = COLORS.primaryPressed },
+                UI.Label { text = def.name, fontSize = 13, fontWeight = "bold", fontColor = locked and COLORS.caption or COLORS.text, textAlign = "center" },
+                locked
+                    and UI.Label { text = "公司 Lv." .. tostring(def.unlockLevel) .. " 解锁", fontSize = 10, fontColor = COLORS.caption }
+                    or UI.Label { text = "¥" .. FormatNumber(def.fee), fontSize = 12, fontColor = COLORS.primaryPressed },
             },
         }
         table.insert(tierCards, { tier = def.tier, card = card })
@@ -1063,21 +1131,25 @@ local function BuildStepProduce(UI, COLORS, sim, ctx)
         table.insert(body, row)
     end
     table.insert(body, UI.Panel {
-        padding = 12,
-        gap = 4,
+        padding = 10,
+        gap = 3,
         borderRadius = 14,
         backgroundColor = { 248, 244, 248, 255 },
-        children = { descTitle, descBody },
+        children = {
+            descTitle,
+            descBody,
+            UI.Panel { flexDirection = "row", children = { feeLabel, hourLabel } },
+        },
     })
-    table.insert(body, UI.Label { text = "曲名", fontSize = 14, fontWeight = "bold", fontColor = COLORS.text })
     table.insert(body, UI.Panel {
         flexDirection = "row",
         alignItems = "center",
         gap = 8,
         children = {
+            UI.Label { text = "曲名", fontSize = 14, fontWeight = "bold", fontColor = COLORS.text },
             UI.Panel {
                 flexGrow = 1,
-                height = 44,
+                height = 40,
                 padding = { 0, 12 },
                 justifyContent = "center",
                 borderRadius = 14,
@@ -1088,7 +1160,7 @@ local function BuildStepProduce(UI, COLORS, sim, ctx)
                 text = "随机",
                 variant = "secondary",
                 width = 72,
-                height = 44,
+                height = 40,
                 fontSize = 12,
                 borderRadius = 14,
                 onClick = function()
@@ -1097,10 +1169,6 @@ local function BuildStepProduce(UI, COLORS, sim, ctx)
                 end,
             },
         },
-    })
-    table.insert(body, UI.Panel {
-        flexDirection = "row",
-        children = { feeLabel, hourLabel },
     })
     return body
 end
@@ -1142,7 +1210,7 @@ function Wizard.Open(ctx)
                     whiteSpace = "normal",
                 })
             end
-            local viewport = math.max(280, ModalBodyHeight() - 118)
+            local viewport = WizardViewportHeight()
             print("[PRODUCE] wizard viewport", viewport, "step", ui.prodStep)
             local scroll = EnableDragScroll(UI.ScrollView {
                 height = viewport,
@@ -1152,7 +1220,7 @@ function Wizard.Open(ctx)
                 scrollX = false,
                 showScrollbar = true,
                 bounces = true,
-                gap = 10,
+                gap = 8,
                 padding = { 0, 0, 16, 0 },
                 children = stepKids,
             })

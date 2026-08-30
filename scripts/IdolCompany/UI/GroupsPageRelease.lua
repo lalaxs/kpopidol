@@ -22,7 +22,6 @@ local ReleaseStatusChip = Shared.ReleaseStatusChip
 -- 由 GroupsPage 注入的共享组件
 local ActivityProgressRow = deps.ActivityProgressRow
 local ChecklistNotice = deps.ChecklistNotice
-local CompactAction = deps.CompactAction
 local Confirm = deps.Confirm
 local MvProgressValue = deps.MvProgressValue
 local MvReadyLabel = deps.MvReadyLabel
@@ -32,66 +31,12 @@ local RecordedLabel = deps.RecordedLabel
 local ReleaseRecordProgress = deps.ReleaseRecordProgress
 local ReleaseSongIds = deps.ReleaseSongIds
 
-function M2Pages.OpenReleaseProgress(ctx, releaseId)
-    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
-    ctx.OpenModal({
-        key = "release_progress",
-        title = "进度",
-        contentPadding = { 14, 16, 24, 16 },
-        body = function()
-            local release = sim.state.releases[releaseId]
-            if not release then
-                return UI.Label { text = "发行计划不存在", fontSize = 12, fontColor = COLORS.coral }
-            end
-            local checklist = Shared.ReleaseChecklist(sim.state, release)
-            local kids = {
-                UI.Label {
-                    text = checklist.ready and "可以公开" or "未齐",
-                    fontSize = 18, fontWeight = "bold",
-                    fontColor = checklist.ready and COLORS.mintText or COLORS.coral,
-                },
-            }
-            for _, item in ipairs(checklist.required or checklist.items or {}) do
-                table.insert(kids, UI.Panel {
-                    flexDirection = "row",
-                    alignItems = "center",
-                    padding = { 10, 12 },
-                    backgroundColor = COLORS.surface,
-                    borderColor = COLORS.line,
-                    borderWidth = 1,
-                    borderRadius = 12,
-                    children = {
-                        UI.Label {
-                            text = item.label,
-                            fontSize = 13, fontWeight = "bold",
-                            fontColor = COLORS.text,
-                            flexGrow = 1,
-                        },
-                        UI.Label {
-                            text = item.ready and "完成" or "未完成",
-                            fontSize = 12, fontWeight = "bold",
-                            fontColor = item.ready and COLORS.mintText or COLORS.coral,
-                        },
-                    },
-                })
-            end
-            table.insert(kids, ActivityProgressRow(UI, COLORS, "演唱训练", checklist.vocal or 0))
-            table.insert(kids, ActivityProgressRow(UI, COLORS, "舞蹈筹备", checklist.dance or 0))
-            table.insert(kids, UI.Panel { height = 28, flexShrink = 0 })
-            return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = kids }
-        end,
-        footer = nil,
-    })
-end
-
 function M2Pages.OpenReleaseSongDetail(ctx, releaseId, songId)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
-    local run = ctx.RunCommand
     ctx.OpenModal({
         key = "release_song_detail",
         title = "曲目",
         body = function()
-            local submitting = false
             local song = sim.state.songs[songId]
             local release = sim.state.releases[releaseId]
             if not song then
@@ -111,6 +56,13 @@ function M2Pages.OpenReleaseSongDetail(ctx, releaseId, songId)
                     fontSize = 12, fontColor = COLORS.caption,
                 },
             }
+            if song.state == "recording" and song.recordEndsAt then
+                local remain = math.max(0, (song.recordEndsAt or sim.state.now) - sim.state.now)
+                table.insert(kids, UI.Label {
+                    text = "录音中 · " .. Time.FormatDuration(remain),
+                    fontSize = 13, fontWeight = "bold", fontColor = COLORS.hero,
+                })
+            end
             if song.mvState == "shooting" then
                 local remain = math.max(0, (song.mvEndsAt or sim.state.now) - sim.state.now)
                 table.insert(kids, UI.Label {
@@ -118,21 +70,28 @@ function M2Pages.OpenReleaseSongDetail(ctx, releaseId, songId)
                     fontSize = 13, fontWeight = "bold", fontColor = COLORS.hero,
                 })
             elseif not Shared.SongHasMv(song) then
-                -- MV 拍摄费随歌曲+专辑造价波动
-                local fee = Catalogs.MvFee(song, sim.state)
-                local hours = (Catalogs.MV and Catalogs.MV.hours) or 6
-                table.insert(kids, CtaButton(UI, string.format("拍摄 MV · %s", FormatNumber(fee)), function()
-                    if submitting then return end
-                    -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再就地刷新
-                    submitting = Shared.SubmitCommand(ctx, "StartMusicVideo", { songId = songId }, function(success)
-                        submitting = false
-                        if success and ctx.RefreshModal then ctx.RefreshModal() end
-                    end)
-                end))
-                table.insert(kids, UI.Label {
-                    text = Time.FormatHours(hours),
-                    fontSize = 11, fontColor = COLORS.caption,
-                })
+                if Shared.SongIsRecorded(song) then
+                    -- 录音/拍摄都必须在房间安排成员完成，这里只做引导，不直接开拍
+                    table.insert(kids, UI.Button {
+                        text = "去摄影棚拍摄 MV",
+                        variant = "secondary",
+                        height = 40, fontSize = 12,
+                        onClick = function()
+                            if ctx.CloseModal then ctx.CloseModal() end
+                            Shared.ui.studioSubTab = "mv"
+                            if ctx.SelectPage then ctx.SelectPage("rooms") end
+                            if ctx.SelectRoom then ctx.SelectRoom("studio") end
+                            if ctx.SetNotice then
+                                ctx.SetNotice("已前往「摄影棚」，安排成员后即可拍摄《" .. tostring(song.title or "") .. "》的 MV。")
+                            end
+                        end,
+                    })
+                else
+                    table.insert(kids, UI.Label {
+                        text = "先在录音棚安排成员完成录音，才能去摄影棚拍 MV",
+                        fontSize = 11, fontColor = COLORS.caption, whiteSpace = "normal",
+                    })
+                end
             end
             return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 10, children = kids }
         end,
@@ -265,10 +224,113 @@ function M2Pages.OpenPublishRelease(ctx, release)
     })
 end
 
+-- 回归档案：本团历次已结算回归的浏览入口（数据一直在 sim.state.releases 的 summary 里，此前无 UI 可看）
+function M2Pages.OpenGroupReleaseArchive(ctx, group)
+    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
+
+    -- portrait fit 固定高弹窗：内容区用 minHeight 撑满，底部自然留白（同奖项殿堂口径）
+    local screenH = (UI.GetHeight and UI.GetHeight()) or 800
+    local bodyMinH = math.max(280, math.floor(screenH * 0.7) - 140)
+
+    ctx.OpenModal({
+        key = "group_release_archive",
+        title = "回归档案",
+        modalFit = "portrait",
+        modalHeightRatio = 0.7,
+        body = function()
+            -- 每次渲染现取现排
+            local list = {}
+            for _, release in pairs(sim.state.releases or {}) do
+                local s = release.summary
+                -- 跳过调试期生成的示例数据（summary.reason = "示例数据"），不展示也不再新增
+                if release.groupId == group.id and release.state == "ended" and s
+                    and s.reason ~= "示例数据" then
+                    table.insert(list, release)
+                end
+            end
+            table.sort(list, function(a, b)
+                local ta = (a.summary and a.summary.endedAt) or a.createdAt or 0
+                local tb = (b.summary and b.summary.endedAt) or b.createdAt or 0
+                if ta == tb then return tostring(a.id) < tostring(b.id) end
+                return ta > tb
+            end)
+
+            local kids = {}
+            if #list == 0 then
+                table.insert(kids, UI.Label {
+                    text = "暂无回归记录",
+                    fontSize = 12, fontColor = COLORS.caption, whiteSpace = "normal",
+                })
+            end
+            -- 效果胶囊：柔粉底圆角，一位金色、正净利薄荷绿（与旧版回归档案同款）
+            local function Pill(text, tint)
+                return UI.Panel {
+                    flexDirection = "row", alignItems = "center",
+                    padding = { 4, 10 },
+                    borderRadius = 999,
+                    backgroundColor = COLORS.chip,
+                    children = {
+                        UI.Label {
+                            text = text,
+                            fontSize = 11, fontWeight = "bold",
+                            fontColor = tint or COLORS.text, maxLines = 1,
+                        },
+                    },
+                }
+            end
+            for _, release in ipairs(list) do
+                local s = release.summary or {}
+                local typeDef = Catalogs.ReleaseType(release.type)
+                local pills = {
+                    Pill("销量 " .. FormatNumber(s.sales or 0)),
+                    Pill("净利 " .. FormatNumber(s.net or 0),
+                        (s.net or 0) >= 0 and COLORS.mintText or COLORS.primaryPressed),
+                }
+                if (s.stageSessions or 0) > 0 then
+                    table.insert(pills, Pill("打歌 " .. tostring(s.stageSessions or 0)))
+                end
+                if (s.stageNumberOnes or 0) > 0 then
+                    table.insert(pills, Pill("一位 " .. tostring(s.stageNumberOnes or 0), COLORS.lemonText))
+                end
+                table.insert(kids, UI.Panel {
+                    padding = 12, gap = 6,
+                    backgroundColor = COLORS.surface,
+                    borderColor = COLORS.line, borderWidth = 1, borderRadius = 12,
+                    onClick = function() M2Pages.OpenSummary(ctx, release) end,
+                    children = {
+                        -- 第一排：专辑名
+                        UI.Label {
+                            text = "《" .. (release.title or "未命名") .. "》",
+                            fontSize = 15, fontWeight = "bold", fontColor = COLORS.text,
+                            maxLines = 1,
+                        },
+                        -- 第二排：类型 · 收入 · 涨粉（正常字号，非小字）
+                        UI.Label {
+                            text = string.format("%s · 收入 %s · 涨粉 %s",
+                                (typeDef and typeDef.label) or release.type or "专辑",
+                                FormatNumber(s.revenue or 0),
+                                FormatNumber(s.fanGain or s.stageFanGain or 0)),
+                            fontSize = 13, fontWeight = "bold", fontColor = COLORS.text,
+                            whiteSpace = "normal",
+                        },
+                        UI.Panel {
+                            flexDirection = "row", flexWrap = "wrap", gap = 6, alignItems = "center",
+                            children = pills,
+                        },
+                    },
+                })
+            end
+            -- 底部留白
+            table.insert(kids, UI.Panel { height = 24, flexShrink = 0 })
+            return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 10, minHeight = bodyMinH, children = kids }
+        end,
+    })
+end
+
 local function ConfirmDisbandGroup(ctx, group)
     local submitting = false
     M2Pages.Confirm(ctx, "解散组合",
-        group.debuted and "已出道解散将扣除费用，且有进行中发行时不可解散。" or "确认解散该组合？成员将变为未入团。",
+        group.debuted and "已出道解散将扣除费用；回归期间（筹备/回归中/结算）不可解散。" or "确认解散该组合？成员将变为未入团；回归期间（筹备/回归中/结算）不可解散。",
         "确认解散", function()
             if submitting then return end
             -- 在线模式：run 返回 true 仅代表已提交，须等真实结果（回调）后再切换视图
@@ -320,6 +382,12 @@ local function BuildStatusBoard(ctx, group)
                 submitting = false
                 if success then
                     if ctx.Rebuild then ctx.Rebuild() end
+                    -- 归档成功后弹出回归结算弹窗回顾本轮成绩（与档案历史回归一致）；
+                    -- 在线模式快照可能尚未送达，archived 标记确保 footer 固定「知道了」
+                    local latest = sim.state.releases[settledRelease.id]
+                    if latest and latest.summary then
+                        M2Pages.OpenSummary(ctx, latest, { archived = true })
+                    end
                 end
             end)
         end))
@@ -334,18 +402,11 @@ local function BuildStatusBoard(ctx, group)
             fontSize = 14, fontWeight = "bold", fontColor = COLORS.hero,
         })
         table.insert(kids, UI.Label {
-            text = string.format("销量 %s · 收入 %s",
+            text = string.format("销量 %s · 收入 %s · 涨粉 %s",
                 FormatNumber((promo.sales and promo.sales.units) or 0),
-                FormatNumber((promo.sales and promo.sales.revenue) or 0)),
+                FormatNumber((promo.sales and promo.sales.revenue) or 0),
+                FormatNumber(promo.fanGain or 0)),
             fontSize = 13, fontColor = COLORS.caption,
-        })
-        -- 舞台轨：节目表结算累计（打歌场次 / 一位 / 热度 / 舞台涨粉）
-        local stage = promo.stage or {}
-        table.insert(kids, UI.Label {
-            text = string.format("舞台轨  打歌 %d · 一位 %d · 热度 %s · 舞台涨粉 %s",
-                stage.sessions or 0, stage.numberOnes or 0,
-                FormatNumber(stage.heat or 0), FormatNumber(stage.fanGain or 0)),
-            fontSize = 11, fontColor = COLORS.mintText, whiteSpace = "normal",
         })
         -- live 中的节目：随机事件横幅（直播现场氛围）
         for _, show in ipairs((promo.shows) or {}) do
@@ -431,7 +492,8 @@ local function BuildStatusBoard(ctx, group)
                 table.insert(trackKids, UI.Panel {
                     flexDirection = "row", alignItems = "center", gap = 6,
                     onClick = function()
-                        M2Pages.OpenReleaseSongDetail(ctx, release.id, entry.id)
+                        -- 点击曲目行（含主打）打开这张专辑的详情
+                        OpenPreparingAlbum(ctx, release)
                     end,
                     children = rowKids,
                 })
@@ -443,18 +505,6 @@ local function BuildStatusBoard(ctx, group)
                 children = trackKids,
             })
         end
-        table.insert(kids, UI.Panel {
-            flexDirection = "row",
-            gap = 8,
-            children = {
-                CompactAction(UI, "专辑", function()
-                    OpenPreparingAlbum(ctx, release)
-                end),
-                CompactAction(UI, "进度", function()
-                    M2Pages.OpenReleaseProgress(ctx, release.id)
-                end),
-            },
-        })
         table.insert(kids, UI.Button {
             text = "公开",
             variant = "primary",
@@ -475,31 +525,21 @@ local function BuildStatusBoard(ctx, group)
             text = "当前状态  " .. (group.debuted and "未回归" or "尚未出道"),
             fontSize = 12, fontWeight = "bold", fontColor = COLORS.primary,
         })
-        if not group.debuted then
-            table.insert(kids, UI.Label {
-                text = "从库存里选一张这个团的专辑，开始出道筹备。",
-                fontSize = 12, fontColor = COLORS.caption, whiteSpace = "normal",
-            })
-            table.insert(kids, CtaButton(UI, "发售专辑", function()
-                OpenPrepareRelease(ctx, group.id)
-            end))
-        else
-            local albums = sim.GetGroupAlbums and sim:GetGroupAlbums(group.id, "library") or {}
-            if #albums > 0 then
-                table.insert(kids, UI.Label {
-                    text = string.format("库存专辑 %d 张，可直接发售回归。", #albums),
-                    fontSize = 12, fontColor = COLORS.caption, whiteSpace = "normal",
-                })
-            else
-                table.insert(kids, UI.Label {
-                    text = "还没有指定给这个团的专辑。",
-                    fontSize = 12, fontColor = COLORS.caption,
-                })
-            end
-            table.insert(kids, CtaButton(UI, "发售专辑", function()
-                OpenPrepareRelease(ctx, group.id)
-            end))
-        end
+        -- 未出道 / 未回归统一提示：引导从库存选专辑开筹备
+        table.insert(kids, UI.Label {
+            text = "从库存中挑选一张专辑开始筹备",
+            fontSize = 12, fontColor = COLORS.caption, whiteSpace = "normal",
+        })
+        -- 发售专辑按钮靠右下角
+        table.insert(kids, UI.Panel {
+            flexDirection = "row",
+            justifyContent = "flex-end",
+            children = {
+                CtaButton(UI, "发售专辑", function()
+                    OpenPrepareRelease(ctx, group.id)
+                end),
+            },
+        })
     end
 
     return UI.Panel {
@@ -517,8 +557,7 @@ M2Pages.GroupsPageRelease = {
     BuildStatusBoard = BuildStatusBoard,
     ConfirmDisbandGroup = ConfirmDisbandGroup,
     OpenPublishRelease = M2Pages.OpenPublishRelease,
-    OpenReleaseProgress = M2Pages.OpenReleaseProgress,
     OpenReleaseTracks = M2Pages.OpenReleaseTracks,
-
+    OpenGroupReleaseArchive = M2Pages.OpenGroupReleaseArchive,
 }
 end

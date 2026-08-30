@@ -56,6 +56,15 @@ function Schema.CreateEmptyState(options)
                 speed_60m = options.speed60m or 0,
             },
         },
+        -- 看广告直通奖励：加速弹窗「看广告立即完成」每日计数（按现实日期重置）
+        adBonus = {
+            speedDay = nil,   -- 最近一次使用的现实日期 YYYY-MM-DD（跨天重置计数）
+            speedCount = 0,   -- 当日已使用「看广告立即完成」次数
+            -- 整容解锁：看广告后可编辑肤色/刘海/后发/眼睛等固定外形（一次性，永久生效）
+            cosmeticUnlocked = false,
+            -- 广告券：奖励型广告播放前可消耗 1 张直接跳过广告获得奖励（福利中心每日/永久奖励获取）
+            adTickets = 0,
+        },
         -- 看广告福利：每日福利（档位领取加速券，按现实日期重置）+ 永久福利（累计节点）
         welfare = {
             dailyDay = nil,       -- 每日福利所在现实日期 YYYY-MM-DD（跨天重置计数/领取）
@@ -117,7 +126,6 @@ function Schema.CreateEmptyState(options)
         },
         audition = nil,
         rankings = {
-            weeklyStage = 0,
             weekKey = Time.WeekKey(now),
         },
         notices = {},

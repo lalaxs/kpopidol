@@ -4,6 +4,7 @@ local MainConstants = require("IdolCompany.UI.MainConstants")
 local DecorService = require("IdolCompany.Domain.DecorService")
 local AvatarPortrait = require("IdolCompany.AvatarPortrait")
 local PlayerProfile = require("IdolCompany.Persistence.PlayerProfile")
+local AdRewards = require("IdolCompany.UI.AdRewards")
 
 local MainModals = {}
 
@@ -300,6 +301,17 @@ local function OpenResourceModal(resourceKey)
         }
     end
 
+    -- 看广告获得资源（激励视频完整观看后由 WatchAdGain* 命令记账；弹窗在播放前已关，结束后按结果重开）
+    -- rewardText 非空时成功后飘字提示具体收益
+    local function SubmitWatchAdGain(command, rewardText, onDone)
+        Shared.SubmitCommand(ctx, command, {}, function(success)
+            if success and rewardText and ctx.SetNotice then
+                ctx.SetNotice(rewardText, "success")
+            end
+            if onDone then onDone(success) end
+        end)
+    end
+
     local footer
     if resourceKey == "starlight" then
         footer = function(close)
@@ -311,6 +323,14 @@ local function OpenResourceModal(resourceKey)
                 local remaining = math.max(0, tonumber(exchange.remaining) or 0)
                 local cash = math.max(0, tonumber(resourcesNow.cash) or 0)
                 local submitting = false
+                local adSubmitting = false
+
+                -- 看广告获得星光：播放前弹窗已由 AdRewards.Play 关闭，结束后统一重开展示新余额
+                local function ReopenResource()
+                    OpenResourceModal(resourceKey)
+                end
+                local adInfo = GetSim().GetAdRewardInfo and GetSim():GetAdRewardInfo() or nil
+                local starGain = adInfo and math.max(1, tonumber(adInfo.starlightGain) or 3) or 3
 
             return UI.Panel {
                 gap = 8,
@@ -342,6 +362,91 @@ local function OpenResourceModal(resourceKey)
                             end)
                         end,
                     },
+                    AdRewards.CtaButton(ctx, {
+                        text = AdRewards.IsBusy() and "广告播放中…" or string.format("看广告 · 星光 +%d", starGain),
+                        variant = "primary",
+                        width = "100%",
+                        height = 44,
+                        fontSize = 14,
+                        borderWidth = 0,
+                        disabled = adSubmitting,
+                        onClick = function()
+                            if adSubmitting then return end
+                            adSubmitting = true
+                            AdRewards.PlayWithTicketCheck({
+                                ctx = ctx,
+                                ticketKind = "starlight",
+                                rewardText = string.format("星光 +%d", starGain),
+                                onTicketUsed = function()
+                                    adSubmitting = false
+                                    if ctx.SetNotice then
+                                        ctx.SetNotice(string.format("广告券奖励：星光 +%d", starGain), "success")
+                                    end
+                                    ReopenResource()
+                                end,
+                                onSuccess = function()
+                                    SubmitWatchAdGain("WatchAdGainStarlight",
+                                        string.format("看广告奖励：星光 +%d", starGain),
+                                        ReopenResource)
+                                end,
+                                onFailure = function()
+                                    adSubmitting = false
+                                    ReopenResource()
+                                end,
+                            })
+                        end,
+                    }),
+                },
+            }
+        end
+    elseif resourceKey == "cash" then
+        -- 资金弹窗：底部「看广告获得资金」直通入口（原弹窗无 footer，补充单一 CTA）
+        footer = function(_close)
+            local info = GetSim().GetAdRewardInfo and GetSim():GetAdRewardInfo() or nil
+            local cashGain = info and math.max(1, tonumber(info.cashGain) or 10000) or 10000
+            local adSubmitting = false
+
+            local function ReopenResource()
+                OpenResourceModal(resourceKey)
+            end
+
+            return UI.Panel {
+                gap = 8,
+                children = {
+                    AdRewards.CtaButton(ctx, {
+                        text = AdRewards.IsBusy() and "广告播放中…" or string.format("看广告 · 资金 +%s", ctx.FormatNumber(cashGain)),
+                        variant = "primary",
+                        width = "100%",
+                        height = 48,
+                        fontSize = 15,
+                        borderWidth = 0,
+                        disabled = adSubmitting,
+                        onClick = function()
+                            if adSubmitting then return end
+                            adSubmitting = true
+                            AdRewards.PlayWithTicketCheck({
+                                ctx = ctx,
+                                ticketKind = "cash",
+                                rewardText = string.format("资金 +%s", ctx.FormatNumber(cashGain)),
+                                onTicketUsed = function()
+                                    adSubmitting = false
+                                    if ctx.SetNotice then
+                                        ctx.SetNotice(string.format("广告券奖励：资金 +%s", ctx.FormatNumber(cashGain)), "success")
+                                    end
+                                    ReopenResource()
+                                end,
+                                onSuccess = function()
+                                    SubmitWatchAdGain("WatchAdGainCash",
+                                        string.format("看广告奖励：资金 +%s", ctx.FormatNumber(cashGain)),
+                                        ReopenResource)
+                                end,
+                                onFailure = function()
+                                    adSubmitting = false
+                                    ReopenResource()
+                                end,
+                            })
+                        end,
+                    }),
                 },
             }
         end

@@ -3,6 +3,13 @@ RemoteCompanySession.__index = RemoteCompanySession
 
 local CompanyProtocol = require("IdolCompany.Net.CompanyProtocol")
 
+-- 心跳保活：挂机时连接上没有任何应用层流量，WebSocket 空闲连接会被网关超时切断
+-- （观测为连接 ready 约 3 分钟后必断）。客户端定期 PING、服务器回 PONG 保持双向活跃。
+local HEARTBEAT_INTERVAL_SECONDS = 30
+-- 连续 N 个周期未收到 PONG：连接已僵死（半开），主动断开交给大厅自动重连，
+-- 避免玩家操作永远得不到响应。
+local HEARTBEAT_MAX_PENDING = 3
+
 -- 网络同步媒介场景与连接：生命周期必须与底层连接一致，用模块级强引用保活。
 -- connection.scene 是弱引用，Stop() 时 Dispose 场景会让引擎在后续帧更新中判定连接失效并断开，
 -- 之后 network:GetServerConnection() 恒为 nil，而 ServerReady 事件只在后台匹配成功时触发一次，
@@ -41,18 +48,20 @@ function RemoteCompanySession.New()
     self.pending = {}
     self.unknownRequests = {}
     self.stateListener = nil
-    self.leaderboardListener = nil
     self.statusListener = nil
     self.resultQueries = {}
     self.lastRevision = -1
     self.serverUserId = nil
     self.sessionEpoch = nil
+    self.lastKnownSessionEpoch = nil
     self.lastSnapshotSequence = 0
     self.snapshotChunks = nil
     self.retiredSessionEpochs = {}
     self.retryElapsed = 0
     self.elapsed = 0
     self.retryPending = false
+    self.heartbeatElapsed = 0
+    self.pendingPings = 0
     self.replaced = false
     self.transportState = "idle"
     self.transportGeneration = 0
@@ -67,10 +76,6 @@ function RemoteCompanySession:SetStateListener(listener)
     self.stateListener = listener
 end
 
-function RemoteCompanySession:SetLeaderboardListener(listener)
-    self.leaderboardListener = listener
-end
-
 function RemoteCompanySession:SetStatusListener(listener)
     self.statusListener = listener
 end
@@ -80,8 +85,9 @@ function RemoteCompanySession:NotifyStatus(status, message)
 end
 
 function RemoteCompanySession:SendReady()
-    if self.replaced or not self.started or self.transportState == "closed"
-        or self.transportState == "stopped" then return false end
+    -- 注意：ServerDisconnected 后 transportState 为 "closed"，但不能在此挡掉——
+    -- 否则断线后 retryPending 的轮询重试全部失效，客户端将永久停留在断线状态。
+    if self.replaced or not self.started or self.transportState == "stopped" then return false end
     self.transportState = "connecting"
     local connection = GetServerConnection()
     self.connection = connection
@@ -93,6 +99,9 @@ function RemoteCompanySession:SendReady()
     connection.scene = self.scene
     local eventData = VariantMap()
     eventData["ProtocolVersion"] = Variant(CompanyProtocol.VERSION)
+    -- 重连凭据：带上本地最后记住的会话纪元。服务端据此识别"被顶号的旧设备重连"
+    -- （凭据已过期）并拒绝，避免旧设备反过来顶掉当前权威设备。
+    eventData["SessionEpoch"] = Variant(self.sessionEpoch or self.lastKnownSessionEpoch or "")
     eventData["Profile"] = Variant(cjson.encode(CompanyProtocol.SanitizeProfile(self.profile)))
     connection:SendRemoteEvent(CompanyProtocol.EVENTS.CLIENT_READY, true, eventData)
     self.retryPending = false
@@ -117,9 +126,6 @@ function RemoteCompanySession:Start(profile)
     self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.STATE_SNAPSHOT_CHUNK, function(_, _, eventData)
         if self.started then self:HandleStateSnapshotChunk(eventData) end
     end)
-    self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.LEADERBOARD_RESPONSE, function(_, _, eventData)
-        if self.started then self:HandleLeaderboardResponse(eventData) end
-    end)
     self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.SESSION_REPLACED, function(_, _, eventData)
         if self.started then self:HandleSessionReplaced(eventData) end
     end)
@@ -135,6 +141,10 @@ function RemoteCompanySession:Start(profile)
             end
         end
     end)
+    self.eventHost:SubscribeToEvent(CompanyProtocol.EVENTS.HEARTBEAT_PONG, function()
+        if not self.started then return end
+        self.pendingPings = 0
+    end)
     self.eventHost:SubscribeToEvent("ServerDisconnected", function()
         if not self.started then return end
         local wasEstablished = self.ready or self.serverUserId ~= nil or self.sessionEpoch ~= nil
@@ -146,6 +156,7 @@ function RemoteCompanySession:Start(profile)
             .. " established=" .. tostring(wasEstablished)
             .. " userId=" .. tostring(self.serverUserId))
         if self.sessionEpoch then
+            self.lastKnownSessionEpoch = self.sessionEpoch
             self.retiredSessionEpochs[self.sessionEpoch] = true
         end
         self.sessionEpoch = nil
@@ -185,6 +196,17 @@ function RemoteCompanySession:Start(profile)
                     self:SendReady()
                 end
             end
+            if self.ready then
+                self.heartbeatElapsed = self.heartbeatElapsed + delta
+                if self.heartbeatElapsed >= HEARTBEAT_INTERVAL_SECONDS then
+                    self.heartbeatElapsed = 0
+                    self:SendHeartbeat()
+                end
+            else
+                -- 未就绪/断线期间重置心跳状态，避免重连后残留旧计数。
+                self.heartbeatElapsed = 0
+                self.pendingPings = 0
+            end
         end)
         if not ok then
             print("[NETWORK] 连接维护回调异常：" .. tostring(err))
@@ -193,6 +215,25 @@ function RemoteCompanySession:Start(profile)
 
     self.scene = GetNetworkScene()
     return self:SendReady()
+end
+
+--- 心跳保活：定期向服务器发送 PING（服务器立即回 PONG）。
+-- 连续 HEARTBEAT_MAX_PENDING 个周期都未收到任何 PONG，则判定连接已僵死（半开），
+-- 主动断开交给大厅自动重连，避免玩家操作永远得不到响应。
+function RemoteCompanySession:SendHeartbeat()
+    local connection = GetServerConnection()
+    if not connection then return end
+    self.pendingPings = self.pendingPings + 1
+    if self.pendingPings > HEARTBEAT_MAX_PENDING then
+        print("[NETWORK] 心跳连续 " .. tostring(self.pendingPings)
+            .. " 个周期无响应，判定连接僵死，主动断开以触发自动重连。")
+        self.pendingPings = 0
+        connection:Disconnect(0)
+        return
+    end
+    local eventData = VariantMap()
+    eventData["ClientTime"] = Variant(os.time())
+    connection:SendRemoteEvent(CompanyProtocol.EVENTS.HEARTBEAT_PING, true, eventData)
 end
 
 function RemoteCompanySession:Stop()
@@ -218,7 +259,6 @@ function RemoteCompanySession:Stop()
     self.eventNode = nil
     self.resultQueries = {}
     self.stateListener = nil
-    self.leaderboardListener = nil
     self.statusListener = nil
     -- 网络同步场景由模块共享、与连接同生命周期，不能 Dispose，否则会断开底层连接。
     self.scene = nil
@@ -255,16 +295,6 @@ function RemoteCompanySession:Execute(command, callback, ...)
     eventData["Request"] = Variant(cjson.encode(payload))
     connection:SendRemoteEvent(CompanyProtocol.EVENTS.COMMAND_REQUEST, true, eventData)
     return true, "命令已提交。"
-end
-
-function RemoteCompanySession:RequestLeaderboard()
-    local connection = GetServerConnection()
-    if self.replaced or not connection or not self.ready then return false end
-    self.connection = connection
-    local eventData = VariantMap()
-    eventData["SeasonId"] = Variant(CompanyProtocol.SEASON_ID)
-    connection:SendRemoteEvent(CompanyProtocol.EVENTS.LEADERBOARD_REQUEST, true, eventData)
-    return true
 end
 
 --- 手动存档：请求服务器立即持久化当前经营进度（结果通过 SAVE_STATUS 回执）
@@ -433,6 +463,27 @@ function RemoteCompanySession:HandleTransportDisconnected(eventData)
     print("[NETWORK] transport disconnected")
 end
 
+--- 平台层顶号通知（引擎 DuplicateLogin 等）触发的 replaced 终态：
+--- 与应用层 Notice 路径不同，此路径下没有服务端 replacementToken 可 Ack，
+--- 只需停止一切重试与心跳，避免 Lua 层与引擎层自动重连机制互相竞争底层连接。
+function RemoteCompanySession:MarkReplacedByPlatform(message)
+    if self.replaced then return end
+    print("[NETWORK] 平台顶号通知：进入 replaced 终态，停止重试与心跳。")
+    self.replaced = true
+    self.retryPending = false
+    self.connection = nil
+    self.ready = false
+    if self.sessionEpoch then
+        self.retiredSessionEpochs[self.sessionEpoch] = true
+    end
+    self.sessionEpoch = nil
+    for requestId, callback in pairs(self.pending) do
+        if callback then callback(false, message, { requestId = requestId, replaced = true }) end
+    end
+    self.pending = {}
+    self:NotifyStatus("replaced", message)
+end
+
 function RemoteCompanySession:EnterReplacedState(message)
     if self.replaced then return end
     print("[NETWORK] EnterReplacedState：" .. tostring(message))
@@ -481,14 +532,6 @@ function RemoteCompanySession:HandleSessionReplaced(eventData)
         self:SendReplacementAck(replacementToken)
     end
     self:EnterReplacedState(message)
-end
-
-function RemoteCompanySession:HandleLeaderboardResponse(eventData)
-    local encoded = eventData:GetString("Leaderboard")
-    local ok, leaderboard = pcall(cjson.decode, encoded)
-    if ok and type(leaderboard) == "table" and self.leaderboardListener then
-        self.leaderboardListener(leaderboard)
-    end
 end
 
 return RemoteCompanySession

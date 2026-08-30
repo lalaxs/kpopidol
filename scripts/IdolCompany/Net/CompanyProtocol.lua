@@ -1,8 +1,10 @@
 local CompanyProtocol = {}
 
 CompanyProtocol.VERSION = 2
-CompanyProtocol.SEASON_ID = "preseason_1"
-CompanyProtocol.COMPETITION_POOL_COUNT = 16
+CompanyProtocol.SEASON_ID = "preseason_2"
+-- 竞争池数量：全服共用一个池，保证玩家量小的测试期能互相看到对手；
+-- 池号变更后旧档由服务器在加载时自动迁移到当前分配规则。
+CompanyProtocol.COMPETITION_POOL_COUNT = 1
 CompanyProtocol.EVENTS = {
     CLIENT_READY = "IdolCompanyClientReady",
     COMMAND_REQUEST = "IdolCompanyCommandRequest",
@@ -11,32 +13,35 @@ CompanyProtocol.EVENTS = {
     STATE_SNAPSHOT = "IdolCompanyStateSnapshot",
     -- 快照超过 WebSocket 单消息上限（65535 字节）时走分片通道：ChunkIndex/ChunkTotal/ChunkData
     STATE_SNAPSHOT_CHUNK = "IdolCompanyStateSnapshotChunk",
-    LEADERBOARD_REQUEST = "IdolCompanyLeaderboardRequest",
-    LEADERBOARD_RESPONSE = "IdolCompanyLeaderboardResponse",
     SESSION_REPLACED = "IdolCompanySessionReplaced",
     SESSION_REPLACED_ACK = "IdolCompanySessionReplacedAck",
     -- 客户端 → 服务器：手动存档请求（立即持久化当前经营进度）
     SAVE_REQUEST = "IdolCompanySaveRequest",
     -- 服务器 → 客户端：云存档保存状态通知（手动存档回执 / autosave 兜底失败）
     SAVE_STATUS = "IdolCompanySaveStatus",
+    -- 心跳保活：客户端每 30 秒发 PING、服务器立即回 PONG，
+    -- 保证挂机（无任何操作/无状态推进）时连接上仍有双向流量，
+    -- 避免 WebSocket 空闲连接被网关超时切断（挂机约 3 分钟必断线的根因）。
+    HEARTBEAT_PING = "IdolCompanyHeartbeatPing",
+    HEARTBEAT_PONG = "IdolCompanyHeartbeatPong",
 }
 
 CompanyProtocol.SERVER_EVENTS = {
     CompanyProtocol.EVENTS.CLIENT_READY,
     CompanyProtocol.EVENTS.COMMAND_REQUEST,
     CompanyProtocol.EVENTS.COMMAND_RESULT_QUERY,
-    CompanyProtocol.EVENTS.LEADERBOARD_REQUEST,
     CompanyProtocol.EVENTS.SESSION_REPLACED_ACK,
     CompanyProtocol.EVENTS.SAVE_REQUEST,
+    CompanyProtocol.EVENTS.HEARTBEAT_PING,
 }
 
 CompanyProtocol.CLIENT_EVENTS = {
     CompanyProtocol.EVENTS.COMMAND_RESPONSE,
     CompanyProtocol.EVENTS.STATE_SNAPSHOT,
     CompanyProtocol.EVENTS.STATE_SNAPSHOT_CHUNK,
-    CompanyProtocol.EVENTS.LEADERBOARD_RESPONSE,
     CompanyProtocol.EVENTS.SESSION_REPLACED,
     CompanyProtocol.EVENTS.SAVE_STATUS,
+    CompanyProtocol.EVENTS.HEARTBEAT_PONG,
 }
 
 local MAX_ID_LENGTH = 80
@@ -159,6 +164,14 @@ local function NormalizeWelfareClaim(params)
     return false, "福利参数无效"
 end
 
+-- 奖励邮件领取：mailId 为信箱邮件 id（安全字符串，长度受限）
+local function NormalizeRewardMailId(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local mailId = BoundedString(params.mailId, 48)
+    if not mailId or mailId == "" then return false, "奖励参数无效" end
+    return true, { mailId = mailId }
+end
+
 -- 资金兑换星光：count 一次兑换份数（1~20，服务端再校验每日剩余额度）
 local function NormalizeExchangeStarlight(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
@@ -169,6 +182,14 @@ local function NormalizeExchangeStarlight(params)
         count = math.floor(value)
     end
     return true, { count = count }
+end
+
+-- 热搜运营（加热/压热搜）：entryId 为榜单条目 id，具体花费/冷却由服务端按当前热度计算
+local function NormalizeTrendOp(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local ok, entryId = Id(params.entryId, "热搜", true)
+    if not ok then return false, entryId end
+    return true, { entryId = entryId }
 end
 
 local function NormalizeBootstrap(params)
@@ -207,7 +228,7 @@ local function NormalizeIdPayload(field, label)
     end
 end
 
--- 活动页节目报名：activityShowId + groupId；回归日程仍使用 releaseId + showId
+-- 活动页节目报名：activityShowId + groupId + songId（上场曲目）；回归日程仍使用 releaseId + showId
 local function NormalizeShowBooking(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
     if params.activityShowId ~= nil then
@@ -220,6 +241,12 @@ local function NormalizeShowBooking(params)
             local idsOk, ids = StringArray(params.memberIds, "成员", 1, MAX_GROUP_MEMBERS)
             if not idsOk then return false, ids end
             out.memberIds = ids
+        end
+        -- 上场曲目：digital 音源轴与结算的作品上下文依赖此字段（服务端校验归属）
+        if params.songId ~= nil then
+            local songOk, songValue = Id(params.songId, "曲目", true)
+            if not songOk then return false, songValue end
+            out.songId = songValue
         end
         return true, out
     end
@@ -258,6 +285,22 @@ local function NormalizeRenameGroup(params)
     local name = TrimmedString(params.name, 24)
     if not name or name == "" then return false, "请填写团名" end
     return true, { groupId = groupId, name = name }
+end
+
+-- 成员改名：{ idolId, name }（名字上限与团名一致，重复/次数不足由领域层权威校验）
+local function NormalizeRenameIdol(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local ok, idolId = Id(params.idolId, "成员", true)
+    if not ok then return false, idolId end
+    local name = TrimmedString(params.name, 24)
+    if not name or name == "" then
+        -- 超长（或非法 UTF-8）会在此处得到 nil：给出与空名不同的提示，避免误导
+        if type(params.name) == "string" and params.name:match("%S") then
+            return false, "名字最多 24 个字符"
+        end
+        return false, "请填写新名字"
+    end
+    return true, { idolId = idolId, name = name }
 end
 
 local function NormalizeSetGroupRoles(params)
@@ -446,15 +489,15 @@ end
 local function NormalizePractice(params)
     if type(params) ~= "table" then return false, "参数格式错误" end
     local target = BoundedString(params.target or "", 16)
-    local intensity = BoundedString(params.intensity or "", 16)
     local roomOk, roomId = Id(params.roomId or "practice_1", "房间", true)
     if not roomOk then return false, roomId end
     local hoursOk, hours = Number(params.hours, "时长", 0.05, 8, true)
     if not hoursOk or not IsSupportedHours(hours) then
         return false, "练习时长须为 10分/30分/1小时/2小时/4小时"
     end
-    if not target or target == "" or not intensity or intensity == "" then return false, "练习参数不完整" end
-    local out = { target = target, intensity = intensity, roomId = roomId, hours = hours }
+    if not target or target == "" then return false, "练习参数不完整" end
+    -- 训练强度档位已取消；兼容旧客户端仍发送的 intensity 字段（直接忽略）
+    local out = { target = target, roomId = roomId, hours = hours }
     if params.releaseId ~= nil then
         local releaseOk, releaseId = Id(params.releaseId, "专辑筹备", true)
         if not releaseOk then return false, releaseId end
@@ -701,12 +744,16 @@ local function NormalizeRemoveDecor(params)
     return true, { roomId = roomId, zone = zone, itemId = itemId }
 end
 
+-- 加速/广告直通支持的任务类型（与 Domain/SpeedUpService.ResolveTarget 支持范围一致：
+-- 含员工培训与房间升级，二者此前漏登记，在线提交会被误拒）
 local SPEED_UP_TARGET_TYPES = {
     song_produce = true,
     album_assemble = true,
     practice = true,
     recording = true,
     mv_shooting = true,
+    staff_train = true,
+    room_upgrade = true,
 }
 
 local function NormalizeUseSpeedUpItems(params)
@@ -744,6 +791,41 @@ local function NormalizeDebugDecorGift(params)
     return true, { count = math.floor(count) }
 end
 
+-- 广告直通奖励：看广告立即完成挂机任务（目标格式同 UseSpeedUpItems，不带加速券）
+local function NormalizeWatchAdCompleteTask(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local targetType = BoundedString(params.targetType or "", 24)
+    if not SPEED_UP_TARGET_TYPES[targetType] then return false, "加速目标无效" end
+    local targetOk, targetId = Id(params.targetId, "目标", true)
+    if not targetOk then return false, targetId end
+    return true, { targetType = targetType, targetId = targetId }
+end
+
+-- 广告券：消耗 1 张直接跳过广告获得奖励（speed 类目标格式同 WatchAdCompleteTask）
+local AD_TICKET_KINDS = {
+    speed = true,     -- 立即完成挂机任务
+    cash = true,      -- 获得资金
+    starlight = true, -- 获得星光
+    cosmetic = true,  -- 解锁整容
+    rename = true,    -- 获得改名次数
+}
+
+local function NormalizeUseAdTicket(params)
+    if type(params) ~= "table" then return false, "参数格式错误" end
+    local kind = BoundedString(params.kind or "", 16)
+    if not AD_TICKET_KINDS[kind] then return false, "广告券奖励类型无效" end
+    local out = { kind = kind }
+    if kind == "speed" then
+        local targetType = BoundedString(params.targetType or "", 24)
+        if not SPEED_UP_TARGET_TYPES[targetType] then return false, "加速目标无效" end
+        local targetOk, targetId = Id(params.targetId, "目标", true)
+        if not targetOk then return false, targetId end
+        out.targetType = targetType
+        out.targetId = targetId
+    end
+    return true, out
+end
+
 -- 测试期开关：游戏正式运营前放行调试命令的在线提交（客户端与常驻服共用同一份协议表）。
 -- 正式运营时改回 false：调试命令恢复仅本地可用，服务器会拒绝在线提交。
 local DEBUG_COMMANDS_ONLINE = true
@@ -768,6 +850,9 @@ local COMMANDS = {
     SignTrainee = { method = "SignTrainee", localAllowed = true, remoteAllowed = true, normalize = NormalizeCard },
     EndAudition = { method = "EndAudition", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
     ExchangeStarlight = { method = "ExchangeStarlight", localAllowed = true, remoteAllowed = true, normalize = NormalizeExchangeStarlight },
+    -- 热搜运营：加热（提升热度）/ 压热搜（压低热度），均需花费资金，服务端校验冷却与余额
+    BoostHotTopic = { method = "BoostHotTopic", localAllowed = true, remoteAllowed = true, normalize = NormalizeTrendOp },
+    SuppressHotTopic = { method = "SuppressHotTopic", localAllowed = true, remoteAllowed = true, normalize = NormalizeTrendOp },
     UpdateIdolAppearance = { method = "UpdateIdolAppearance", localAllowed = true, remoteAllowed = true, normalize = function(params)
         if type(params) ~= "table" then return false, "参数格式错误" end
         local ok, idolId = Id(params.idolId, "成员", true)
@@ -842,19 +927,18 @@ local COMMANDS = {
         if not activity or activity == "" then return false, "活动无效" end
         local out = { groupId = groupId, activityId = activity }
         if params.scope == "group" or params.scope == "member" then out.scope = params.scope end
+        if params.tierId ~= nil then
+            local tier = BoundedString(params.tierId or "", 16)
+            if not tier or tier == "" then return false, "档位无效" end
+            out.tierId = tier
+        end
         if params.idolIds ~= nil then
             local idolsOk, idolIds = StringArray(params.idolIds, "成员", 1, MAX_GROUP_MEMBERS)
             if not idolsOk then return false, idolIds end
             out.idolIds = idolIds
         end
-        if params.startAt ~= nil then
-            local startOk, startAt = Number(params.startAt, "开始时间", 1, 4102444800, true)
-            if not startOk then return false, startAt end
-            out.startAt = startAt
-        end
         return true, out
     end },
-    CancelActivity = { method = "CancelActivity", localAllowed = true, remoteAllowed = true, normalize = NormalizeIdPayload("scheduleId", "活动") },
     -- 回归期舞台节目表：报名 / 取消报名
     BookShow = { method = "BookShow", localAllowed = true, remoteAllowed = true, normalize = NormalizeShowBooking },
     CancelBooking = { method = "CancelBooking", localAllowed = true, remoteAllowed = true, normalize = NormalizeShowBooking },
@@ -893,6 +977,19 @@ local COMMANDS = {
     -- 看广告福利：记录广告 + 领取奖励（每日档位 / 永久节点 / 每日星光或加速券）
     RecordWelfareAd = { method = "RecordWelfareAd", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
     ClaimWelfareReward = { method = "ClaimWelfareReward", localAllowed = true, remoteAllowed = true, normalize = NormalizeWelfareClaim },
+
+    -- 奖励信箱：逐封领取 / 一键领取全部（每日登录、周评级、打歌上榜奖励）
+    ClaimRewardMail = { method = "ClaimRewardMail", localAllowed = true, remoteAllowed = true, normalize = NormalizeRewardMailId },
+    ClaimAllRewardMails = { method = "ClaimAllRewardMails", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+
+    -- 广告直通奖励（激励视频）：仅客户端 sdk 完整观看成功回调后提交，服务器/本地权威记账
+    WatchAdCompleteTask = { method = "WatchAdCompleteTask", localAllowed = true, remoteAllowed = true, normalize = NormalizeWatchAdCompleteTask },
+    WatchAdGainCash = { method = "WatchAdGainCash", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    WatchAdGainStarlight = { method = "WatchAdGainStarlight", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    WatchAdUnlockCosmetic = { method = "WatchAdUnlockCosmetic", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    WatchAdGainRenameCharge = { method = "WatchAdGainRenameCharge", localAllowed = true, remoteAllowed = true, normalize = NormalizeEmpty },
+    RenameIdol = { method = "RenameIdol", localAllowed = true, remoteAllowed = true, normalize = NormalizeRenameIdol },
+    UseAdTicket = { method = "UseAdTicket", localAllowed = true, remoteAllowed = true, normalize = NormalizeUseAdTicket },
 }
 
 function CompanyProtocol.IsValidRequestId(requestId)
@@ -1017,6 +1114,41 @@ function CompanyProtocol.SanitizeProfile(profile)
         company = { name = companyName },
         onboardingCompleted = true,
     }
+end
+
+--- 比较两份（已 SanitizeProfile 规范化的）档案的「玩家身份字段」是否不同。
+--- 身份字段 = 经纪人名 / 公司名 / 形象外观。
+--- 玩家只会在客户端编辑这些字段：服务器回连时据此判断是否以客户端档案为准，
+--- 避免旧存档形象经快照回传后把房间里的经纪人刷成另一个外形。
+function CompanyProtocol.ProfilesDiffer(oldProfile, newProfile)
+    local function AppearanceFingerprint(profile)
+        local manager = type(profile) == "table" and type(profile.manager) == "table" and profile.manager or nil
+        if not manager then return "|" end
+        local appearance = type(manager.appearance) == "table" and manager.appearance or {}
+        local keys = {}
+        for key in pairs(appearance) do table.insert(keys, key) end
+        table.sort(keys)
+        local parts = { tostring(manager.name or "") }
+        for _, key in ipairs(keys) do
+            local value = appearance[key]
+            if type(value) == "table" then
+                parts[#parts + 1] = key .. "=" .. string.format("%d,%d,%d,%d",
+                    tonumber(value[1]) or 0, tonumber(value[2]) or 0,
+                    tonumber(value[3]) or 0, tonumber(value[4]) or 255)
+            else
+                parts[#parts + 1] = key .. "=" .. tostring(value)
+            end
+        end
+        return table.concat(parts, "|")
+    end
+
+    local function CompanyName(profile)
+        return tostring(type(profile) == "table"
+            and type(profile.company) == "table" and (profile.company.name or "") or "")
+    end
+
+    return CompanyName(oldProfile) ~= CompanyName(newProfile)
+        or AppearanceFingerprint(oldProfile) ~= AppearanceFingerprint(newProfile)
 end
 
 return CompanyProtocol

@@ -2,7 +2,7 @@
 --  1) PublishRelease 生成节目日程（打歌固定排期 + 电台/综艺抽选）
 --  2) BookShow 报名（最多 3 档）/ CancelBooking 退款
 --  3) booked → live：开场随机事件 + live 期间事件滚动
---  4) live → done：结算（舞台轨累计 / 周舞台分 / 热搜联动）
+--  4) live → done：结算（舞台轨累计 / 热搜联动）
 --  5) ShowSchedule 弹窗 body 构建 + 组合详情回归期板构建
 function Start()
     local ok, err = pcall(function()
@@ -21,6 +21,9 @@ function Start()
         assert(grouped, "debug group: " .. tostring(groupMessage))
         local group = sim:GetGroups()[1]
         assert(group, "group")
+        -- 节目参与门槛（minGroupFans）测试豁免：本探针测报名/取消机制，不测门槛，
+        -- 抬高团粉盘使 groupFans 派生缓存越过组合粉丝校验
+        group.dedicatedFans = 100000
 
         -- ===== 手动构造回归期 release（跳过完整制作链，直接测节目表）=====
         local release = {
@@ -77,18 +80,25 @@ function Start()
         assert(sim.state.resources.cash > cashBefore, "取消应退款 50%")
         print("[V] 取消报名退款生效: +" .. tostring(sim.state.resources.cash - cashBefore))
 
-        -- ===== booked → live：开场随机事件 =====
+        -- ===== booked → live：统一 ShowEventService 开演（建 live 表 + 首个事件）=====
         sim.state.now = shows[1].startAt + 1
         ShowService.AdvanceShows(sim, 1)
         assert(shows[1].status == "live", "到点应切 live，实际 " .. tostring(shows[1].status))
-        assert(#(shows[1].events or {}) >= 1, "live 开场应有随机事件")
-        print("[V] booked → live：开场事件「" .. shows[1].events[1].text .. "」(" .. shows[1].events[1].tone .. ")")
+        assert(type(shows[1].live) == "table", "开演应建立 show.live 表")
+        local liveEvents = shows[1].live.events or {}
+        assert(#liveEvents >= 1, "live 开场应有随机事件")
+        print("[V] booked → live：开场事件「" .. liveEvents[1].text .. "」("
+            .. tostring(liveEvents[1].category) .. ")")
+        -- 「活动进行中」弹窗入口条件（ShowEventPage.OpenLive 的守卫字段）
+        assert(type(shows[1].liveEndsAt) == "number", "live 应有倒计时终点 liveEndsAt")
+        print("[V] 活动进行中弹窗入口可用：剩余 "
+            .. math.max(0, shows[1].liveEndsAt - sim.state.now) .. " 秒")
 
-        -- ===== live 期间事件滚动（间隔 = live 时长一半）=====
+        -- ===== live 期间按分钟滚动（ShowEventService：每 60 秒一个事件）=====
         sim.state.now = shows[1].startAt + 16 * 60
         ShowService.AdvanceShows(sim, 16 * 60)
-        assert(#(shows[1].events or {}) >= 2, "live 期间应滚动第 2 个事件")
-        print("[V] live 事件滚动生效：共 " .. #shows[1].events .. " 个事件")
+        assert(#(shows[1].live.events or {}) >= 2, "live 期间应滚动后续事件")
+        print("[V] live 事件滚动生效：共 " .. #(shows[1].live.events or {}) .. " 个事件")
 
         -- ===== live → done：结算 =====
         local liveEndsAt = shows[1].liveEndsAt
@@ -99,13 +109,13 @@ function Start()
         assert((release.promo.stage.heat or 0) > 0, "应累计热度")
         local r = shows[1].result
         assert(r and r.score and r.score >= 0 and r.score <= 100, "结算分数应在 0~100")
+        assert(type(r.eventSummary) == "table" and #(r.eventSummary.events or {}) >= 1,
+            "结算应携带 eventSummary（统一事件回顾）")
+        assert(type(r.members) == "table" and #r.members >= 1, "结算应有成员表现快照")
+        print(string.format("[V] 统一事件修正：eventSummary %d 条 · 成员快照 %d 人",
+            #(r.eventSummary.events or {}), #r.members))
         print(string.format("[V] live → done 结算：完成度 %.0f · 一位=%s · 涨粉 %s · 热度 %s",
             r.score, tostring(r.one), tostring(r.fanGain or 0), tostring(r.heat or 0)))
-        -- 打歌场次周舞台分累计
-        if shows[1].category == "music_show" then
-            assert((sim.state.rankings.weeklyStage or 0) > 0, "打歌应累计周舞台分")
-            print("[V] 周舞台分累计: " .. tostring(sim.state.rankings.weeklyStage))
-        end
         -- 通知中应有结算文案
         local noticeFound = false
         for _, n in ipairs(sim.state.notices or {}) do

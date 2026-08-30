@@ -213,24 +213,10 @@ local function ChecklistNotice(checklist, sim, release)
     return "还有曲目未录音"
 end
 
-local function CompactAction(UI, text, onClick)
-    return UI.Button {
-        text = text,
-        variant = "secondary",
-        height = 36,
-        fontSize = 12,
-        flexGrow = 1,
-        flexBasis = 0,
-        onClick = onClick,
-    }
-end
-
-
 -- 回归进度（拆分自本文件，见 IdolCompany/UI/GroupsPageRelease.lua）
 require("IdolCompany.UI.GroupsPageRelease")(M2Pages, {
     ActivityProgressRow = ActivityProgressRow,
     ChecklistNotice = ChecklistNotice,
-    CompactAction = CompactAction,
     Confirm = M2Pages.Confirm,
     MvProgressValue = MvProgressValue,
     MvReadyLabel = MvReadyLabel,
@@ -243,7 +229,6 @@ require("IdolCompany.UI.GroupsPageRelease")(M2Pages, {
 local _release = M2Pages.GroupsPageRelease
 local BuildStatusBoard = _release.BuildStatusBoard
 local ConfirmDisbandGroup = _release.ConfirmDisbandGroup
-local OpenReleaseProgress = _release.OpenReleaseProgress
 local OpenReleaseTracks = _release.OpenReleaseTracks
 
 -- ========== 偶像档案 / 确认（统一组件） ==========
@@ -261,7 +246,7 @@ function M2Pages.Confirm(ctx, title, subtitle, confirmText, onConfirm)
     IdolWidgets.Confirm(ctx, title, subtitle, confirmText, onConfirm)
 end
 
-function M2Pages.OpenSummary(ctx, release)
+function M2Pages.OpenSummary(ctx, release, opts)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local s = release.summary or {}
     local kindLabel = s.kind == "debut" and "出道" or (s.kind == "comeback" and "回归" or "回归期")
@@ -317,16 +302,15 @@ function M2Pages.OpenSummary(ctx, release)
             end
 
             -- 回归报告已下线：成本构成 / 成员表现 / 粉丝热评 / 微博评论区入口不再展示，仅保留成绩总览
-            table.insert(kids, UI.Label {
-                text = "结束原因：" .. tostring(s.reason or "") .. " · 结束于 " .. Time.FormatClock(s.endedAt or 0),
-                fontSize = 10, fontColor = COLORS.caption,
-            })
             return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = kids }
         end,
         footer = function(close)
-            -- 即时结算场景（本组合当前回归）→ 提供「回归结束」归档并循环到下一轮
+            -- 即时结算场景（本组合当前回归）→ 提供「回归结束」归档并循环到下一轮；
+            -- opts.archived = true 表示由「回归结束」归档成功后弹出，固定展示「知道了」
+            --（在线模式下快照可能尚未送达，不能依赖 currentReleaseId 判断）
             local group = sim.state.groups[release.groupId]
             local isCurrentSettled = group ~= nil
+                and not (opts and opts.archived == true)
                 and group.currentReleaseId == release.id
                 and release.state == "ended"
             if isCurrentSettled then
@@ -426,9 +410,6 @@ local function BuildPrepCard(ctx, group, release)
         end, not canPublish),
         GhostButton(UI, "查看曲目", function()
             M2Pages.OpenReleaseTracks(ctx, release.id)
-        end),
-        GhostButton(UI, "进度", function()
-            M2Pages.OpenReleaseProgress(ctx, release.id)
         end),
         GhostButton(UI, "去练主打", function()
             if ctx.SelectRoom then ctx.SelectRoom("practice") end

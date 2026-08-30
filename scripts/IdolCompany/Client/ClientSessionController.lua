@@ -5,7 +5,6 @@ function ClientSessionController.New(deps)
     local self = setmetatable({}, ClientSessionController)
     self.deps = deps
     self.session = nil
-    self.rankingProvider = nil
     self.accessBlocked = false
     self.blockedMessage = nil
     return self
@@ -13,10 +12,6 @@ end
 
 function ClientSessionController:GetSession()
     return self.session
-end
-
-function ClientSessionController:GetRankingProvider()
-    return self.rankingProvider
 end
 
 function ClientSessionController:IsOnline()
@@ -35,7 +30,6 @@ function ClientSessionController:Start(profile)
     if not profile then return end
 
     self.session = deps.CreateRemoteSession()
-    self.rankingProvider = self.session:GetRankingProvider()
     self.session:SetStateListener(function(snapshot)
         local simulation = deps.GetSimulation()
         local ok, message = simulation:ImportSaveData(snapshot.state)
@@ -45,22 +39,26 @@ function ClientSessionController:Start(profile)
             return
         end
         deps.SetServerTimeBase(snapshot.serverTime, simulation.state and simulation.state.now or nil)
+        local profileAppearanceChanged = false
         if type(snapshot.profile) == "table" then
-            deps.SetPlayerProfile(snapshot.profile)
+            profileAppearanceChanged = deps.SetPlayerProfile(snapshot.profile) == true
             simulation:SetPlayerProfile(snapshot.profile)
             deps.SyncOfficeManager(snapshot.profile)
         end
         print("[NETWORK] 服务器经营状态已同步，版本 " .. tostring(snapshot.revision or 0)
             .. "，竞争池 " .. tostring(snapshot.competitionPoolId or "未分配") .. "。")
         local okBuild, errBuild = pcall(function()
-            if deps.ShouldRebuildPage() then deps.BuildUI() else deps.RefreshLiveTexts() end
+            -- 形象变更（首包/档案同步）时重建整页：顶栏头像在构建时捕获形象引用，
+            -- 就地刷新只覆盖文本，无法更新头像。
+            if profileAppearanceChanged or deps.ShouldRebuildPage() then
+                deps.BuildUI()
+            else
+                deps.RefreshLiveTexts()
+            end
         end)
         if not okBuild then
             print("[NETWORK] 快照后刷新界面失败：" .. tostring(errBuild))
         end
-    end)
-    self.session:SetRankingListener(function()
-        -- 活动页不因排行榜心跳整页刷新。
     end)
     self.session:SetStatusListener(function(status, message)
         print("[NETWORK] " .. status .. "：" .. message)
@@ -142,7 +140,6 @@ function ClientSessionController:Stop()
     if not self.session then return end
     self.session:Stop()
     self.session = nil
-    self.rankingProvider = nil
 end
 
 return ClientSessionController

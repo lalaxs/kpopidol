@@ -8,6 +8,7 @@
 local Shared = require("IdolCompany.UI.Shared")
 local MainConstants = require("IdolCompany.UI.MainConstants")
 local CharacterEditorModule = require("IdolCompany.CharacterEditor")
+local AdRewards = require("IdolCompany.UI.AdRewards")
 
 local TOPBAR_HEIGHT = MainConstants.TOPBAR_HEIGHT
 local BOTTOM_NAV_HEIGHT = 60
@@ -506,7 +507,8 @@ function CharacterPage.BuildAppearanceEdit(ctx)
     local currentCash = ctx.simulation and ctx.simulation:GetResources() and ctx.simulation:GetResources().cash or 0
     local canAfford = totalCost <= (tonumber(currentCash) or 0)
 
-    -- 编辑成员外形：仅可调整上衣 / 下装 / 服装套装 / 帽子 / 饰品，其余部位固定
+    -- 编辑成员外形：默认仅可调整上衣 / 下装 / 服装套装 / 帽子 / 饰品；
+    -- 肤色/刘海/后发/眼睛需看广告「解锁整容」后开放编辑（一次性，永久生效）
     local EDITABLE_CATEGORIES = { "top", "bottom", "outfit", "hat", "accessory" }
     local LOCKED_CATEGORIES = {
         skin = true,
@@ -514,11 +516,19 @@ function CharacterPage.BuildAppearanceEdit(ctx)
         backHair = true,
         eyes = true,
     }
+    -- 解锁态：服务端 adBonus.cosmeticUnlocked（看广告完整观看后由命令置位，多人权威）
+    local adRewardInfo = ctx.simulation.GetAdRewardInfo and ctx.simulation:GetAdRewardInfo() or nil
+    local cosmeticUnlocked = (adRewardInfo and adRewardInfo.cosmeticUnlocked == true) or false
+
+    --- 分类是否锁定：默认固定的四类在「解锁整容」后变为可选
+    local function IsCategoryLocked(categoryId)
+        return LOCKED_CATEGORIES[categoryId] == true and not cosmeticUnlocked
+    end
 
     local categories = editor:GetCategories()
     local activeCategory = editor:GetCategory()
-    -- 若当前停留的分类已被锁定（肤色 / 刘海 / 后发 / 眼睛），回退到第一个可编辑分类
-    if LOCKED_CATEGORIES[activeCategory] then
+    -- 若当前停留的分类已被锁定且未解锁整容，回退到第一个可编辑分类
+    if IsCategoryLocked(activeCategory) then
         activeCategory = EDITABLE_CATEGORIES[1]
         editor:SetCategory(activeCategory)
     end
@@ -532,16 +542,16 @@ function CharacterPage.BuildAppearanceEdit(ctx)
         end
     end
 
-    -- 选择部位（5 列）：锁定分类只读展示（带锁），其余可切换
+    -- 选择部位（5 列）：未解锁时锁定分类只读展示（带锁），解锁整容后全部可选
     local categoryButtons = {}
     for _, category in ipairs(categories) do
         if category.id ~= "gender" then
             local categoryId = category.id
-            if LOCKED_CATEGORIES[categoryId] then
+            if IsCategoryLocked(categoryId) then
                 local label = category.label
                 table.insert(categoryButtons, LockedChip(UI, COLORS, category.label, function()
                     if ctx.SetNotice then
-                        ctx.SetNotice("「" .. label .. "」为该成员固定外形，不可调整。")
+                        ctx.SetNotice("「" .. label .. "」为固定外形，可通过「解锁整容」（看广告）开启调整。")
                     end
                 end))
             else
@@ -626,6 +636,8 @@ function CharacterPage.BuildAppearanceEdit(ctx)
 
     -- 应用到成员：在线模式 run 返回 true 仅代表已提交，须等真实结果（回调）后再退出编辑
     local submitting = false
+    -- 「解锁整容」命令提交期锁（广告播放期由 ui.adWatchBusy 共享锁管理）
+    local surgerySubmitting = false
     local function applyAppearance()
         if submitting then return end
         -- 资金不足时不提交（服务端仍会二次校验）
@@ -686,7 +698,8 @@ function CharacterPage.BuildAppearanceEdit(ctx)
                     },
                 },
             },
-            -- 预览下方：恢复默认（编辑成员外形禁用随机形象，仅保留恢复）
+            -- 预览下方：恢复默认 + 解锁整容（编辑成员外形禁用随机形象，仅保留恢复）
+            -- 「解锁整容」未解锁时显示；看广告完整观看后由 WatchAdUnlockCosmetic 命令永久解锁
             UI.Panel {
                 position = "absolute",
                 left = 16,
@@ -712,6 +725,48 @@ function CharacterPage.BuildAppearanceEdit(ctx)
                             rebuild()
                         end,
                     },
+                    not cosmeticUnlocked and AdRewards.CtaButton(ctx, {
+                        text = AdRewards.IsBusy() and "广告播放中…" or "解锁整容",
+                        variant = "primary",
+                        width = 104,
+                        height = 36,
+                        fontSize = 11,
+                        borderWidth = 0,
+                        disabled = surgerySubmitting,
+                        onClick = function()
+                            if surgerySubmitting then return end
+                            surgerySubmitting = true
+                            AdRewards.PlayWithTicketCheck({
+                                ctx = ctx,
+                                ticketKind = "cosmetic",
+                                rewardText = "解锁整容（肤色 / 刘海 / 后发 / 眼睛可编辑）",
+                                onTicketUsed = function()
+                                    surgerySubmitting = false
+                                    if ctx.SetNotice then
+                                        -- 成功飘字：明确告知解锁后可调整的部位
+                                        ctx.SetNotice("已用广告券解锁整容：肤色 / 刘海 / 后发 / 眼睛等部位可自由调整", "success")
+                                    end
+                                    -- 券已解锁：确认弹窗已关，整页重建后锁分类变为可选
+                                    rebuild()
+                                end,
+                                onSuccess = function()
+                                    Shared.SubmitCommand(ctx, "WatchAdUnlockCosmetic", {}, function(success)
+                                        surgerySubmitting = false
+                                        if success and ctx.SetNotice then
+                                            -- 成功飘字：明确告知解锁后可调整的部位
+                                            ctx.SetNotice("解锁整容成功：肤色 / 刘海 / 后发 / 眼睛等部位可自由调整", "success")
+                                        end
+                                        -- 整页重建：成功后锁分类变为可选，失败原因由会话层提示
+                                        rebuild()
+                                    end)
+                                end,
+                                onFailure = function()
+                                    surgerySubmitting = false
+                                    rebuild()
+                                end,
+                            })
+                        end,
+                    }) or nil,
                 },
             },
             -- 底部卡片：部位 / 款式 / 颜色选择 + 操作按钮（与捏脸界面一致，底部导航上方）

@@ -47,7 +47,7 @@ function Start()
         end
         assert(#idolIds >= 3, "need 3 members")
         exec("PlaceMembersInRoom", { roomId = "practice_1", idolIds = idolIds })
-        exec("StartPractice", { roomId = "practice_1", target = "vocal", intensity = "normal", hours = 1 })
+        exec("StartPractice", { roomId = "practice_1", target = "vocal", hours = 1 })
         local schedule = sim:GetActiveRoomSchedule("practice_1")
         assert(schedule ~= nil, "practice task detected after StartPractice")
         assert(schedule.kind == "practice" and schedule.endsAt > sim.state.now, "practice schedule active")

@@ -84,7 +84,6 @@ function Start()
         })
         exec("StartPractice", {
             target = "prep_vocal",
-            intensity = "hard",
             hours = 4,
             roomId = "practice_1",
         })
@@ -96,7 +95,6 @@ function Start()
 
         exec("StartPractice", {
             target = "prep_dance",
-            intensity = "hard",
             hours = 4,
             roomId = "practice_1",
         })

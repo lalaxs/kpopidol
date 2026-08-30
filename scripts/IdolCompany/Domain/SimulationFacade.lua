@@ -26,8 +26,10 @@ local RankingService = require("IdolCompany.Domain.RankingService")
 local ActivityService = require("IdolCompany.Domain.ActivityService")
 local CompanyGrowthService = require("IdolCompany.Domain.CompanyGrowthService")
 local StarLightService = require("IdolCompany.Domain.StarLightService")
+local RewardMailService = require("IdolCompany.Domain.RewardMailService")
 local SpeedUpService = require("IdolCompany.Domain.SpeedUpService")
 local WelfareService = require("IdolCompany.Domain.WelfareService")
+local AdRewardService = require("IdolCompany.Domain.AdRewardService")
 local DecorService = require("IdolCompany.Domain.DecorService")
 local ShowService = require("IdolCompany.Domain.ShowService")
 
@@ -144,8 +146,10 @@ function SimulationFacade:ImportSaveData(data)
     self.state.activityShows = self.state.activityShows or {}
     if data and data.ownerId then self.ownerId = tostring(data.ownerId) end
     StarLightService.NormalizeState(self.state)
+    RewardMailService.NormalizeState(self.state)
     SpeedUpService.NormalizeState(self.state)
     WelfareService.NormalizeState(self.state)
+    AdRewardService.NormalizeState(self.state)
     DecorService.NormalizeState(self.state)
     ShowService.NormalizeState(self)
     ShowService.NormalizeActivityState(self)
@@ -210,6 +214,69 @@ end
 --- 领取福利奖励（每日档位 / 永久节点 / 每日星光或加速券）
 function SimulationFacade:ClaimWelfareReward(payload)
     return WelfareService.Claim(self, payload)
+end
+
+-- ===== 奖励信箱（每日登录 / 周评级 / 打歌上榜 → 邮件领取）=====
+
+--- 信箱列表只读信息（弹窗展示用）
+function SimulationFacade:GetRewardMailInfo()
+    return RewardMailService.GetInfo(self)
+end
+
+--- 入口角标用：未领取邮件数量与星光合计
+function SimulationFacade:GetRewardMailPending()
+    return RewardMailService.GetPending(self.state)
+end
+
+--- 领取一封奖励邮件（星光到账并移除）
+function SimulationFacade:ClaimRewardMail(payload)
+    local mailId = type(payload) == "table" and payload.mailId or nil
+    return RewardMailService.Claim(self, mailId)
+end
+
+--- 一键领取全部奖励邮件
+function SimulationFacade:ClaimAllRewardMails()
+    return RewardMailService.ClaimAll(self)
+end
+
+--- 广告直通奖励只读信息（「看广告立即完成」每日剩余次数 / 资金星光单次收益）
+function SimulationFacade:GetAdRewardInfo()
+    return AdRewardService.GetInfo(self)
+end
+
+--- 看广告立即完成挂机任务（不消耗加速券，每日限量）
+function SimulationFacade:WatchAdCompleteTask(payload)
+    return AdRewardService.CompleteTask(self, payload)
+end
+
+--- 看广告获得资金
+function SimulationFacade:WatchAdGainCash()
+    return AdRewardService.GainCash(self)
+end
+
+--- 看广告获得星光
+function SimulationFacade:WatchAdGainStarlight()
+    return AdRewardService.GainStarlight(self)
+end
+
+--- 看广告解锁整容（肤色/刘海/后发/眼睛等固定外形编辑权，一次性永久生效）
+function SimulationFacade:WatchAdUnlockCosmetic()
+    return AdRewardService.UnlockCosmetic(self)
+end
+
+--- 使用 1 张广告券：跳过广告直接获得奖励（kind = speed/cash/starlight/cosmetic/rename）
+function SimulationFacade:UseAdTicket(payload)
+    return AdRewardService.UseAdTicket(self, payload)
+end
+
+--- 看广告获取改名次数（+1 次，存 adBonus.renameCharges）
+function SimulationFacade:WatchAdGainRenameCharge()
+    return AdRewardService.GainRenameCharge(self)
+end
+
+--- 成员改名（消耗 1 次改名机会）
+function SimulationFacade:RenameIdol(payload)
+    return AdRewardService.RenameIdol(self, payload)
 end
 
 function SimulationFacade:GetIdols()
@@ -329,6 +396,16 @@ function SimulationFacade:GetProgramBookings(programId)
     return PromotionService.GetProgramBookings(self, programId)
 end
 
+--- 活动页节目场次（舞台半小时制 / 综艺电台每日单场，滚动预铺）
+function SimulationFacade:GetActivitySchedule()
+    return ShowService.GetActivitySchedule(self)
+end
+
+--- 今天是否已参加过综艺/电台（每日限 1 次）
+function SimulationFacade:HasVarietyParticipationToday(programId)
+    return ShowService.HasVarietyParticipationToday(self, programId)
+end
+
 -- 报告/榜单查询组（拆分自本文件，见 IdolCompany/Domain/SimulationReports.lua）
 require("IdolCompany.Domain.SimulationReports").Install(SimulationFacade)
 
@@ -400,7 +477,8 @@ function SimulationFacade:_Advance(dt)
         end
     end
 
-    -- 模拟微博社区：趋势效果结算（每 10 分钟）+ 趋势热度衰减 + 微博互动推进（评论/点赞/转发持续增长）
+    -- 模拟微博社区：趋势效果结算（每 10 分钟）+ 趋势热度衰减
+    -- （微博点赞/转发等互动数据发布时即确定，不再随时间增长）
     local WeiboService = require("IdolCompany.Domain.WeiboService")
     state.weibo = state.weibo or {}
     state.weibo._trendAcc = (state.weibo._trendAcc or 0) + dt
@@ -414,7 +492,7 @@ function SimulationFacade:_Advance(dt)
     elseif state.weibo._trendAcc >= 600 and state.weibo._suppressTrendEffects then
         state.weibo._trendAcc = state.weibo._trendAcc % 600
     end
-    WeiboService.AdvancePosts(self, hours)
+    -- 微博互动数据（点赞/转发/评论数）发布时即确定，不再随时间推进（旧 AdvancePosts 已随重构移除）
     -- 环境热搜：回归期随机个人趋势 + 低状态成员热搜（提交走 SubmitEvent，单机/多人通用）
     WeiboService.AdvanceAmbientTrends(self, hours)
     if not self._hotBoardProvider then
@@ -556,11 +634,6 @@ end
 
 function SimulationFacade:BookActivity(payload)
     return ActivityService.BookActivity(self, payload)
-end
-
-
-function SimulationFacade:CancelActivity(payload)
-    return ActivityService.CancelActivity(self, payload)
 end
 
 

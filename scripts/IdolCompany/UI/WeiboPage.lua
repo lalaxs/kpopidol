@@ -1,8 +1,9 @@
 --[[
   WeiboPage.lua — 模拟微博社区页（注册进 M2Pages）
   双页签（参考制作功能页签样式）：
-    1. 趋势：热搜榜，点击事件热搜直达对应微博
-    2. 公司微博：公司账号资料卡 + 新浪微博风格微博流（头像/名字/介绍/引用内容/评论区）
+    1. 趋势：热搜榜，点击打开话题讨论页
+    2. 公司微博：公司账号资料卡 + 微博流（头像/名字/引用卡片/互动栏），
+       点击整卡进详情查看固定 10 条精选评论（发博时已生成）
 ]]
 
 return function(M2Pages)
@@ -12,7 +13,6 @@ local AlbumCover = require("IdolCompany.UI.AlbumCover")
 
 local ui = Shared.ui
 local FormatNumber = Shared.FormatNumber
-local Hero = Shared.Hero
 local SegmentedTabs = Shared.SegmentedTabs
 
 -- 新浪微博品牌蓝（认证标识/链接色）
@@ -31,23 +31,17 @@ local function PostTimeText(post, now)
     return Time.FormatMd(at)
 end
 
-local function ToneLabel(tone)
-    if tone == "praise" then return "好评" end
-    if tone == "critic" then return "吐槽" end
-    return "评论"
-end
+-- 详情页评论展示条数语义已改为「固定 10 条、发博时生成」；
+-- 评论展示总量仍按点赞派生（见 PostCommentTotal / 热搜话题页互动栏，同口径）
+local COMMENT_COUNT_RATIO = 0.35
 
-local function ToneColor(COLORS, tone)
-    if tone == "praise" then return COLORS.mintText end
-    if tone == "critic" then return COLORS.coral end
-    return COLORS.muted
-end
-
-local function TopicText(topic)
-    if topic == "idol" then return "成员" end
-    if topic == "song" then return "曲目" end
-    if topic == "stage" then return "舞台" end
-    return "动态"
+-- 微博评论总数展示值：按点赞量派生评论总量（列表固定 10 条），
+-- 避免出现"评论 10"这种一眼假的数字。
+local function PostCommentTotal(post)
+    local actual = #(post.comments or {})
+    if actual <= 0 then return 0 end
+    local derived = math.floor((tonumber(post.likes) or 0) * COMMENT_COUNT_RATIO)
+    return math.max(actual, derived)
 end
 
 -- 让 ScrollView 在非触摸输入（鼠标/笔）下也能拖动滚动（与 RankPage 相同的模式）。
@@ -84,6 +78,15 @@ local function EnableDragScroll(scroll)
     return scroll
 end
 
+-- 稳定字符串哈希：同一 key 任何会话得到同一取值（营销号名/评论头像配色共用）
+local function StableHash(key)
+    local hash = 0
+    for i = 1, #key do
+        hash = (hash * 31 + key:byte(i)) % 2147483647
+    end
+    return hash
+end
+
 -- 模拟营销号（娱乐博主）名字池：热搜资讯顶部展示的发布者
 local MARKETING_ACCOUNT_NAMES = {
     "娱乐速递君",
@@ -106,11 +109,7 @@ local MARKETING_ACCOUNT_NAMES = {
 
 -- 按话题稳定哈希选营销号名字（同一条热搜始终展示同一个发布者）
 local function MarketingAccountName(seedKey)
-    local key = tostring(seedKey or "热搜")
-    local hash = 0
-    for i = 1, #key do
-        hash = (hash * 31 + key:byte(i)) % 2147483647
-    end
+    local hash = StableHash(tostring(seedKey or "热搜"))
     return MARKETING_ACCOUNT_NAMES[(hash % #MARKETING_ACCOUNT_NAMES) + 1]
 end
 
@@ -160,11 +159,7 @@ local AVATAR_COLORS = {
 }
 
 local function AvatarColorFor(name)
-    local key = tostring(name or "网")
-    local hash = 0
-    for i = 1, #key do
-        hash = (hash * 31 + key:byte(i)) % 2147483647
-    end
+    local hash = StableHash(tostring(name or "网"))
     return AVATAR_COLORS[(hash % #AVATAR_COLORS) + 1]
 end
 
@@ -322,11 +317,17 @@ end
 function M2Pages.OpenWeiboPost(ctx, postId, topicTitle)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local screenH = (UI.GetHeight and UI.GetHeight()) or 800
+    -- 弹窗按屏高 90% 渲染（fullscreen 档位，与热搜话题页一致；md 档 maxHeight 600 太矮，
+    -- 评论区滚动空间不足）。内容区高度 = 弹窗高度 - 标题栏(56) - 内容上下 padding(14+24)。
+    -- 头部内容（发布者/正文/互动栏）固定，评论区独立滚动（与热搜话题页同款结构），
+    -- 避免 ScrollView 缺 flexShrink 时以内容全高溢出弹窗被裁剪、无法滚动。
+    local modalHeight = math.floor(screenH * 0.9)
+    local bodyHeight = math.max(340, modalHeight - 94)
     ctx.OpenModal({
         key = "weibo_post_" .. tostring(postId),
         title = topicTitle and ("#" .. tostring(topicTitle) .. "#") or "微博正文",
-        modalSize = "md",
-        modalMaxHeight = math.floor(screenH * 0.88),
+        modalSize = "fullscreen",
+        modalMaxHeight = modalHeight,
         contentPadding = { 14, 16, 24, 16 },
         body = function()
             local post = nil
@@ -336,12 +337,11 @@ function M2Pages.OpenWeiboPost(ctx, postId, topicTitle)
             if not post then
                 return UI.Label { text = "微博不存在", fontSize = 12, fontColor = COLORS.coral }
             end
-            -- 评论区补足到至少 10 条
+            -- 评论固定 10 条（发博时已一次性生成）；旧档帖子评论不足时按需补齐
             if sim.EnsureWeiboPostComments then
                 sim:EnsureWeiboPostComments(post, 10)
             end
             local companyName = sim.GetCompanyName and sim:GetCompanyName() or sim.state.name or "官方微博"
-            local group = sim.state.groups[post.groupId]
             local kindLabel = POST_KIND_LABELS[post.kind] or "官方动态"
             local kids = {
                 -- 发布者信息（微博风格）
@@ -403,7 +403,7 @@ function M2Pages.OpenWeiboPost(ctx, postId, topicTitle)
                             fontColor = COLORS.muted, maxLines = 1,
                         },
                         UI.Label {
-                            text = "评论 " .. tostring(#(post.comments or {})),
+                            text = "评论 " .. FormatNumber(PostCommentTotal(post)),
                             fontSize = 11, fontWeight = "bold",
                             fontColor = COLORS.muted, maxLines = 1,
                         },
@@ -415,13 +415,15 @@ function M2Pages.OpenWeiboPost(ctx, postId, topicTitle)
                     },
                 },
                 UI.Label {
-                    text = string.format("评论 %d", #(post.comments or {})),
+                    text = "热门评论",
                     fontSize = 12, fontWeight = "bold", fontColor = COLORS.text,
                 },
             }
+            -- 评论区：独立滚动区域（固定 10 条，发博时已生成）
+            local commentKids = {}
             local comments = post.comments or {}
             if #comments == 0 then
-                table.insert(kids, UI.Label {
+                table.insert(commentKids, UI.Label {
                     text = "还没有评论，等回归进行一段时间再来看看吧。",
                     fontSize = 11, fontColor = COLORS.caption, whiteSpace = "normal",
                 })
@@ -437,19 +439,33 @@ function M2Pages.OpenWeiboPost(ctx, postId, topicTitle)
                     end
                     return (a.likes or 0) > (b.likes or 0)
                 end)
+                -- 吐槽优先 → 点赞降序，全部展示（每条微博固定展示 10 条评论）
                 for _, c in ipairs(ordered) do
-                    table.insert(kids, CommentRow(ctx, c))
+                    table.insert(commentKids, CommentRow(ctx, c))
                 end
             end
-            -- 引用来源：组合信息（若有）
-            if group then
-                table.insert(kids, UI.Label {
-                    text = string.format("关联组合：%s（%s）", group.name,
-                        group.debuted and "已出道" or "未出道"),
-                    fontSize = 9, fontColor = COLORS.caption, maxLines = 1,
-                })
-            end
-            return UI.ScrollView { flexGrow = 1, scrollY = true, gap = 8, children = kids }
+            -- 固定高度容器承载全部内容；评论区占满剩余空间并独立滚动
+            -- （flexBasis=0 + flexShrink=1：内容超高时压缩到可视区，内部出滚动条）
+            table.insert(kids, EnableDragScroll(UI.ScrollView {
+                width = "100%",
+                flexGrow = 1,
+                flexBasis = 0,
+                flexShrink = 1,
+                scrollX = false,
+                scrollY = true,
+                showScrollbar = false,
+                scrollbarInteractive = false,
+                bounces = true,
+                gap = 8,
+                children = commentKids,
+            }))
+            return UI.Panel {
+                width = "100%",
+                height = bodyHeight,
+                flexDirection = "column",
+                gap = 8,
+                children = kids,
+            }
         end,
     })
 end
@@ -464,6 +480,139 @@ function M2Pages.OpenWeiboPostByRelease(ctx, releaseId)
     end
     M2Pages.OpenWeiboPost(ctx, post.id)
     return true
+end
+
+-- 热搜运营叠加弹窗：加热 / 压热搜（点击话题详情"运营"按钮打开）。
+-- 直接用 UI.Modal 构建独立弹窗：话题详情弹窗（ModalController 单例）保持打开，
+-- 运营弹窗叠加在其上层，关闭/失败都不影响话题详情的展示。
+local activeTrendOpModal = nil -- 模块级引用：当前打开的运营叠加弹窗
+local function CloseTrendOpModal()
+    if activeTrendOpModal then
+        local modal = activeTrendOpModal
+        activeTrendOpModal = nil
+        modal:Close()
+    end
+end
+
+local function OpenTrendOpModal(ctx, item)
+    local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
+    local topic = tostring(item and item.text or "热搜")
+    -- 拉取榜单最新词条：热度/冷却取实时值
+    local fresh = nil
+    for _, hot in ipairs(sim:GetWeiboHot() or {}) do
+        if tostring(hot.id or "") == tostring(item and item.id or "") then
+            fresh = hot
+            break
+        end
+    end
+    local heatSource = fresh or item or {}
+    local heat = math.max(1, math.floor(tonumber(heatSource.heat) or 0))
+    -- 共享冷却：玩家级（state.weibo.trendOpAt），运营任一条后所有热搜共用同一冷却
+    local lastOp = tonumber(sim.state.weibo and sim.state.weibo.trendOpAt) or 0
+    -- 冷却状态（与领域层共用 Catalogs.WEIBO_TREND_OP 口径）
+    local trendOpConfig = (sim.GetCatalogs and sim:GetCatalogs().WEIBO_TREND_OP) or {}
+    local trendOpCooldown = math.max(0, tonumber(trendOpConfig.cooldown) or 0)
+    local remainSeconds = trendOpCooldown - ((tonumber(sim.state.now) or 0) - lastOp)
+    local cooledDown = remainSeconds > 0
+    local cooldownHint = cooledDown
+        and string.format("冷却中 · %d 分钟后可再运营", math.ceil(remainSeconds / 60))
+        or "所有热搜共用 30 分钟冷却"
+    -- 花费/效果
+    local boostEffect, boostCost = sim:GetTrendOpPlan(heat, "boost")
+    local suppressEffect, suppressCost = sim:GetTrendOpPlan(heat, "suppress")
+
+    -- 运营按钮：执行命令；成功后关闭运营弹窗并刷新下方的话题详情（热度已随快照更新）
+    -- 样式：加热 = 主题红（coral）；压热搜 = 主题黑（hero），花费信息加粗醒目
+    local function TrendOpButton(action, actionName, effect, cost, buttonColor)
+        local commandId = (action == "suppress") and "SuppressHotTopic" or "BoostHotTopic"
+        local sign = (action == "suppress") and "-" or "+"
+        return UI.Panel {
+            width = "100%", gap = 5,
+            children = {
+                UI.Button {
+                    text = string.format("%s %s%d万", actionName, sign, effect),
+                    width = "100%", height = 48, fontSize = 14,
+                    fontWeight = "bold",
+                    backgroundColor = buttonColor,
+                    textColor = COLORS.white,
+                    disabled = cooledDown,
+                    onClick = function()
+                        Shared.SubmitCommand(ctx, commandId, { entryId = item.id }, function(success, message)
+                            ctx.SetNotice(message or (success and "操作成功" or "操作失败"))
+                            if success then
+                                CloseTrendOpModal()
+                                if ctx.RefreshModal then ctx.RefreshModal() end
+                            end
+                        end)
+                    end,
+                },
+                UI.Label {
+                    text = cooledDown and "冷却中，暂不可操作" or string.format("花费 %d 资金", cost),
+                    fontSize = 14, fontWeight = "bold", fontColor = COLORS.text,
+                    width = "100%", textAlign = "center", maxLines = 1,
+                },
+            },
+        }
+    end
+
+    -- 已有运营弹窗时先关旧的，防重复叠加
+    CloseTrendOpModal()
+    -- 弹窗宽度参考其他弹窗（md = 480）：窄屏（<540）自动降为 90% 屏宽，避免贴边
+    local screenW = (UI.GetWidth and UI.GetWidth()) or 390
+    local screenH = (UI.GetHeight and UI.GetHeight()) or 800
+    local modalSize = (screenW >= 540) and "md" or "fullscreen"
+    -- 内容容器固定高度（约屏高 34%，比自然高度加高约 20%），子元素垂直均匀分布
+    local bodyHeight = math.max(300, math.floor(screenH * 0.34))
+    activeTrendOpModal = UI.Modal {
+        size = modalSize,
+        title = "热搜运营",
+        contentPadding = { 16, 18, 16, 18 },
+        borderRadius = 22,
+        borderWidth = 0,
+        backgroundColor = COLORS.surface,
+        boxShadow = ctx.PANEL_SHADOW,
+        closeOnOverlay = true,
+        closeOnEscape = true,
+        showCloseButton = true,
+        onClose = function() activeTrendOpModal = nil end,
+        children = {
+            UI.Panel {
+                width = "100%", height = bodyHeight,
+                justifyContent = "space-evenly",
+                children = {
+                    UI.Label {
+                        text = "#" .. topic .. "#",
+                        fontSize = 13, fontWeight = "bold", fontColor = WEIBO_BLUE, maxLines = 1,
+                    },
+                    UI.Panel {
+                        flexDirection = "row", alignItems = "center", justifyContent = "space-between",
+                        children = {
+                            UI.Label {
+                                text = string.format("当前热度 %s万", FormatNumber(heat)),
+                                fontSize = 13, fontWeight = "bold", fontColor = COLORS.text, maxLines = 1,
+                            },
+                            UI.Label {
+                                text = cooldownHint,
+                                fontSize = 10, fontColor = cooledDown and COLORS.coral or COLORS.caption, maxLines = 1,
+                            },
+                        },
+                    },
+                    TrendOpButton("boost", "加热", boostEffect, boostCost, COLORS.coral),
+                    TrendOpButton("suppress", "压热搜", suppressEffect, suppressCost, COLORS.hero),
+                },
+            },
+        },
+    }
+    -- 与 ModalController:Open 同款：直接进入展开状态（跳过动画）
+    activeTrendOpModal:Open()
+    activeTrendOpModal.animProgress_ = 1
+    activeTrendOpModal.targetAnimProgress_ = 1
+    -- 兜底：内容测量不足时按 bodyHeight 计算弹窗高度（ModalController:ApplyMinHeight 同款手法）
+    local originalMeasure = activeTrendOpModal.CalculateContentHeight
+    activeTrendOpModal.CalculateContentHeight = function(modal, availableWidth)
+        local measured = originalMeasure(modal, availableWidth) or 0
+        return math.max(measured, bodyHeight)
+    end
 end
 
 -- 热搜话题页：微博资讯主体（新浪微博风格）+ 互动数据（仅展示）+ 评论区
@@ -483,12 +632,21 @@ function M2Pages.OpenHotTopic(ctx, item)
         contentPadding = { 14, 16, 24, 16 },
         body = function()
             local thread = (sim.EnsureWeiboTopicThread and sim:EnsureWeiboTopicThread(item)) or {}
-            local heat = math.max(1, tonumber(item and item.heat) or 0)
+            -- 重新拉取榜单最新条目：运营命令回执后 RefreshModal 重跑 body，热度/冷却需取最新值
+            local fresh = nil
+            for _, hot in ipairs(sim:GetWeiboHot() or {}) do
+                if tostring(hot.id or "") == tostring(item and item.id or "") then
+                    fresh = hot
+                    break
+                end
+            end
+            local heatSource = fresh or item or {}
+            local heat = math.max(1, math.floor(tonumber(heatSource.heat) or 0))
             -- 互动数据仅展示：按热度派生转发/评论/赞。
             -- 下方评论区只展示 20 条热门评论，上方互动栏用热度派生的总量，不显示实际展示条数。
             local likes = math.floor(heat * 10000 * 0.6)
             local reposts = math.floor(heat * 10000 * 0.2)
-            local totalComments = math.floor(heat * 10000 * 0.35)
+            local totalComments = math.floor(heat * 10000 * COMMENT_COUNT_RATIO)
 
             -- 排名徽标（沸/热/新）
             local rank = tonumber(item and item.rank) or 99
@@ -519,19 +677,30 @@ function M2Pages.OpenHotTopic(ctx, item)
                 end
             end
 
-            -- 资讯正文卡片：话题标签 chip + 纯文本正文（保持默认颜色与字号，不显示来源）
+            -- 资讯正文卡片：话题标签 chip（左）+ 热度显示（右）+ 纯文本正文
             local cardKids = {
-                -- 话题标签（微博蓝话题 chip）
+                -- 话题标签行：微博蓝话题 chip + 右侧热度显示
                 UI.Panel {
-                    alignSelf = "flex-start",
-                    padding = { 3, 9 },
-                    borderRadius = 10,
-                    backgroundColor = WEIBO_BLUE_SOFT,
+                    flexDirection = "row",
+                    alignItems = "center",
+                    justifyContent = "space-between",
                     children = {
+                        UI.Panel {
+                            alignSelf = "flex-start",
+                            padding = { 3, 9 },
+                            borderRadius = 10,
+                            backgroundColor = WEIBO_BLUE_SOFT,
+                            children = {
+                                UI.Label {
+                                    text = "#" .. topic .. "#",
+                                    fontSize = 11, fontWeight = "bold",
+                                    fontColor = WEIBO_BLUE, maxLines = 1,
+                                },
+                            },
+                        },
                         UI.Label {
-                            text = "#" .. topic .. "#",
-                            fontSize = 11, fontWeight = "bold",
-                            fontColor = WEIBO_BLUE, maxLines = 1,
+                            text = string.format("热度 %s万", FormatNumber(heat)),
+                            fontSize = 10, fontWeight = "bold", fontColor = COLORS.coral, maxLines = 1,
                         },
                     },
                 },
@@ -586,6 +755,16 @@ function M2Pages.OpenHotTopic(ctx, item)
                                         fontSize = 10, fontColor = COLORS.caption, maxLines = 1,
                                     },
                                 },
+                            },
+                            -- 热搜运营入口：红色醒目按钮，点击弹出加热/压热搜操作弹窗
+                            UI.Button {
+                                text = "运营",
+                                width = 76, height = 36, fontSize = 14,
+                                fontWeight = "bold",
+                                flexShrink = 0,
+                                backgroundColor = COLORS.coral,
+                                textColor = COLORS.white,
+                                onClick = function() OpenTrendOpModal(ctx, item) end,
                             },
                             UI.Panel {
                                 width = 28, height = 20, flexShrink = 0,
@@ -734,23 +913,40 @@ local function HotRow(ctx, item)
     }
 end
 
--- 公司微博页签顶部的公司账号资料卡（头像 / 名字 / 介绍）
+-- 公司微博账号资料统计（模拟微博账号主页数据）：
+-- 粉丝数 = 公司总粉丝（游戏内粉丝即微博关注者）；总点赞 = 全部微博点赞合计
+local function WeiboAccountStats(sim)
+    local resources = sim.state and sim.state.resources
+    local fans = tonumber(resources and resources.fans) or 0
+    local totalLikes = 0.0 -- number 累加器：tonumber 结果为 number，避免 integer 收窄冲突
+    for _, post in ipairs(sim:GetWeiboPosts() or {}) do
+        totalLikes = totalLikes + (tonumber(post.likes) or 0)
+    end
+    return fans, totalLikes
+end
+
+-- 单个账号统计项：加粗数字 + 灰色小标签（微博资料页风格）
+local function AccountStatItem(UI, COLORS, value, label)
+    return UI.Panel {
+        flexDirection = "row", alignItems = "flex-end", gap = 4,
+        pointerEvents = "none",
+        children = {
+            UI.Label {
+                text = FormatNumber(value), fontSize = 13, fontWeight = "bold",
+                fontColor = COLORS.text, maxLines = 1,
+            },
+            UI.Label {
+                text = label, fontSize = 10, fontColor = COLORS.caption, maxLines = 1,
+            },
+        },
+    }
+end
+
+-- 公司微博页签顶部的公司账号资料卡（头像 / 名字 / 介绍 / 粉丝数与总点赞）
 local function CompanyProfileCard(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local companyName = sim.GetCompanyName and sim:GetCompanyName() or sim.state.name or "官方微博"
-    local posts = sim:GetWeiboPosts()
-    local groups = sim:GetGroups()
-    local groupNames = {}
-    for _, g in ipairs(groups) do
-        table.insert(groupNames, g.name)
-    end
-    local totalReposts = 0
-    for _, p in ipairs(posts) do
-        totalReposts = totalReposts + (p.reposts or 0)
-    end
-    local intro = "官方微博 · 旗下组合："
-        .. (#groupNames > 0 and table.concat(groupNames, "、") or "暂无")
-        .. "\n出道 / 回归动态与粉丝反馈第一时间发布。"
+    local fans, totalLikes = WeiboAccountStats(sim)
     return UI.Panel {
         flexDirection = "row",
         gap = 10,
@@ -790,13 +986,16 @@ local function CompanyProfileCard(ctx)
                         },
                     },
                     UI.Label {
-                        text = intro,
+                        text = "出道 / 回归动态与粉丝反馈第一时间发布。",
                         fontSize = 10, fontColor = COLORS.caption, whiteSpace = "normal",
                     },
-                    UI.Label {
-                        text = string.format("已发布微博 %d 条 · 累计转发 %s",
-                            #posts, FormatNumber(totalReposts)),
-                        fontSize = 9, fontColor = WEIBO_BLUE, maxLines = 1,
+                    -- 账号统计：粉丝数 / 总点赞
+                    UI.Panel {
+                        flexDirection = "row", alignItems = "flex-end", gap = 16,
+                        children = {
+                            AccountStatItem(UI, COLORS, fans, "粉丝"),
+                            AccountStatItem(UI, COLORS, totalLikes, "总点赞"),
+                        },
                     },
                 },
             },
@@ -804,21 +1003,10 @@ local function CompanyProfileCard(ctx)
     }
 end
 
--- 微博卡片（新浪微博风格）
+-- 微博卡片（新浪微博风格）：入口只展示正文与互动数据，点击整卡进入详情查看精选评论
 local function PostCard(ctx, post)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
     local companyName = sim.GetCompanyName and sim:GetCompanyName() or sim.state.name or "官方微博"
-    local commentCount = #(post.comments or {})
-    local comments = post.comments or {}
-
-    -- 评论预览：吐槽优先展示，再补好评
-    local previews = {}
-    for _, c in ipairs(comments) do
-        if c.tone == "critic" then table.insert(previews, c) end
-    end
-    for _, c in ipairs(comments) do
-        if c.tone ~= "critic" then table.insert(previews, c) end
-    end
 
     local kids = {
         -- 头部：头像 + 公司名 + 认证 + 关注
@@ -849,6 +1037,7 @@ local function PostCard(ctx, post)
                         },
                     },
                 },
+                -- 关注状态：公司官方微博默认已关注（运营者视角）
                 UI.Panel {
                     width = 56, height = 26,
                     alignItems = "center", justifyContent = "center",
@@ -857,7 +1046,7 @@ local function PostCard(ctx, post)
                     pointerEvents = "none",
                     children = {
                         UI.Label {
-                            text = "关注",
+                            text = "已关注",
                             fontSize = 10, fontWeight = "bold",
                             fontColor = WEIBO_BLUE, maxLines = 1,
                         },
@@ -884,29 +1073,7 @@ local function PostCard(ctx, post)
         },
     }
 
-    -- 评论预览（最多 3 条，微博"热门评论"风格）
-    local previewCount = math.min(3, #previews)
-    for i = 1, previewCount do
-        local c = previews[i]
-        table.insert(kids, UI.Panel {
-            gap = 2,
-            children = {
-                UI.Label {
-                    text = string.format("%s：%s",
-                        tostring(c.author or "网友"), tostring(c.text or "")),
-                    fontSize = 10, fontColor = ToneColor(COLORS, c.tone),
-                    whiteSpace = "normal",
-                },
-                UI.Label {
-                    text = string.format("%s · %s · 赞 %s",
-                        ToneLabel(c.tone), TopicText(c.topic), FormatNumber(c.likes or 0)),
-                    fontSize = 9, fontColor = COLORS.caption, maxLines = 1,
-                },
-            },
-        })
-    end
-
-    -- 互动栏：转发 / 评论 / 赞（微博风格三栏）
+    -- 互动栏：转发 / 评论 / 赞（微博风格三栏，仅展示）
     table.insert(kids, UI.Panel {
         flexDirection = "row",
         alignItems = "center",
@@ -920,41 +1087,18 @@ local function PostCard(ctx, post)
                 pointerEvents = "none",
             },
             UI.Label {
-                text = "评论 " .. tostring(commentCount),
+                text = "评论 " .. FormatNumber(PostCommentTotal(post)),
                 fontSize = 11, fontWeight = "bold",
                 fontColor = COLORS.muted, maxLines = 1,
                 pointerEvents = "none",
             },
-            UI.Button {
+            UI.Label {
                 text = "赞 " .. FormatNumber(post.likes or 0),
-                variant = "secondary",
-                height = 30,
-                fontSize = 10,
-                padding = { 0, 12 },
-                borderRadius = 15,
-                backgroundColor = WEIBO_BLUE_SOFT,
-                borderWidth = 0,
-                onClick = function()
-                    M2Pages.OpenWeiboPost(ctx, post.id)
-                end,
+                fontSize = 11, fontWeight = "bold",
+                fontColor = COLORS.muted, maxLines = 1,
+                pointerEvents = "none",
             },
         },
-    })
-
-    -- 查看全部评论按钮
-    table.insert(kids, UI.Button {
-        text = commentCount > 0
-            and string.format("查看全部 %d 条评论", commentCount)
-            or "查看评论区",
-        variant = "secondary",
-        height = 34,
-        fontSize = 10,
-        borderRadius = 17,
-        backgroundColor = COLORS.surfacePink,
-        borderWidth = 0,
-        onClick = function()
-            M2Pages.OpenWeiboPost(ctx, post.id)
-        end,
     })
 
     return UI.Panel {
@@ -962,6 +1106,10 @@ local function PostCard(ctx, post)
         backgroundColor = COLORS.surface,
         borderColor = COLORS.line, borderWidth = 1, borderRadius = 16,
         boxShadow = ctx.PANEL_SHADOW,
+        -- 点击整张微博卡片打开详情（评论区在详情弹窗中精选展示）
+        onClick = function()
+            M2Pages.OpenWeiboPost(ctx, post.id)
+        end,
         children = kids,
     }
 end
@@ -970,13 +1118,8 @@ end
 
 local function BuildTrendTab(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
-    local PANEL_SHADOW = ctx.PANEL_SHADOW
     local hot = sim:GetWeiboHot()
-    local children = {
-        Hero(UI, COLORS, PANEL_SHADOW, "趋势",
-            string.format("全网热搜 %d 条 · 点击可查看话题或微博", #hot),
-            nil, nil),
-    }
+    local children = {}
     if #hot == 0 then
         table.insert(children, UI.Panel {
             padding = 14, gap = 6,
@@ -1006,12 +1149,8 @@ end
 
 local function BuildPostsTab(ctx)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
-    local PANEL_SHADOW = ctx.PANEL_SHADOW
     local posts = sim:GetWeiboPosts()
     local children = {
-        Hero(UI, COLORS, PANEL_SHADOW, "公司微博",
-            string.format("出道 / 回归公开自动发布的官方动态 · 共 %d 条", #posts),
-            nil, nil),
         CompanyProfileCard(ctx),
     }
     if #posts == 0 then

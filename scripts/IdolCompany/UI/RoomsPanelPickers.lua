@@ -1,4 +1,3 @@
-return function(M2Pages)
 local Shared = require("IdolCompany.UI.Shared")
 local Catalogs = require("IdolCompany.Data.Catalogs")
 local Time = require("IdolCompany.Core.Time")
@@ -21,6 +20,9 @@ local UI_Footer = Shared.UI_Footer
 local GetGroup = Shared.GetGroup
 local MemberNames = Shared.MemberNames
 local ReleaseStatusChip = Shared.ReleaseStatusChip
+
+---@param M2Pages table<string, any>
+return function(M2Pages)
 
 local function AssignCapacity()
     -- 房间容量随房间等级提升（OpenRoomMemberPicker 打开时写入 ui.assignCapacity）
@@ -193,17 +195,14 @@ local function BuildEstimateText(sim, roomId)
     local estimate = sim.EstimatePracticeSession and sim:EstimatePracticeSession({
         roomId = roomId,
         target = ui.assignTarget,
-        intensity = ui.assignIntensity,
         hours = ui.assignHours,
     }) or nil
     if not estimate then
-        return "练唱 · 标准 · 1 小时", "预估暂不可用", "体力 暂无变化", "心情 暂无变化"
+        return "练唱 · 1 小时", "预估暂不可用", "体力 暂无变化", "心情 暂无变化"
     end
     local target = estimate.target
-    local intensity = estimate.intensity
-    local title = string.format("%s · %s · %s",
+    local title = string.format("%s · %s",
         target and target.label or "未选目标",
-        intensity and intensity.label or "标准",
         Time.FormatHours(estimate.hours or 1))
     local stat = STAT_LABELS[target and target.stat] or "属性"
     -- 属性收益按心情 + IQ 结算，带 ±10% 波动区间
@@ -790,7 +789,6 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
 
     ui.assignRoomId = roomId
     ui.assignTarget = ui.assignTarget or (isClassroom and "iq" or "vocal")
-    ui.assignIntensity = ui.assignIntensity or "normal"
     ui.assignHours = ui.assignHours or 1
     if isClassroom and (not Catalogs.PRACTICE_TARGETS[ui.assignTarget] or Catalogs.PRACTICE_TARGETS[ui.assignTarget].room ~= "classroom") then
         ui.assignTarget = "iq"
@@ -879,7 +877,7 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                 fontWeight = "bold",
                 fontColor = COLORS.coral,
             }
-            local basicRow, prepRow, releaseRow, intensityRow, hoursRow, prepProgress
+            local basicRow, prepRow, releaseRow, hoursRow, prepProgress
             local function refreshSummary()
                 local nextTitle, nextUp, nextStamina, nextMood = BuildEstimateText(sim, roomId)
                 if summaryLabel and summaryLabel.SetText then
@@ -897,7 +895,6 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                 if basicRow and basicRow.ApplySelected then basicRow.ApplySelected(ui.assignTarget) end
                 if prepRow and prepRow.ApplySelected then prepRow.ApplySelected(ui.assignTarget) end
                 if releaseRow and releaseRow.ApplySelected then releaseRow.ApplySelected(ui.assignReleaseId) end
-                if intensityRow and intensityRow.ApplySelected then intensityRow.ApplySelected(ui.assignIntensity) end
                 if hoursRow and hoursRow.ApplySelected then hoursRow.ApplySelected(ui.assignHours) end
                 if prepProgress and prepProgress.ApplyPrep then
                     local nextTargetId = ui.assignTarget
@@ -966,14 +963,6 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                     titleColor = hasPrep and COLORS.text or COLORS.muted,
                 }))
             end
-            intensityRow = OptionChipRow(UI, COLORS, {
-                { id = "easy", label = "轻松" },
-                { id = "normal", label = "标准" },
-                { id = "hard", label = "特训" },
-            }, ui.assignIntensity, function(id)
-                ui.assignIntensity = id
-                refreshSummary()
-            end)
             -- 可训练时长随房间等级提升：只展示当前等级已解锁的时长
             local RoomService = require("IdolCompany.Domain.RoomService")
             local allowedHours = RoomService.GetAllowedHours(sim.state, roomId)
@@ -990,7 +979,6 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                 ui.assignHours = id
                 refreshSummary()
             end)
-            table.insert(kids, ChoiceCard("强度", intensityRow))
             table.insert(kids, ChoiceCard("时长", hoursRow))
             -- 训练预估卡：标题 + 收益 + 消耗（体力/心情分开居中）
             table.insert(kids, ChoiceCard("训练预估", UI.Panel {
@@ -1051,7 +1039,6 @@ function M2Pages.OpenRoomGoalPicker(ctx, roomId)
                         end
                         local payload = {
                             target = ui.assignTarget or (isClassroom and "iq" or "vocal"),
-                            intensity = ui.assignIntensity or "normal",
                             hours = ui.assignHours or 1,
                             roomId = roomId,
                         }

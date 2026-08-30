@@ -10,6 +10,15 @@ function Start()
         local WeiboService = require("IdolCompany.Domain.WeiboService")
         local GlobalHotBoard = require("IdolCompany.Net.GlobalHotBoard")
         local Catalogs = require("IdolCompany.Data.Catalogs")
+        local Schema = require("IdolCompany.Data.Schema")
+
+        -- 正式开局无赠曲（CreateOfficialStartState 设计如此）：
+        -- 为会话注入一首已录音空闲曲，作为发行计划的组盘素材
+        local function InjectIdleSong(sim, title)
+            local song = Schema.CreateSong({ title = title })
+            sim.state.songs[song.id] = song
+            return song
+        end
 
         -- fake cloud：同步回调（BatchCommit/Set/Get/list:Get）
         local store = {}
@@ -42,9 +51,10 @@ function Start()
         local okA, gmsgA = simA:DebugEnsureGroup({})
         assert(okA, "A group: " .. tostring(gmsgA))
         local groupA = simA:GetGroups()[1]
+        local songA = InjectIdleSong(simA, "Multi A Probe")
         local okPlanA, pmsgA = simA:CreateReleasePlan({
             groupId = groupA.id, type = "single", title = "Multi A",
-            windowDays = 7, titleSongId = simA:GetIdleSongs()[1].id, bsideSongIds = {},
+            windowDays = 7, titleSongId = songA.id, bsideSongIds = {},
         })
         assert(okPlanA, "A plan: " .. tostring(pmsgA))
         simA:DebugAddPrep({ amount = 100 })
@@ -58,9 +68,10 @@ function Start()
         local okB, gmsgB = simB:DebugEnsureGroup({})
         assert(okB, "B group: " .. tostring(gmsgB))
         local groupB = simB:GetGroups()[1]
+        local songB = InjectIdleSong(simB, "Multi B Probe")
         local okPlanB, pmsgB = simB:CreateReleasePlan({
             groupId = groupB.id, type = "single", title = "Multi B",
-            windowDays = 7, titleSongId = simB:GetIdleSongs()[1].id, bsideSongIds = {},
+            windowDays = 7, titleSongId = songB.id, bsideSongIds = {},
         })
         assert(okPlanB, "B plan: " .. tostring(pmsgB))
         simB:DebugAddPrep({ amount = 100 })

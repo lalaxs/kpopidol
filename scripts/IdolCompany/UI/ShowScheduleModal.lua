@@ -26,7 +26,10 @@ end
 --- 单个节目行的状态区（报名/放弃/进行中/已结算）
 local function ShowAction(ctx, release, show)
     local UI, COLORS, sim = ctx.UI, ctx.COLORS, ctx.simulation
-    local now = sim.state.now
+    -- 时钟统一走 Shared.DisplayNow()（内部取 ctx.GetDisplayNow，快照基准 +
+    -- 真实流逝外推），与 MainRefresh 的就地刷新分支同源；sim.state.now 只在
+    -- 快照到达时跳变，两个时钟混用会导致联机下倒计时错帧、报名窗口与服务端判定不一致。
+    local now = Shared.DisplayNow(ctx, sim)
     local submitting = false
     if show.status == "open" then
         return UI.Button {
@@ -79,16 +82,28 @@ local function ShowAction(ctx, release, show)
     }
 end
 
---- live 节目下方的随机舞台事件列表
+--- live 节目下方的随机舞台事件列表：统一读 show.live.events（ShowEventService 格式），
+--- 最多展示最近 3 条（倒序）。旧档 {tone,text} 池格式已随 STATE_VERSION=3 失效，
+--- live 状态下 live 表必然存在，不再保留双路径兜底。
 local function LiveEventsBlock(ctx, show)
     local UI, COLORS = ctx.UI, ctx.COLORS
-    local events = show.events or {}
-    if #events == 0 then return nil end
+    local live = show.live
+    if type(live) ~= "table" then return nil end
+    local entries = {}
+    for i = #(live.events or {}), math.max(1, #(live.events or {}) - 2), -1 do
+        table.insert(entries, live.events[i])
+    end
+    if #entries == 0 then return nil end
     local kids = {}
-    for _, ev in ipairs(events) do
-        local toneColor = ev.tone == "good" and COLORS.mintText
-            or (ev.tone == "bad" and COLORS.coral or COLORS.text)
-        local tag = ev.tone == "good" and "事件" or (ev.tone == "bad" and "意外" or "花絮")
+    for _, ev in ipairs(entries) do
+        local tone = ev.category == "negative" and "bad" or "good"
+        local toneColor = tone == "good" and COLORS.mintText
+            or (tone == "bad" and COLORS.coral or COLORS.text)
+        local tag = tone == "good" and "事件" or (tone == "bad" and "意外" or "花絮")
+        local text = ev.text or ""
+        if (ev.completionDelta or 0) ~= 0 then
+            text = text .. string.format("（完成度 %+d）", ev.completionDelta)
+        end
         table.insert(kids, UI.Panel {
             flexDirection = "row", alignItems = "center", gap = 6,
             children = {
@@ -98,7 +113,7 @@ local function LiveEventsBlock(ctx, show)
                     width = 32, textAlign = "center",
                 },
                 UI.Label {
-                    text = ev.text or "",
+                    text = text,
                     fontSize = 10, fontColor = COLORS.text, flexGrow = 1, whiteSpace = "normal",
                 },
             },
